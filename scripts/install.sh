@@ -27,13 +27,24 @@ tesla_popup_send() {
 wait_qtcar_popup_ready() {
     [ "${PLAIDBOX_POPUP_ACTIVE:-0}" -eq 1 ] || return 0
     command -v dbus-send >/dev/null 2>&1 || return 0
-    local i
-    for i in $(seq 1 40); do
-        if dbus-send --system --dest=com.tesla.CenterDisplayDbus --type=method_call --print-reply \
-            /CenterDisplayDbus org.freedesktop.DBus.Properties.Get \
-            string:"com.tesla.CenterDisplayDbus" string:"DayMode" >/dev/null 2>&1; then
-            sleep 2
-            return 0
+    local old_pid="${1:-}"
+    local i new_pid
+    for i in $(seq 1 120); do
+        new_pid="$(pgrep -f '/usr/tesla/UI/bin/QtCar' 2>/dev/null | head -n1 || true)"
+        if [ -n "$new_pid" ] && [ "$new_pid" != "$old_pid" ]; then
+            if dbus-send --system --dest=com.tesla.CenterDisplayDbus --type=method_call --print-reply \
+                /CenterDisplayDbus org.freedesktop.DBus.Properties.Get \
+                string:"com.tesla.CenterDisplayDbus" string:"DayMode" >/dev/null 2>&1; then
+                if command -v xwininfo >/dev/null 2>&1; then
+                    if DISPLAY=:0 xwininfo -root -tree 2>/dev/null | grep -qE 'Autopilot Visualizer|"Chromium'; then
+                        sleep 2
+                        return 0
+                    fi
+                else
+                    sleep 6
+                    return 0
+                fi
+            fi
         fi
         sleep 0.5
     done
@@ -166,10 +177,12 @@ main() {
             /bin/bash "$STORE_DIR/bin/appstore-ctl.sh" sync-sources >/dev/null 2>&1 || true
 
             local RELOADED=0
+            local OLD_QTCAR_PID=""
             if [ "$NO_RELOAD" -eq 0 ]; then
                 if /bin/bash "$STORE_DIR/bin/appstore-ctl.sh" check-park >/dev/null 2>&1; then
                     tesla_popup_send "[3/3] 正在刷新车机桌面以恢复应用图标（约 3 秒）..." "#fbbf24"
                     if [ "${PLAIDBOX_POPUP_ACTIVE:-0}" -eq 1 ]; then sleep 0.8; fi
+                    OLD_QTCAR_PID="$(pgrep -f '/usr/tesla/UI/bin/QtCar' 2>/dev/null | head -n1 || true)"
                     /bin/bash "$STORE_DIR/bin/appstore-ctl.sh" reload-ui && RELOADED=1 || true
                 else
                     echo "    [提示] 当前非 P 档，跳过 UI 刷新；驻车后可执行 reload-ui。"
@@ -180,7 +193,7 @@ main() {
             fi
 
             if [ "$RELOADED" -eq 1 ]; then
-                wait_qtcar_popup_ready
+                wait_qtcar_popup_ready "$OLD_QTCAR_PID"
                 tesla_popup_send "✓ PlaidBox v$LOCAL_VER 重新激活成功！（零根分区补丁）" "#34d399"
                 tesla_popup_send "• 模式：车机重启后免下载快速恢复" "#e2e8f0"
                 tesla_popup_send "• 状态：守护进程、顶栏胶囊、L4 后台服务与双签名源已就绪" "#e2e8f0"
@@ -202,8 +215,10 @@ main() {
             tesla_popup_send "[2/2] ✓ 官方源与极客源已同步至最新，可直接打开使用" "#34d399"
 
             if [ "$FORCE_RELOAD" -eq 1 ]; then
+                local OLD_QTCAR_PID=""
+                OLD_QTCAR_PID="$(pgrep -f '/usr/tesla/UI/bin/QtCar' 2>/dev/null | head -n1 || true)"
                 if /bin/bash "$STORE_DIR/bin/appstore-ctl.sh" reload-ui; then
-                    wait_qtcar_popup_ready
+                    wait_qtcar_popup_ready "$OLD_QTCAR_PID"
                     tesla_popup_send "✓ PlaidBox v$LOCAL_VER 已完成桌面刷新并就绪" "#34d399"
                 fi
             fi
@@ -329,11 +344,13 @@ __PLAIDBOX_PUB_EOF__
     /bin/bash "$STORE_DIR/bin/appstore-ctl.sh" sync-sources >/dev/null 2>&1 || true
 
     local RELOADED=0
+    local OLD_QTCAR_PID=""
     if [ "$NO_RELOAD" -eq 0 ]; then
         echo "    检查驻车 P 档安全联锁并刷新车机 UI..."
         if /bin/bash "$STORE_DIR/bin/appstore-ctl.sh" check-park >/dev/null 2>&1; then
             tesla_popup_send "[5/5] 正在刷新车机桌面以加载图标（约 3 秒）..." "#fbbf24"
             if [ "${PLAIDBOX_POPUP_ACTIVE:-0}" -eq 1 ]; then sleep 0.8; fi
+            OLD_QTCAR_PID="$(pgrep -f '/usr/tesla/UI/bin/QtCar' 2>/dev/null | head -n1 || true)"
             /bin/bash "$STORE_DIR/bin/appstore-ctl.sh" reload-ui && RELOADED=1 || true
         else
             echo "    [提示] 当前非 P 档，跳过 UI 刷新，驻车后可执行: /bin/bash $STORE_DIR/bin/appstore-ctl.sh reload-ui"
@@ -344,7 +361,7 @@ __PLAIDBOX_PUB_EOF__
     fi
 
     if [ "$RELOADED" -eq 1 ]; then
-        wait_qtcar_popup_ready
+        wait_qtcar_popup_ready "$OLD_QTCAR_PID"
         tesla_popup_send "✓ PlaidBox v$INST_VER 安装并激活成功！（零根分区补丁）" "#34d399"
         tesla_popup_send "• 模式：$MODE_TITLE" "#e2e8f0"
         tesla_popup_send "• 状态：守护进程、顶栏微胶囊与双签名源均已在线" "#e2e8f0"

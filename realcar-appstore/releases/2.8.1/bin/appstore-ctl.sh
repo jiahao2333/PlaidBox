@@ -779,6 +779,7 @@ stop_statusbar() {
         fi
         rm -f "$STATUSBAR_PIDFILE"
     fi
+    pkill -f '/run/appstore/bin/plaidbox-statusbar' 2>/dev/null || true
 }
 
 cleanup_legacy_native_mounts() {
@@ -1296,6 +1297,7 @@ stop_daemon() {
         fi
         rm -f "$DAEMON_PIDFILE"
     fi
+    pkill -f '/run/appstore/bin/appstore-daemon' 2>/dev/null || true
 }
 
 get_gear_state() {
@@ -1565,7 +1567,7 @@ cmd_disable() {
     for sdir in "$RUN_DIR/stock/web-apps" "$RUN_DIR/stock/sandbox-vars"; do
         is_mounted "$sdir" && umount -l "$sdir" 2>/dev/null || true
     done
-    rm -rf "$RUN_DIR"
+    rm -rf "$RUN_DIR" 2>/dev/null || { sleep 0.3; rm -rf "$RUN_DIR" 2>/dev/null || true; }
     echo "PlaidBox disabled: all RAM bind mounts, statusbar & companion services removed, system restored to 100% stock."
 }
 
