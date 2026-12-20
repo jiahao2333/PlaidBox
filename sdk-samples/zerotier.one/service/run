@@ -1,0 +1,29 @@
+#!/bin/bash
+# ZeroTier L4 Companion Service: keeps statusbar JSON synced and processes top-bar popover commands
+SVC_DIR="/run/appstore/services/zerotier.one"
+HELPER="/opt/games/usr/appstore/webapps/zerotier.one/backend/helper.sh"
+CMD_FILE="/run/appstore/statusbar/zerotier.one.cmd"
+SB_FILE="/run/appstore/statusbar/zerotier.one.json"
+
+mkdir -p "$SVC_DIR" /run/appstore/statusbar
+
+cleanup() {
+    rm -f "$SB_FILE" "$CMD_FILE"
+    exit 0
+}
+trap cleanup TERM INT
+
+echo "[zerotier.one] L4 companion service started (pid=$$ uid=$(id -u))"
+while true; do
+    if [ -f "$CMD_FILE" ]; then
+        act="$(cat "$CMD_FILE" 2>/dev/null | tr -d ' \r\n' || true)"
+        rm -f "$CMD_FILE"
+        if [ -n "$act" ] && [ -f "$HELPER" ]; then
+            /bin/bash "$HELPER" "$act" >/dev/null 2>&1 || true
+        fi
+    elif [ -f "$HELPER" ]; then
+        /bin/bash "$HELPER" status >/dev/null 2>&1 || true
+    fi
+    printf '{"app_id":"zerotier.one","pid":%d,"uid":%d,"ts":%d}\n' "$$" "$(id -u)" "$(date +%s)" > "$SVC_DIR/heartbeat.json"
+    sleep 3
+done

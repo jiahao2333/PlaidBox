@@ -1,0 +1,78 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,user-scalable=no">
+<title>车机硬件与画像监控 · Bench Monitor</title>
+<script src="./appstore-bridge.js"></script>
+<style>
+  :root { --bg:#080e1a; --card:rgba(17,24,39,0.82); --border:rgba(255,255,255,0.12); --txt:#f1f5f9; --mut:#94a3b8; --acc:#10b981; }
+  body.day { --bg:#eef2f7; --card:#ffffff; --border:rgba(15,23,42,0.10); --txt:#0f172a; --mut:#475569; }
+  * { box-sizing:border-box; }
+  body { margin:0; padding:22px; background:var(--bg); color:var(--txt); font-family:"Noto Sans CJK SC","PingFang SC",sans-serif; }
+  .head { display:flex; justify-content:space-between; align-items:center; margin-bottom:18px; gap:12px; flex-wrap:wrap; }
+  .pill { display:inline-flex; align-items:center; gap:6px; padding:6px 12px; border-radius:999px; background:rgba(16,185,129,0.16); border:1px solid rgba(52,211,153,0.45); color:#34d399; font-size:12px; font-weight:700; }
+  body.day .pill { color:#047857; }
+  .grid { display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:14px; margin-bottom:16px; }
+  @media (max-width:860px){ .grid{grid-template-columns:1fr;} }
+  .card { background:var(--card); border:1px solid var(--border); border-radius:18px; padding:18px; }
+  .k { font-size:12px; color:var(--mut); margin-bottom:6px; }
+  .v { font-size:20px; font-weight:900; font-family:ui-monospace,Menlo,monospace; }
+  .sub { font-size:12px; color:var(--mut); margin-top:6px; }
+  .btn { background:linear-gradient(135deg,#10b981,#059669); color:#fff; border:none; padding:10px 16px; border-radius:12px; font-weight:700; font-size:13px; cursor:pointer; }
+  pre { margin:0; padding:14px; border-radius:14px; background:#060a12; color:#93c5fd; font-size:12px; line-height:1.6; overflow:auto; }
+</style>
+</head>
+<body>
+  <div class="head">
+    <div>
+      <h1 style="margin:0;font-size:22px;">车机硬件与兼容画像监控 v2.0</h1>
+      <div style="font-size:12px;color:var(--mut);margin-top:4px;">纯 Chromium L3 应用 · 自动按 AMD (infoz) / Intel (ice) 算力自适应渲染</div>
+    </div>
+    <div style="display:flex;gap:10px;align-items:center;">
+      <span class="pill" id="tierBadge">探测中...</span>
+      <button class="btn" onclick="refresh()">立即刷新</button>
+    </div>
+  </div>
+  <div class="grid">
+    <div class="card"><div class="k">车机平台 / CPU</div><div class="v" id="platVal">--</div><div class="sub" id="cpuSub">--</div></div>
+    <div class="card"><div class="k">系统固件 / Chromium</div><div class="v" id="fwVal">--</div><div class="sub" id="chSub">--</div></div>
+    <div class="card"><div class="k">可用内存 / 车型屏幕</div><div class="v" id="memVal">--</div><div class="sub" id="vehSub">--</div></div>
+  </div>
+  <div class="card">
+    <div style="font-weight:800;margin-bottom:10px;">实时车辆 DataValue 与画像快照</div>
+    <pre id="rawBox">正在通过 TeslaAppStoreBridge 拉取...</pre>
+  </div>
+<script>
+async function refresh() {
+  try {
+    const [info, prof, dv] = await Promise.all([
+      window.TeslaAppStoreBridge.getSystemInfo(),
+      window.TeslaAppStoreBridge.getVehicleProfile(),
+      window.TeslaAppStoreBridge.readDataValues(['VAPI_gear','GUI_locale','VAPI_countryCode','GUI_temperatureUnits'])
+    ]);
+    const p = (prof && prof.vehicle_profile) || {};
+    document.getElementById('platVal').textContent = p.platform_label || p.platform || 'infoz';
+    document.getElementById('cpuSub').textContent = (info.cpu || p.cpu_model || '') + ' · ' + (p.cpu_isa_level || '');
+    document.getElementById('fwVal').textContent = 'v' + (p.firmware_version || '--');
+    document.getElementById('chSub').textContent = 'Chromium ' + (p.chromium_major || '--') + ' · GLIBC ' + (p.glibc_version || '--');
+    document.getElementById('memVal').textContent = (info.mem_avail_mb || 0) + ' MB';
+    document.getElementById('vehSub').textContent = 'Model ' + String(p.vehicle_model || '3').toUpperCase() + ' · ' + (p.screen_orientation || 'landscape');
+    document.getElementById('tierBadge').textContent = p.platform === 'ice' ? 'Intel 轻量节能渲染档' : 'AMD 高刷全特效档';
+    document.getElementById('rawBox').textContent = JSON.stringify({ vehicle_profile: p, system: info, datavalues: dv.values || {} }, null, 2);
+  } catch (e) {
+    document.getElementById('rawBox').textContent = '读取失败: ' + e;
+  }
+}
+try {
+  const ws = new WebSocket('ws://localhost:9010');
+  ws.onopen = () => ws.send(JSON.stringify({ method: 'AppFinishedLoading', params: {} }));
+  ws.onmessage = ev => {
+    try { const m = JSON.parse(ev.data); if (m.method === 'DayModeChanged' && m.params) document.body.classList.toggle('day', m.params.mode === 'day'); } catch(e){}
+  };
+} catch (e) {}
+refresh();
+setInterval(refresh, 5000);
+</script>
+</body>
+</html>

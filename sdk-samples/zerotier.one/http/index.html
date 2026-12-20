@@ -1,0 +1,340 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,user-scalable=no">
+<title>ZeroTier 车载异地组网 v1.1</title>
+<script src="./appstore-bridge.js"></script>
+<style>
+  :root {
+    --bg:#080d18; --card:rgba(17,24,39,0.86); --sub:rgba(15,23,42,0.72);
+    --bd:rgba(255,255,255,0.12); --txt:#f1f5f9; --mut:#94a3b8;
+    --acc:#3b82f6; --green:#10b981; --amber:#f59e0b;
+  }
+  body.day {
+    --bg:#eef2f7; --card:#ffffff; --sub:#f1f5f9;
+    --bd:rgba(15,23,42,0.11); --txt:#0f172a; --mut:#475569;
+  }
+  * { box-sizing:border-box; -webkit-tap-highlight-color:transparent; }
+  body {
+    margin:0; padding:18px 20px 26px; background:var(--bg); color:var(--txt);
+    font-family:"Noto Sans CJK SC","PingFang SC",-apple-system,sans-serif; user-select:none;
+  }
+  .head { display:flex; justify-content:space-between; align-items:center; gap:12px; margin-bottom:16px; flex-wrap:wrap; }
+  .badge { padding:6px 13px; border-radius:999px; font-size:12px; font-weight:800; }
+  .on { background:rgba(16,185,129,0.18); border:1px solid rgba(52,211,153,0.5); color:#34d399; }
+  .off { background:rgba(148,163,184,0.18); border:1px solid rgba(148,163,184,0.4); color:#cbd5e1; }
+  body.day .on { color:#047857; } body.day .off { color:#475569; }
+
+  .grid { display:grid; grid-template-columns:1.05fr 1fr; gap:16px; align-items:start; }
+  @media (max-width:880px){ .grid{grid-template-columns:1fr;} }
+  .card { background:var(--card); border:1px solid var(--bd); border-radius:20px; padding:18px; }
+  .card h2 { margin:0 0 8px; font-size:16px; font-weight:800; }
+  .mono { font-family:ui-monospace,Menlo,monospace; }
+  .row { display:flex; gap:8px; margin-top:10px; flex-wrap:wrap; align-items:center; }
+  input {
+    flex:1; min-width:140px; padding:10px 12px; border-radius:11px;
+    border:1px solid var(--bd); background:var(--sub); color:inherit; font-size:14px;
+  }
+  .btn {
+    padding:9px 14px; border-radius:11px; border:1px solid transparent; font-size:13px;
+    font-weight:700; cursor:pointer; color:#fff; background:linear-gradient(135deg,#f59e0b,#ea580c);
+  }
+  .btn:active { transform:scale(0.96); }
+  .btn-green { background:linear-gradient(135deg,#10b981,#059669); }
+  .btn-blue { background:linear-gradient(135deg,#3b82f6,#2563eb); }
+  .btn-sub { background:var(--sub); color:var(--txt); border-color:var(--bd); }
+  .btn-sm { padding:6px 10px; font-size:12px; border-radius:9px; }
+  .stat { font-size:26px; font-weight:900; margin:4px 0; letter-spacing:0.5px; }
+  .hint { font-size:12px; color:var(--mut); line-height:1.5; }
+
+  /* Built-in Touch Hex Keypad */
+  .keypad {
+    display:grid; grid-template-columns:repeat(6, 1fr); gap:6px; margin-top:10px;
+  }
+  .kbtn {
+    padding:10px 0; border-radius:10px; border:1px solid var(--bd); background:var(--sub);
+    color:var(--txt); font-size:15px; font-weight:800; cursor:pointer; text-align:center;
+  }
+  .kbtn:active { background:rgba(59,130,246,0.35); }
+  .kbtn.sp { font-size:12px; background:rgba(148,163,184,0.16); }
+
+  /* Saved Networks */
+  .net-chip {
+    display:inline-flex; align-items:center; gap:6px; padding:6px 10px; border-radius:10px;
+    border:1px solid var(--bd); background:var(--sub); font-size:12px; cursor:pointer;
+  }
+  .net-chip.active { border-color:rgba(16,185,129,0.65); background:rgba(16,185,129,0.14); }
+
+  /* Style Studio Pills */
+  .opt-group { margin-top:12px; }
+  .opt-lbl { font-size:12px; font-weight:700; color:var(--mut); margin-bottom:6px; }
+  .pill-row { display:flex; gap:6px; flex-wrap:wrap; }
+  .opt-pill {
+    padding:7px 11px; border-radius:10px; border:1px solid var(--bd); background:var(--sub);
+    color:var(--txt); font-size:12px; font-weight:700; cursor:pointer;
+  }
+  .opt-pill.sel {
+    background:rgba(59,130,246,0.22); border-color:#60a5fa; color:#93c5fd;
+  }
+  body.day .opt-pill.sel { color:#1d4ed8; background:rgba(59,130,246,0.14); }
+  .swatch {
+    width:26px; height:26px; border-radius:50%; border:2px solid transparent; cursor:pointer;
+  }
+  .swatch.sel { border-color:#fff; box-shadow:0 0 0 2px #3b82f6; }
+  .toast { margin-top:8px; font-size:12px; color:#38bdf8; min-height:18px; font-weight:600; }
+  body.day .toast { color:#0284c7; }
+</style>
+</head>
+<body>
+  <div class="head">
+    <div>
+      <h1 style="margin:0;font-size:21px;">ZeroTier 车载异地组网 <span class="mono" style="font-size:13px;color:var(--mut);">v1.1</span></h1>
+      <div class="hint">已接入 PlaidBox 顶栏胶囊引擎（支持自动避让原车位置/隐私图标 · 顶栏点击也可直接改网络 ID）</div>
+    </div>
+    <span class="badge off" id="stBadge">读取中...</span>
+  </div>
+
+  <div class="grid">
+    <!-- Left Column: Network Status + Built-in Touch Hex Keypad + Saved Networks -->
+    <div style="display:flex;flex-direction:column;gap:14px;">
+      <div class="card">
+        <div style="display:flex;justify-content:space-between;align-items:center;">
+          <div>
+            <div class="hint">当前虚拟局域网 IP (zt+)</div>
+            <div class="stat mono" id="ipVal">--</div>
+          </div>
+          <div style="display:flex;gap:8px;flex-wrap:wrap;">
+            <button class="btn btn-green" id="toggleBtn" onclick="doToggle()">启动 / 暂停</button>
+            <button class="btn btn-sub" id="tbBtn" onclick="toggleTopbar()">顶栏胶囊：开</button>
+          </div>
+        </div>
+        <div class="hint" id="modeTxt" style="margin-top:4px;">运行模式探测中...</div>
+      </div>
+
+      <div class="card">
+        <h2>修改 / 切换 16 位 ZeroTier 网络 ID</h2>
+        <div class="hint">支持直接点击下方车载触屏 16 进制键盘输入（无需依赖系统弹窗键盘），可保存备注到常用网络。</div>
+        <div class="row">
+          <input id="nwidIn" class="mono" maxlength="16" placeholder="16 位十六进制网络 ID">
+          <input id="netNameIn" style="max-width:150px;" maxlength="18" placeholder="备注名(可选)">
+          <button class="btn btn-blue" onclick="doSaveAndJoin()">加入网络</button>
+        </div>
+        <div class="keypad">
+          <button class="kbtn mono" onclick="kp('1')">1</button>
+          <button class="kbtn mono" onclick="kp('2')">2</button>
+          <button class="kbtn mono" onclick="kp('3')">3</button>
+          <button class="kbtn mono" onclick="kp('4')">4</button>
+          <button class="kbtn mono" onclick="kp('5')">5</button>
+          <button class="kbtn sp" onclick="kp('back')">⌫ 退格</button>
+          <button class="kbtn mono" onclick="kp('6')">6</button>
+          <button class="kbtn mono" onclick="kp('7')">7</button>
+          <button class="kbtn mono" onclick="kp('8')">8</button>
+          <button class="kbtn mono" onclick="kp('9')">9</button>
+          <button class="kbtn mono" onclick="kp('0')">0</button>
+          <button class="kbtn sp" onclick="kp('clear')">清空</button>
+          <button class="kbtn mono" onclick="kp('a')">a</button>
+          <button class="kbtn mono" onclick="kp('b')">b</button>
+          <button class="kbtn mono" onclick="kp('c')">c</button>
+          <button class="kbtn mono" onclick="kp('d')">d</button>
+          <button class="kbtn mono" onclick="kp('e')">e</button>
+          <button class="kbtn mono" onclick="kp('f')">f</button>
+        </div>
+        <div class="toast" id="msgBox"></div>
+        <div style="margin-top:10px;">
+          <div class="opt-lbl">常用网络收藏夹（点选即刻切换）</div>
+          <div class="pill-row" id="savedList"></div>
+        </div>
+      </div>
+    </div>
+
+    <!-- Right Column: Live Top-Bar Capsule Style Studio -->
+    <div class="card">
+      <h2>顶栏状态胶囊 · 样式自定义工作台</h2>
+      <div class="hint">修改后 &lt; 0.5 秒实时同步到屏幕最上方状态栏；开启「自动避让」后，当原车出现手机访问位置箭头/横幅时会自动右移或缩为紧凑模式。</div>
+
+      <div class="opt-group">
+        <div class="opt-lbl">视觉主题皮肤</div>
+        <div class="pill-row" id="themeRow"></div>
+      </div>
+
+      <div class="opt-group">
+        <div class="opt-lbl">显示内容模式</div>
+        <div class="pill-row" id="modeRow"></div>
+      </div>
+
+      <div class="opt-group">
+        <div class="opt-lbl">自定义顶栏前缀文字（支持中英文）</div>
+        <div class="pill-row" id="lblPresetRow" style="margin-bottom:8px;"></div>
+        <div class="row" style="margin-top:0;">
+          <input id="lblIn" maxlength="14" placeholder="如 ZT / 内网 / 家里NAS">
+          <button class="btn btn-blue btn-sm" onclick="applyCustomLabel()">应用前缀</button>
+        </div>
+      </div>
+
+      <div class="opt-group">
+        <div class="opt-lbl">在线指示灯颜色 & 状态点</div>
+        <div class="pill-row" id="dotRow" style="align-items:center;"></div>
+      </div>
+
+      <div class="opt-group">
+        <div class="opt-lbl">胶囊圆角 & 顶栏避让锚点</div>
+        <div class="pill-row" id="shapeRow"></div>
+      </div>
+    </div>
+  </div>
+
+<script>
+let cur = { online:false, show_topbar:true, network_id:'', style:{}, saved_networks:[] };
+let editingInput = false;
+
+function toB64(obj) {
+  const bytes = new TextEncoder().encode(JSON.stringify(obj));
+  let bin = '';
+  bytes.forEach(b => bin += String.fromCharCode(b));
+  return btoa(bin);
+}
+
+async function runHelper(argStr) {
+  const res = await window.TeslaAppStoreBridge.execHost(null, argStr);
+  if (res && res.stdout) {
+    try { return JSON.parse(res.stdout); } catch (e) {}
+  }
+  return { ok:false, message:(res && res.stdout) || (res && res.message) || '执行失败' };
+}
+
+function kp(key) {
+  const inp = document.getElementById('nwidIn');
+  editingInput = true;
+  if (key === 'back') inp.value = inp.value.slice(0, -1);
+  else if (key === 'clear') inp.value = '';
+  else if (inp.value.length < 16) inp.value += key;
+  document.getElementById('msgBox').textContent = `当前输入 ${inp.value.length}/16 位`;
+}
+
+async function applyStyle(patch) {
+  const r = await runHelper('style-b64 ' + toB64(patch));
+  if (r.ok) {
+    render(r);
+    document.getElementById('msgBox').textContent = '顶栏胶囊样式已实时更新！';
+  }
+}
+
+function applyCustomLabel() {
+  const v = document.getElementById('lblIn').value.trim();
+  if (!v) return;
+  applyStyle({ label: v });
+}
+
+function renderStyleStudio(st) {
+  const s = Object.assign({
+    label:'ZT', theme:'auto', display_mode:'full', dot:'green', radius:16, show_dot:true, anchor:'auto_left'
+  }, st || {});
+
+  const themes = [
+    ['auto','原车自适应'], ['frameless','原生无边框'], ['dark_glass','暗黑曜石'],
+    ['light_glass','纯白高亮'], ['cyber_tint','翡翠着色']
+  ];
+  document.getElementById('themeRow').innerHTML = themes.map(([k,n]) =>
+    `<button class="opt-pill ${s.theme===k?'sel':''}" onclick="applyStyle({theme:'${k}'})">${n}</button>`
+  ).join('');
+
+  const modes = [
+    ['full','完整 (前缀+IP)'], ['ip_only','仅显示 IP'], ['compact','极简短标'], ['dot_only','隐身纯圆点']
+  ];
+  document.getElementById('modeRow').innerHTML = modes.map(([k,n]) =>
+    `<button class="opt-pill ${s.display_mode===k?'sel':''}" onclick="applyStyle({display_mode:'${k}'})">${n}</button>`
+  ).join('');
+
+  const lbls = ['ZT','内网','家里NAS','VPN','LAN'];
+  document.getElementById('lblPresetRow').innerHTML = lbls.map(l =>
+    `<button class="opt-pill ${s.label===l?'sel':''}" onclick="document.getElementById('lblIn').value='${l}';applyStyle({label:'${l}'})">${l}</button>`
+  ).join('');
+  if (document.activeElement !== document.getElementById('lblIn')) {
+    document.getElementById('lblIn').value = s.label || 'ZT';
+  }
+
+  const dots = [
+    ['green','#10b981'], ['blue','#3b82f6'], ['cyan','#06b6d4'],
+    ['amber','#f59e0b'], ['purple','#8b5cf6'], ['red','#ef4444']
+  ];
+  document.getElementById('dotRow').innerHTML = dots.map(([k,hex]) =>
+    `<button class="swatch ${s.dot===k?'sel':''}" style="background:${hex}" title="${k}" onclick="applyStyle({dot:'${k}',show_dot:true})"></button>`
+  ).join('') + `<button class="opt-pill ${s.show_dot===false?'sel':''}" onclick="applyStyle({show_dot:${s.show_dot===false?'true':'false'}})">${s.show_dot===false?'已隐藏圆点':'隐藏圆点'}</button>`;
+
+  document.getElementById('shapeRow').innerHTML = `
+    <button class="opt-pill ${s.radius>=14?'sel':''}" onclick="applyStyle({radius:16})">全圆角胶囊</button>
+    <button class="opt-pill ${s.radius<14 && s.radius>=6?'sel':''}" onclick="applyStyle({radius:8})">微圆角方牌</button>
+    <button class="opt-pill ${s.radius<6?'sel':''}" onclick="applyStyle({radius:3})">极客硬朗角</button>
+    <button class="opt-pill ${s.anchor!=='auto_right'?'sel':''}" onclick="applyStyle({anchor:'auto_left'})">左侧图标后避让</button>
+    <button class="opt-pill ${s.anchor==='auto_right'?'sel':''}" onclick="applyStyle({anchor:'auto_right'})">右侧气囊前避让</button>
+  `;
+}
+
+function render(d) {
+  if (!d || !d.ok) return;
+  cur = d;
+  const b = document.getElementById('stBadge');
+  b.textContent = d.online ? '已连接 ONLINE' : '已暂停 OFFLINE';
+  b.className = 'badge ' + (d.online ? 'on' : 'off');
+  document.getElementById('ipVal').textContent = d.online ? (d.virtual_ip || '获取中...') : '— (未连接)';
+  document.getElementById('modeTxt').textContent = (d.mode === 'real-tun'
+    ? '实车内核 /dev/net/tun + zerotier-one 原生模式'
+    : 'QEMU 台架仿真预览模式（实车内置 tun.ko 自动切换原生模式）') + ' · Node ' + (d.node_id || '');
+  document.getElementById('toggleBtn').textContent = d.online ? '暂停 ZeroTier' : '启动 ZeroTier';
+  document.getElementById('tbBtn').textContent = d.show_topbar ? '顶栏胶囊：已开启' : '顶栏胶囊：已隐藏';
+
+  const inp = document.getElementById('nwidIn');
+  if (!editingInput && document.activeElement !== inp && d.network_id) {
+    inp.value = d.network_id;
+  }
+
+  const saved = d.saved_networks || [];
+  document.getElementById('savedList').innerHTML = saved.map(n => `
+    <div class="net-chip ${n.id===d.network_id?'active':''}" onclick="quickJoin('${n.id}')">
+      <b>${n.name || '未命名'}</b>
+      <span class="mono" style="opacity:0.75">${n.id}</span>
+    </div>`).join('') || '<span class="hint">暂无收藏网络</span>';
+
+  renderStyleStudio(d.style);
+}
+
+async function refresh() { render(await runHelper('status')); }
+async function doToggle() { render(await runHelper('toggle')); }
+async function toggleTopbar() { render(await runHelper('topbar ' + (cur.show_topbar ? 'off' : 'on'))); }
+async function quickJoin(id) {
+  editingInput = false;
+  const r = await runHelper('join ' + id);
+  document.getElementById('msgBox').textContent = r.ok ? (`已切换网络 ${r.network_id} -> ${r.virtual_ip}`) : (r.message || '切换失败');
+  if (r.ok) render(r);
+}
+async function doSaveAndJoin() {
+  const id = document.getElementById('nwidIn').value.trim().toLowerCase();
+  const name = document.getElementById('netNameIn').value.trim();
+  if (!/^[0-9a-f]{16}$/.test(id)) {
+    document.getElementById('msgBox').textContent = '请输入完整的 16 位十六进制 Network ID（0-9 / a-f）';
+    return;
+  }
+  editingInput = false;
+  const r = name
+    ? await runHelper('save-net-b64 ' + toB64({ id, name }))
+    : await runHelper('join ' + id);
+  document.getElementById('msgBox').textContent = r.ok ? (`已加入网络 ${r.network_id} -> 虚拟 IP ${r.virtual_ip}`) : (r.message || '加入失败');
+  if (r.ok) {
+    document.getElementById('netNameIn').value = '';
+    render(r);
+  }
+}
+
+try {
+  const ws = new WebSocket('ws://localhost:9010');
+  ws.onopen = () => ws.send(JSON.stringify({ method:'AppFinishedLoading', params:{} }));
+  ws.onmessage = ev => {
+    try { const m = JSON.parse(ev.data); if (m.method === 'DayModeChanged' && m.params) document.body.classList.toggle('day', m.params.mode === 'day'); } catch(e){}
+  };
+} catch (e) {}
+refresh();
+setInterval(refresh, 4000);
+</script>
+</body>
+</html>

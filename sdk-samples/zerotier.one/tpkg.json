@@ -1,0 +1,60 @@
+{
+  "schema": "tesla-tpkg/v2",
+  "app_id": "zerotier.one",
+  "name": "ZeroTier 车载异地组网",
+  "launcher_title_ascii": "ZeroTier",
+  "summary": "L4 异地虚拟局域网组网工具：顶栏实时状态胶囊支持全样式自定义、原生图标动态避让，点击即可弹出车载触屏十六进制键盘修改网络 ID。",
+  "category": "tools",
+  "type": "webapp",
+  "surfaces": [
+    "dock",
+    "statusbar",
+    "switch"
+  ],
+  "switch_meta": {
+    "title": "ZeroTier 车载异地组网",
+    "subtitle_on": "虚拟局域网在线",
+    "subtitle_off": "已暂停组网",
+    "default_enabled": true
+  },
+  "version": "1.2.1",
+  "glyph": "ZT",
+  "color": "linear-gradient(135deg,#f59e0b,#ea580c)",
+  "permission_level": "L4",
+  "permissions": [
+    "net.internet",
+    "vehicle.bridge_9010",
+    "vehicle.dv_read",
+    "fs.usb_media",
+    "fs.persistent_rw",
+    "host.root_exec",
+    "host.companion_service",
+    "drive.allow_in_drive"
+  ],
+  "runtime": {
+    "allow_in_drive": true,
+    "network_mode": "internet",
+    "allowed_domains": [],
+    "cgroup_memory_mb": 512
+  },
+  "compatibility": {
+    "platforms": [
+      "infoz",
+      "ice"
+    ],
+    "fw_min": "2024.14",
+    "fw_max": "",
+    "min_chromium": 120,
+    "vehicles": [
+      "3",
+      "y",
+      "s",
+      "x",
+      "ct"
+    ],
+    "orientations": [
+      "landscape"
+    ]
+  },
+  "changelog": "v1.2.1 新增 on-stop/on-uninstall 守护进程与防火墙清理钩子及离线 ECDSA 包签名"
+}

@@ -1,0 +1,40 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,user-scalable=no">
+<title>哨兵与 U 盘文件浏览器 (L3)</title>
+<script src="./appstore-bridge.js"></script>
+<style>
+  body { margin:0; padding:22px; background:#090e1a; color:#f1f5f9; font-family:"Noto Sans CJK SC","PingFang SC",sans-serif; }
+  .card { background:rgba(17,24,39,0.85); border:1px solid rgba(168,85,247,0.35); border-radius:18px; padding:18px; }
+  button { background:#7c3aed; color:#fff; border:none; border-radius:10px; padding:9px 14px; font-weight:700; margin-right:8px; cursor:pointer; }
+  pre { background:#050811; border-radius:12px; padding:14px; color:#ddd6fe; font-size:13px; overflow:auto; max-height:60vh; }
+</style>
+</head>
+<body>
+  <div class="card">
+    <h2 style="margin-top:0;">哨兵与 U 盘文件浏览器 <small style="color:#c4b5fd;">(L3 只读宿主机文件权限)</small></h2>
+    <p style="color:#94a3b8;font-size:13px;">拥有 L3 宿主机文件浏览与车辆信号读权限，但不具备 L4 Root 命令执行权限（最小权限原则演示）。</p>
+    <div style="margin-bottom:12px;">
+      <button onclick="ls('/media')">查看 /media (U盘)</button>
+      <button onclick="ls('/opt/games/usr/appstore')">查看 /opt/games/usr/appstore</button>
+      <button onclick="ls('/var/log')">查看 /var/log</button>
+    </div>
+    <pre id="out">正在加载...</pre>
+  </div>
+<script>
+async function ls(p) {
+  const res = await window.TeslaAppStoreBridge.listFiles(p);
+  document.getElementById('out').textContent = res.ok
+    ? (p + '\n' + res.entries.map(e => (e.type === 'dir' ? '[DIR]  ' : '[FILE] ') + e.name).join('\n'))
+    : ('错误: ' + (res.message || JSON.stringify(res)));
+}
+try {
+  const ws = new WebSocket('ws://localhost:9010');
+  ws.onopen = () => ws.send(JSON.stringify({ method: 'AppFinishedLoading', params: {} }));
+} catch (e) {}
+ls('/opt/games/usr/appstore');
+</script>
+</body>
+</html>

@@ -1,0 +1,30 @@
+# Signing private keys & secrets (NEVER commit!)
+*.key
+*private*
+*.pem.priv
+.env
+.env.*
+server/data/
+server/runtime-*/
+*.db
+*.db-journal
+*.sqlite*
+
+# Build & release artifacts / simulator dumps
+dist/*.tar.gz
+dist/*.sha256
+repos/
+build-*/
+extracted/
+logs/
+*.qcow2
+*.img
+*.ppm
+
+# OS & Python caches
+.DS_Store
+._*
+__pycache__/
+*.pyc
+*.pyo
+.pytest_cache/

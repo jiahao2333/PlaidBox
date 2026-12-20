@@ -1,0 +1,47 @@
+{
+  "schema": "tesla-tpkg/v2",
+  "app_id": "carinfo.dash",
+  "name": "车辆状态与信号仪表",
+  "launcher_title_ascii": "Car Dash",
+  "summary": "离线接入原厂 ChromiumWebAppAdapter (:9010) 实时查看档位、昼夜模式、语言与 JSON-RPC 帧流。",
+  "category": "tools",
+  "type": "webapp",
+  "version": "1.1.0",
+  "glyph": "车",
+  "color": "linear-gradient(135deg,#f59e0b,#ea580c)",
+  "permission_level": "L2",
+  "permissions": [
+    "vehicle.bridge_9010",
+    "drive.allow_in_drive"
+  ],
+  "runtime": {
+    "allow_in_drive": true,
+    "network_mode": "offline",
+    "allowed_domains": [],
+    "cgroup_memory_mb": 256
+  },
+  "changelog": "v1.1.0 修复启动器 ASCII 标题兼容并支持 v2 权限管理",
+  "compatibility": {
+    "platforms": [
+      "infoz",
+      "ice"
+    ],
+    "fw_min": "2023.20",
+    "fw_max": "",
+    "min_chromium": 100,
+    "vehicles": [
+      "3",
+      "y",
+      "s",
+      "x",
+      "ct"
+    ],
+    "orientations": [
+      "landscape",
+      "portrait"
+    ]
+  },
+  "surfaces": [
+    "dock"
+  ]
+}

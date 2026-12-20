@@ -1,0 +1,13 @@
+{
+    "allowed":
+        [
+            "AppFinishedLoading",
+            "debugLog",
+            "VehicleInfo",
+            "DayModeChanged",
+            "LanguageChanged",
+            "TextSizeChanged",
+            "VehicleShiftStateChanged",
+            "TemperatureUnitChanged"
+        ]
+}

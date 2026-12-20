@@ -1,0 +1,75 @@
+#!/bin/bash
+# sys.hud — Headless StatusBar-Only Telemetry Daemon (Zero Dock Icon, Zero HTML!)
+# Reads real /proc/stat (delta CPU %), /proc/meminfo, and /proc/net/dev (RX KB/s)
+set -euo pipefail
+
+DATA_DIR="/opt/games/var/Plugin.sys.hud"
+CFG_FILE="$DATA_DIR/style.json"
+SB_FILE="/run/appstore/statusbar/sys.hud.json"
+mkdir -p "$DATA_DIR" /run/appstore/statusbar
+
+if [ ! -f "$CFG_FILE" ]; then
+    printf '{"theme":"auto","display_mode":"full","label":"CPU","radius":16}\n' > "$CFG_FILE"
+fi
+
+read_cpu() {
+    awk '/^cpu / {idle=$5+$6; total=0; for(i=2;i<=NF;i++) total+=$i; print idle, total; exit}' /proc/stat 2>/dev/null || echo "0 1"
+}
+
+read_rx_bytes() {
+    awk -F'[: ]+' 'NR>2 && $1 !~ /^lo$/ && $2 != "" {sum+=$3} END {printf "%.0f\n", sum+0}' /proc/net/dev 2>/dev/null || echo "0"
+}
+
+read -r prev_idle prev_tot <<< "$(read_cpu)"
+prev_rx="$(read_rx_bytes)"
+
+echo "[sys.hud] Headless statusbar-only telemetry started (pid=$$)"
+
+while true; do
+    sleep 2
+    read -r cur_idle cur_tot <<< "$(read_cpu)"
+    cur_rx="$(read_rx_bytes)"
+
+    di=$((cur_idle - prev_idle))
+    dt=$((cur_tot - prev_tot))
+    [ "$dt" -gt 0 ] || dt=1
+    cpu_pct=$(( (100 * (dt - di)) / dt ))
+    [ "$cpu_pct" -lt 0 ] && cpu_pct=0
+    [ "$cpu_pct" -gt 100 ] && cpu_pct=100
+
+    drx=$((cur_rx - prev_rx))
+    [ "$drx" -lt 0 ] && drx=0
+    kbps=$(( drx / 2048 ))
+    if [ "$kbps" -ge 1024 ]; then
+        spd_txt="$(awk -v k="$kbps" 'BEGIN{printf "%.1fM/s", k/1024.0}')"
+    else
+        spd_txt="${kbps}K/s"
+    fi
+
+    mem_txt="$(awk '/MemTotal:/{t=$2} /MemAvailable:/{a=$2} END{if(t>0) printf "RAM %.1f/%.1fG", (t-a)/1048576.0, t/1048576.0; else print "RAM --"}' /proc/meminfo 2>/dev/null || echo "RAM --")"
+
+    prev_idle="$cur_idle"
+    prev_tot="$cur_tot"
+    prev_rx="$cur_rx"
+
+    dot="green"
+    if [ "$cpu_pct" -ge 80 ]; then dot="red"
+    elif [ "$cpu_pct" -ge 50 ]; then dot="amber"
+    fi
+
+    theme="$(jq -r '.theme // "auto"' "$CFG_FILE" 2>/dev/null || echo "auto")"
+    dmode="$(jq -r '.display_mode // "full"' "$CFG_FILE" 2>/dev/null || echo "full")"
+    lbl="$(jq -r '.label // "CPU"' "$CFG_FILE" 2>/dev/null || echo "CPU")"
+    rad="$(jq -r '.radius // 16' "$CFG_FILE" 2>/dev/null || echo 16)"
+
+    det="${cpu_pct}% · ↓${spd_txt}"
+    sub="${mem_txt} · 纯顶栏免图标组件"
+
+    tmp="${SB_FILE}.tmp.$$"
+    jq -n --arg id "sys.hud" --arg lbl "$lbl" --arg det "$det" \
+          --arg tit "顶栏算力与网速微胶囊" --arg sub "$sub" \
+          --arg dot "$dot" --arg theme "$theme" --arg dmode "$dmode" \
+          --argjson rad "$rad" --arg ts "$(date -Iseconds)" \
+          '{app_id:$id, label:$lbl, detail:$det, title:$tit, subtitle:$sub, dot:$dot, online:true, theme:$theme, display_mode:$dmode, radius:$rad, show_dot:true, anchor:"auto_left", updated_at:$ts}' > "$tmp"
+    mv -f "$tmp" "$SB_FILE"
+done

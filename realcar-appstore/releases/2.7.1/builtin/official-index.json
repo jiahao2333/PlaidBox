@@ -1,0 +1,312 @@
+{
+  "schema": "tesla-appstore-index/v2",
+  "repo": {
+    "id": "official",
+    "name": "官方精选源",
+    "maintainer": "PlaidBox Official Team",
+    "homepage": "http://192.168.90.2:18088/official-v2",
+    "updated_at": "2026-12-20T12:11:43Z",
+    "pubkey_ecdsa_p256_pem": "-----BEGIN PUBLIC KEY-----\nMFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEASa/OVDEZJuKYEFm+2A810yCRafu\n6/h9m2mIe4VgTY00u9kIdkeU1yHIjwE4G+Jz6TD51npnxDMkhsu754TXHg==\n-----END PUBLIC KEY-----\n",
+    "pubkey_sha256": "0d614c87ac8ccd863af4cc1452b8d16675f428401c298b57c4b40185a4a78e4c"
+  },
+  "packages": [
+    {
+      "app_id": "bench.mon",
+      "name": "车机硬件与画像监控",
+      "launcher_title_ascii": "Bench Monitor",
+      "summary": "纯 Chromium L3 硬件监控台：实时读取 AMD/Intel 兼容画像、CPU/内存、系统固件与车辆信号，按处理器性能自动调节画质。",
+      "category": "tools",
+      "type": "webapp",
+      "surfaces": [
+        "dock"
+      ],
+      "switch_meta": {},
+      "version": "2.0.0",
+      "glyph": "BM",
+      "color": "linear-gradient(135deg,#10b981,#047857)",
+      "icon_url": "http://192.168.90.2:18088/official-v2/icons/bench.mon.png",
+      "package_url": "http://192.168.90.2:18088/official-v2/pkgs/bench.mon-2.0.0.tpkg.tar.gz",
+      "sha256": "66539e5f2be916d27ce9123161c1a7a5f62ab844de397a5aebb3e1cffac03828",
+      "size_bytes": 15933,
+      "min_os_arch": "x86_64",
+      "max_glibc": "2.34",
+      "min_store_version": "",
+      "permission_level": "L3",
+      "permissions": [
+        "net.internet",
+        "vehicle.bridge_9010",
+        "vehicle.dv_read",
+        "fs.usb_media",
+        "fs.persistent_rw",
+        "drive.allow_in_drive"
+      ],
+      "runtime": {
+        "allow_in_drive": true,
+        "network_mode": "internet",
+        "allowed_domains": [],
+        "cgroup_memory_mb": 512
+      },
+      "compatibility": {
+        "platforms": [
+          "infoz",
+          "ice"
+        ],
+        "fw_min": "2023.20",
+        "fw_max": "",
+        "min_chromium": 100,
+        "vehicles": [
+          "3",
+          "y",
+          "s",
+          "x",
+          "ct"
+        ],
+        "orientations": [
+          "landscape",
+          "portrait"
+        ]
+      },
+      "changelog": "v2.0.0：全面重构为纯 Chromium L3 硬件与兼容画像监控台，支持按 AMD/Intel 自动调节画质"
+    },
+    {
+      "app_id": "carinfo.dash",
+      "name": "车辆状态与信号仪表",
+      "launcher_title_ascii": "Car Dash",
+      "summary": "离线接入原厂 ChromiumWebAppAdapter (:9010) 实时查看档位、昼夜模式、语言与 JSON-RPC 帧流。",
+      "category": "tools",
+      "type": "webapp",
+      "surfaces": [
+        "dock"
+      ],
+      "switch_meta": {},
+      "version": "1.1.0",
+      "glyph": "车",
+      "color": "linear-gradient(135deg,#f59e0b,#ea580c)",
+      "icon_url": "http://192.168.90.2:18088/official-v2/icons/carinfo.dash.png",
+      "package_url": "http://192.168.90.2:18088/official-v2/pkgs/carinfo.dash-1.1.0.tpkg.tar.gz",
+      "sha256": "9ff6f50c8c22c2f224e2abbf56edf0c2c8592c0241ff1cf107b491ff416c1506",
+      "size_bytes": 14405,
+      "min_os_arch": "x86_64",
+      "max_glibc": "2.34",
+      "min_store_version": "",
+      "permission_level": "L2",
+      "permissions": [
+        "vehicle.bridge_9010",
+        "drive.allow_in_drive"
+      ],
+      "runtime": {
+        "allow_in_drive": true,
+        "network_mode": "offline",
+        "allowed_domains": [],
+        "cgroup_memory_mb": 256
+      },
+      "compatibility": {
+        "platforms": [
+          "infoz",
+          "ice"
+        ],
+        "fw_min": "2023.20",
+        "fw_max": "",
+        "min_chromium": 100,
+        "vehicles": [
+          "3",
+          "y",
+          "s",
+          "x",
+          "ct"
+        ],
+        "orientations": [
+          "landscape",
+          "portrait"
+        ]
+      },
+      "changelog": "v1.1.0 修复启动器 ASCII 标题兼容并支持 v2 权限管理"
+    },
+    {
+      "app_id": "sys.hud",
+      "name": "顶栏算力与网速微胶囊",
+      "launcher_title_ascii": "Sys HUD",
+      "summary": "纯顶栏状态胶囊组件（无 Dock 图标、免刷新车机 UI 秒装秒用）：实时监测车机 CPU 负载、内存占用与实时网速，点击可切换透明/深色/紧凑样式。",
+      "category": "tools",
+      "type": "webapp",
+      "surfaces": [
+        "statusbar"
+      ],
+      "switch_meta": {},
+      "version": "1.1.0",
+      "glyph": "顶栏",
+      "color": "linear-gradient(135deg,#2563eb,#06b6d4)",
+      "icon_url": "http://192.168.90.2:18088/official-v2/icons/sys.hud.png",
+      "package_url": "http://192.168.90.2:18088/official-v2/pkgs/sys.hud-1.1.0.tpkg.tar.gz",
+      "sha256": "0641e7d7523e1438d0746fc829c2f288a0f7584b7ee33191c2d45404f0e286f7",
+      "size_bytes": 11374,
+      "min_os_arch": "x86_64",
+      "max_glibc": "2.34",
+      "min_store_version": "",
+      "permission_level": "L4",
+      "permissions": [
+        "net.internet",
+        "vehicle.bridge_9010",
+        "vehicle.dv_read",
+        "fs.usb_media",
+        "fs.persistent_rw",
+        "host.root_exec",
+        "host.companion_service",
+        "drive.allow_in_drive"
+      ],
+      "runtime": {
+        "allow_in_drive": true,
+        "network_mode": "internet",
+        "allowed_domains": [],
+        "cgroup_memory_mb": 512
+      },
+      "compatibility": {
+        "platforms": [
+          "infoz",
+          "ice"
+        ],
+        "fw_min": "2024.14",
+        "fw_max": "",
+        "min_chromium": 0,
+        "vehicles": [
+          "3",
+          "y",
+          "s",
+          "x",
+          "ct"
+        ],
+        "orientations": [
+          "landscape",
+          "portrait"
+        ]
+      },
+      "changelog": "v1.1.0 优化网速采样平滑度，支持升级免刷新热重启伴生采集进程"
+    },
+    {
+      "app_id": "sys.hud",
+      "name": "顶栏算力与网速微胶囊",
+      "launcher_title_ascii": "Sys HUD",
+      "summary": "纯顶栏状态胶囊组件（无 Dock 图标、免刷新车机 UI 秒装秒用）：实时监测车机 CPU 负载、内存占用与实时网速，点击可切换透明/深色/紧凑样式。",
+      "category": "tools",
+      "type": "webapp",
+      "surfaces": [
+        "statusbar"
+      ],
+      "switch_meta": {},
+      "version": "1.0.0",
+      "glyph": "顶栏",
+      "color": "linear-gradient(135deg,#2563eb,#06b6d4)",
+      "icon_url": "http://192.168.90.2:18088/official-v2/icons/sys.hud.png",
+      "package_url": "http://192.168.90.2:18088/official-v2/pkgs/sys.hud-1.0.0.tpkg.tar.gz",
+      "sha256": "1a32921914462c10743ff21d32e0be3f4b63b6920163dfd139766eaacfa495d3",
+      "size_bytes": 10514,
+      "min_os_arch": "x86_64",
+      "max_glibc": "2.34",
+      "min_store_version": "",
+      "permission_level": "L4",
+      "permissions": [
+        "net.internet",
+        "vehicle.bridge_9010",
+        "vehicle.dv_read",
+        "fs.usb_media",
+        "fs.persistent_rw",
+        "host.root_exec",
+        "host.companion_service",
+        "drive.allow_in_drive"
+      ],
+      "runtime": {
+        "allow_in_drive": true,
+        "network_mode": "internet",
+        "allowed_domains": [],
+        "cgroup_memory_mb": 512
+      },
+      "compatibility": {
+        "platforms": [
+          "infoz",
+          "ice"
+        ],
+        "fw_min": "2023.12",
+        "fw_max": "",
+        "min_chromium": 0,
+        "vehicles": [
+          "3",
+          "y",
+          "s",
+          "x",
+          "ct"
+        ],
+        "orientations": [
+          "landscape",
+          "portrait"
+        ]
+      },
+      "changelog": "v1.0.0 初始版本：顶栏 CPU 与网速微胶囊（兼容老固件 2023.12+）"
+    }
+  ],
+  "hero": {
+    "autoplay_ms": 6500,
+    "banners": [
+      {
+        "id": "hero-cockpit-v2",
+        "enabled": true,
+        "type": "app",
+        "app_id": "root.cockpit",
+        "source_id": "geek-community",
+        "title": "Root Cockpit v2.0 · 触屏文件与持久真终端",
+        "subtitle": "服务端动态主推：四区三态触屏文件管理器 + 抽屉式 /dev/ptmx 多会话持久真终端，支持空闲目录联动与在线原子编辑。",
+        "badges": [
+          "官方主推",
+          "v2.0 重构",
+          "L4 满血Root"
+        ],
+        "gradient": "linear-gradient(135deg, #0f2043 0%, #1c3566 52%, #0e4a52 100%)",
+        "cta_text": "立即体验 v2.0",
+        "action": "app"
+      },
+      {
+        "id": "hero-zerotier",
+        "enabled": true,
+        "type": "app",
+        "app_id": "zerotier.one",
+        "source_id": "geek-community",
+        "title": "ZeroTier 车载异地组网 · 顶栏胶囊实时监控",
+        "subtitle": "L4 异地虚拟局域网组网工具：顶栏实时状态胶囊支持全样式自定义与原车位置图标动态避让。",
+        "badges": [
+          "极客精选",
+          "全形态 · Dock+顶栏+开关"
+        ],
+        "gradient": "linear-gradient(135deg, #1b1747 0%, #37236b 55%, #164e63 100%)",
+        "cta_text": "查看组网详情",
+        "action": "app"
+      },
+      {
+        "id": "hero-announce",
+        "enabled": true,
+        "type": "announcement",
+        "app_id": "",
+        "source_id": "",
+        "title": "PlaidBox v2.7 · 零补丁纯 Chromium 开放生态",
+        "subtitle": "全量软件源与商店热更新均经离线 ECDSA P-256 强验签，支持双层商店强制更新保护与防变砖安全阀。",
+        "badges": [
+          "官方公告",
+          "ECDSA 防劫持"
+        ],
+        "gradient": "linear-gradient(135deg, #0c2c3a 0%, #0f4c5c 52%, #1d3557 100%)",
+        "cta_text": "检查商店更新",
+        "action": "self_update"
+      }
+    ],
+    "updated_at": "2026-12-20T11:50:33Z"
+  },
+  "self_update": {
+    "version": "2.7.1",
+    "package_url": "http://192.168.90.2:18088/official-v2/pkgs/appstore.core-2.7.1.tpkg.tar.gz",
+    "sha256": "5544947f3b38e6880885b954bd4923042e4817e48f4fd7ed7f201b4475408a42",
+    "size_bytes": 473370,
+    "notes": "PlaidBox v2.7.1 正式版：服务端 Hero 多卡轮播推送 + 双层商店强制更新保护 + 匿名车机运营统计",
+    "force": true,
+    "min_required_version": "2.7.1",
+    "force_title": "PlaidBox v2.7.1 核心安全强制更新",
+    "force_message": "官方服务端已下发必装通信协议与验签安全更新，请点击下方一键完成 2 秒无感热升级后继续使用商店。"
+  }
+}

@@ -1,0 +1,15 @@
+#!/bin/bash
+set -euo pipefail
+SVC_DIR="/run/appstore/services/root.cockpit"
+APP_DIR="/opt/games/usr/appstore/webapps/root.cockpit"
+mkdir -p "$SVC_DIR" "/opt/games/var/Plugin.root.cockpit"
+
+# Copy cockpit-d to executable tmpfs (/run) to comply with /opt/games/usr noexec mount
+if [ -f "$APP_DIR/bin/cockpit-d" ]; then
+    cp -f "$APP_DIR/bin/cockpit-d" "$SVC_DIR/cockpit-d"
+    chmod 755 "$SVC_DIR/cockpit-d"
+    exec "$SVC_DIR/cockpit-d"
+fi
+
+echo "[root.cockpit] ERROR: missing $APP_DIR/bin/cockpit-d" >&2
+exit 1

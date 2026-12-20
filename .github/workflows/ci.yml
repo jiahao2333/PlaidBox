@@ -1,0 +1,65 @@
+name: PlaidBox Client & SDK CI
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+
+jobs:
+  audit-and-lint:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Security Audit (Zero Private Keys & Zero AppleDouble)
+        run: |
+          python3 - <<'PY'
+          import os, subprocess
+          files = subprocess.check_output(["git", "ls-files"], text=True).splitlines()
+          for f in files:
+              assert not f.endswith(".key"), f"Private key committed: {f}"
+              assert not os.path.basename(f).startswith("._"), f"AppleDouble committed: {f}"
+              if os.path.isfile(f) and os.path.getsize(f) < 5 * 1024 * 1024:
+                  data = open(f, "rb").read()
+                  marker = b"PRIVATE" + b" KEY-----"
+                  assert marker not in data, f"Private key material found in: {f}"
+          print(f"SECURITY_AUDIT_PASS ({len(files)} tracked files)")
+          PY
+
+      - name: Lint SDK, Shell & Car WebApp JS
+        run: |
+          python3 -m py_compile sdk/tesla_app_sdk.py
+          bash -n realcar-appstore/bin/appstore-ctl.sh
+          bash -n realcar-appstore/bin/plaidbox-boot-hook.sh
+          bash -n realcar-appstore/releases/*/bin/appstore-ctl.sh
+          bash -n sdk-samples/root.cockpit/service/run
+          bash -n sdk-samples/root.cockpit/backend/helper.sh
+          python3 - <<'PY'
+          import re, subprocess, tempfile, os
+          for p in (
+              "realcar-appstore/webapps/appstore.hub/http/index.html",
+              "sdk-samples/root.cockpit/http/index.html",
+          ):
+              txt = open(p, encoding="utf-8").read()
+              for sc in re.findall(r"<script(?![^>]*src=)[^>]*>(.*?)</script>", txt, flags=re.S):
+                  with tempfile.NamedTemporaryFile("w", suffix=".js", delete=False) as tf:
+                      tf.write(sc); jp = tf.name
+                  try:
+                      subprocess.run(["node", "--check", jp], check=True)
+                  finally:
+                      os.unlink(jp)
+              print(f"JS_OK: {p}")
+          PY
+
+      - name: Smoke Test Developer SDK Pack & Static Signed Repo Build
+        run: |
+          TMP=$(mktemp -d)
+          python3 sdk/tesla_app_sdk.py keygen -o "$TMP/keys" --name ci
+          python3 sdk/tesla_app_sdk.py pack sdk-samples/root.cockpit -o "$TMP/pkgs" --sign-key "$TMP/keys/ci.key"
+          python3 sdk/tesla_app_sdk.py repo-build "$TMP/pkgs" -o "$TMP/repo" \
+            --repo-id ci-test --repo-name "CI Test Repo" --base-url "https://example.invalid/repo" \
+            --sign-key "$TMP/keys/ci.key"
+          test -s "$TMP/repo/index.json"
+          test -s "$TMP/repo/index.json.sig"
+          rm -rf "$TMP"

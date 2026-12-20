@@ -1,0 +1,11 @@
+#!/bin/bash
+# ssh.keepalive boot initializer — registers switch state on boot & keeps heartbeat synced
+set -euo pipefail
+HELPER="/opt/games/usr/appstore/webapps/ssh.keepalive/backend/helper.sh"
+echo "[ssh.keepalive] Headless switch-only companion initialized (pid=$$)"
+while true; do
+    if [ -f "$HELPER" ]; then
+        /bin/bash "$HELPER" switch-status >/dev/null 2>&1 || true
+    fi
+    sleep 10
+done
