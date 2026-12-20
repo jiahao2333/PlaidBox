@@ -69,6 +69,7 @@ jobs:
       - name: Audit Compiled Binaries (Self-Test, GLIBC <= 2.34 & Zero AVX2)
         run: |
           set -euo pipefail
+          sudo install -D -m 755 realcar-appstore/bin/appstore-ctl.sh /opt/games/usr/appstore/bin/appstore-ctl.sh
           /tmp/pb-bins/appstore-daemon --version
           /tmp/pb-bins/appstore-daemon --self-test
           /tmp/pb-bins/plaidbox-statusbar --version
