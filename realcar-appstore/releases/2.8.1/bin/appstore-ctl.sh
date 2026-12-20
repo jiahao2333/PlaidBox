@@ -16,7 +16,7 @@
 set -euo pipefail
 
 STORE_DIR="${APPSTORE_DIR:-/opt/games/usr/appstore}"
-CUR_VER="$(cat "$STORE_DIR/current_version" 2>/dev/null | tr -d ' \r\n' || echo "2.8.0")"
+CUR_VER="$(cat "$STORE_DIR/current_version" 2>/dev/null | tr -d ' \r\n' || echo "2.8.1")"
 REL_DIR="$STORE_DIR/releases/$CUR_VER"
 RUN_DIR="/run/appstore"
 STATE_LOCK="$RUN_DIR/state.lock"
@@ -319,7 +319,7 @@ plaidbox_client_hdr() {
             fwv="$(echo "$vp" | jq -r '.firmware_version // "unknown"' 2>/dev/null || echo unknown)"
         fi
     fi
-    printf 'X-PlaidBox-Client: PlaidBox/%s; platform=%s; model=%s; fw=%s' "${CUR_VER:-2.8.0}" "$plat" "$vmod" "$fwv"
+    printf 'X-PlaidBox-Client: PlaidBox/%s; platform=%s; model=%s; fw=%s' "${CUR_VER:-2.8.1}" "$plat" "$vmod" "$fwv"
 }
 
 fetch_url_to_file() {
@@ -3767,6 +3767,16 @@ cmd_rollback_self_update() {
         '{ok:true, action:"rollback", from:$from, to:$to, rolled_back:false, at:$ts}' > "$LAST_UPD_FILE"
 }
 
+cmd_popup() {
+    local msg="${1:-}"
+    local color="${2:-#e2e8f0}"
+    [ -n "$msg" ] || return 0
+    command -v dbus-send >/dev/null 2>&1 || return 0
+    dbus-send --system --dest=com.tesla.CenterDisplayDbus --type=method_call \
+        /CenterDisplayDbus com.tesla.CenterDisplayDbus.displayMessage \
+        "string:${msg}" "string:${color}" >/dev/null 2>&1 || true
+}
+
 cmd_reload_ui() {
     cmd_check_park >/dev/null || die "Safety interlock: vehicle must be in Park (P) before reloading QtCar UI"
     sv restart qtcar
@@ -3962,6 +3972,7 @@ case "${1:-help}" in
     commit-self-update)    cmd_commit_self_update "${2:-}" ;;
     prepare-self-rollback) cmd_prepare_self_rollback ;;
     rollback-self-update)  cmd_rollback_self_update ;;
+    popup)                 cmd_popup "${2:-}" "${3:-}" ;;
     reload-ui)             cmd_reload_ui ;;
     check-park)            cmd_check_park ;;
     list|status)           cmd_list ;;

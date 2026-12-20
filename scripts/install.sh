@@ -1,27 +1,83 @@
 #!/bin/bash
-# PlaidBox Tesla INFOZ / MCU2 Zero-Patch One-Line Installer (v2.8.0)
+# PlaidBox Tesla INFOZ / MCU2 Unified Zero-Patch Installer & Post-Reboot Reactivator (v2.8.1)
+# Same single command handles:
+#   - Not installed yet      -> Full signed online install
+#   - Installed & rebooted   -> Instant zero-download reactivation (~3s)
+#   - Installed & active     -> Fast health verify & source sync (zero UI restart)
+#   - Newer version released -> Zero-data-loss online upgrade
 # Usage:
 #   curl -fsSL https://plaidbox.lolis.in/install.sh | bash
-# Optional flags:
-#   curl -fsSL https://plaidbox.lolis.in/install.sh | bash -s -- --no-reload
-#   curl -fsSL https://plaidbox.lolis.in/install.sh | bash -s -- --uninstall
+#   curl -fsSL https://plaidbox.lolis.in/install.sh | bash -s -- --popup
+#   curl -fsSL "https://plaidbox.lolis.in/install.sh?popup=1" | bash
 set -euo pipefail
+
+PLAIDBOX_INSTALL_TMP=""
+PLAIDBOX_POPUP_ACTIVE=0
+
+tesla_popup_send() {
+    [ "${PLAIDBOX_POPUP_ACTIVE:-0}" -eq 1 ] || return 0
+    command -v dbus-send >/dev/null 2>&1 || return 0
+    local msg="$1"
+    local color="${2:-#e2e8f0}"
+    dbus-send --system --dest=com.tesla.CenterDisplayDbus --type=method_call \
+        /CenterDisplayDbus com.tesla.CenterDisplayDbus.displayMessage \
+        "string:${msg}" "string:${color}" >/dev/null 2>&1 || true
+}
+
+wait_qtcar_popup_ready() {
+    [ "${PLAIDBOX_POPUP_ACTIVE:-0}" -eq 1 ] || return 0
+    command -v dbus-send >/dev/null 2>&1 || return 0
+    local i
+    for i in $(seq 1 40); do
+        if dbus-send --system --dest=com.tesla.CenterDisplayDbus --type=method_call --print-reply \
+            /CenterDisplayDbus org.freedesktop.DBus.Properties.Get \
+            string:"com.tesla.CenterDisplayDbus" string:"DayMode" >/dev/null 2>&1; then
+            sleep 2
+            return 0
+        fi
+        sleep 0.5
+    done
+    return 0
+}
+
+plaidbox_cleanup() {
+    [ -n "${PLAIDBOX_INSTALL_TMP:-}" ] && rm -rf "${PLAIDBOX_INSTALL_TMP}" || true
+}
+
+plaidbox_on_err() {
+    local rc="$?"
+    local ln="${1:-?}"
+    echo "[ERROR] 安装/激活在行 $ln 异常中断 (exit=$rc)。" >&2
+    tesla_popup_send "[错误] PlaidBox 安装/激活中断 (code=$rc)，请查看 SSH 终端详情" "#ef4444"
+}
+
+trap plaidbox_cleanup EXIT
+trap 'plaidbox_on_err $LINENO' ERR
 
 main() {
     local BASE_URL="${PLAIDBOX_SERVER_URL:-https://plaidbox.lolis.in}"
     local STORE_DIR="${APPSTORE_DIR:-/opt/games/usr/appstore}"
+    local TARGET_VER="2.8.1"
     local NO_RELOAD=0
+    local FORCE_RELOAD=0
+    local FORCE_REINSTALL=0
+    local FORCE_ENABLE=0
     local UNINSTALL=0
     local BENCH_MODE=0
 
     while [ $# -gt 0 ]; do
         case "$1" in
-            --no-reload) NO_RELOAD=1 ;;
-            --uninstall) UNINSTALL=1 ;;
-            --bench)     BENCH_MODE=1 ;;
-            --url)       shift; BASE_URL="${1:-$BASE_URL}" ;;
+            --popup)            PLAIDBOX_POPUP_ACTIVE=1 ;;
+            --no-popup)         PLAIDBOX_POPUP_ACTIVE=0 ;;
+            --no-reload)        NO_RELOAD=1 ;;
+            --reload)           FORCE_RELOAD=1; NO_RELOAD=0 ;;
+            --reinstall|--force-install|--upgrade) FORCE_REINSTALL=1 ;;
+            --force)            FORCE_ENABLE=1 ;;
+            --uninstall)        UNINSTALL=1 ;;
+            --bench)            BENCH_MODE=1 ;;
+            --url)              shift; BASE_URL="${1:-$BASE_URL}" ;;
             -h|--help)
-                echo "Usage: curl -fsSL https://plaidbox.lolis.in/install.sh | bash [-s -- --no-reload|--uninstall]"
+                echo "Usage: curl -fsSL https://plaidbox.lolis.in/install.sh | bash [-s -- --popup|--no-reload|--reinstall|--force|--uninstall]"
                 exit 0
                 ;;
         esac
@@ -29,8 +85,8 @@ main() {
     done
 
     echo "============================================================"
-    echo "  PlaidBox 车机零补丁应用商店 · 一键在线安装 (v2.8.0)"
-    echo "  Server: $BASE_URL"
+    echo "  PlaidBox 车机零补丁应用商店 · 安装/重激活二合一 (v2.8.1)"
+    echo "  Server: $BASE_URL | Popup: $PLAIDBOX_POPUP_ACTIVE"
     echo "============================================================"
 
     if [ "$(id -u)" -ne 0 ]; then
@@ -39,12 +95,14 @@ main() {
     fi
 
     if [ "$UNINSTALL" -eq 1 ]; then
+        tesla_popup_send "PlaidBox · 正在卸载并还原原厂挂载..." "#fbbf24"
         if [ -f "$STORE_DIR/bin/appstore-ctl.sh" ]; then
             /bin/bash "$STORE_DIR/bin/appstore-ctl.sh" uninstall-all
         else
             rm -rf "$STORE_DIR"
             echo "PlaidBox 已卸载。"
         fi
+        tesla_popup_send "✓ PlaidBox 已彻底卸载，系统已恢复 100% 原厂状态" "#34d399"
         exit 0
     fi
 
@@ -52,12 +110,14 @@ main() {
     ARCH="$(uname -m)"
     if [ "$ARCH" != "x86_64" ]; then
         echo "[ERROR] 仅支持 x86_64 架构车机 (AMD Ryzen INFOZ / Intel Atom MCU2)，当前: $ARCH" >&2
+        tesla_popup_send "[错误] 不支持的架构: $ARCH（仅支持 x86_64）" "#ef4444"
         exit 1
     fi
 
     for bin in curl openssl tar jq; do
         if ! command -v "$bin" >/dev/null 2>&1; then
             echo "[ERROR] 缺少必需系统工具: $bin" >&2
+            tesla_popup_send "[错误] 缺少必需系统工具: $bin" "#ef4444"
             exit 1
         fi
     done
@@ -68,6 +128,104 @@ main() {
         exit 1
     fi
 
+    # Detect existing installation, version, mount state & daemon health
+    local HAS_INSTALL=0 LOCAL_VER="" IS_MOUNTED=0 DAEMON_UP=0
+    if [ -f "$STORE_DIR/bin/appstore-ctl.sh" ] && [ -f "$STORE_DIR/current_version" ]; then
+        HAS_INSTALL=1
+        LOCAL_VER="$(cat "$STORE_DIR/current_version" 2>/dev/null | tr -d ' 
+' || true)"
+    fi
+    if awk '$2 == "/usr/tesla/UI/assets/web-apps" {found=1} END {exit !found}' /proc/mounts 2>/dev/null; then
+        IS_MOUNTED=1
+    fi
+    if [ -f "/run/appstore/daemon.pid" ]; then
+        local dpid
+        dpid="$(cat /run/appstore/daemon.pid 2>/dev/null || true)"
+        if [ -n "$dpid" ] && kill -0 "$dpid" 2>/dev/null; then
+            DAEMON_UP=1
+        fi
+    fi
+
+    local ENABLE_ARG=""
+    [ "$FORCE_ENABLE" -eq 1 ] && ENABLE_ARG="--force"
+
+    # ============================================================
+    # MODE A / B: Already installed & up-to-date -> Reactivate or Health-Sync
+    # ============================================================
+    if [ "$HAS_INSTALL" -eq 1 ] && [ "$FORCE_REINSTALL" -eq 0 ] && { [ -z "$TARGET_VER" ] || [ "$LOCAL_VER" = "$TARGET_VER" ]; }; then
+        if [ "$IS_MOUNTED" -eq 0 ] || [ "$DAEMON_UP" -eq 0 ]; then
+            echo "==> [重激活模式] 检测到已安装 PlaidBox v$LOCAL_VER（车机重启后待激活），跳过下载直接恢复..."
+            tesla_popup_send "PlaidBox v$LOCAL_VER · 车机重启快速恢复激活" "#60a5fa"
+            tesla_popup_send "[1/3] 检测到本地商店完整，跳过下载，正在恢复零补丁内存挂载..." "#e2e8f0"
+
+            /bin/bash "$STORE_DIR/bin/appstore-ctl.sh" enable $ENABLE_ARG
+            tesla_popup_send "[2/3] ✓ 内存挂载、守护进程、顶栏服务与已装应用已恢复" "#34d399"
+
+            echo "==> 同步远端官方源与极客源..."
+            /bin/bash "$STORE_DIR/bin/appstore-ctl.sh" sync-sources >/dev/null 2>&1 || true
+
+            local RELOADED=0
+            if [ "$NO_RELOAD" -eq 0 ]; then
+                if /bin/bash "$STORE_DIR/bin/appstore-ctl.sh" check-park >/dev/null 2>&1; then
+                    tesla_popup_send "[3/3] 正在刷新车机桌面以恢复应用图标（约 3 秒）..." "#fbbf24"
+                    [ "${PLAIDBOX_POPUP_ACTIVE:-0}" -eq 1 ] && sleep 0.8
+                    /bin/bash "$STORE_DIR/bin/appstore-ctl.sh" reload-ui && RELOADED=1 || true
+                else
+                    echo "    [提示] 当前非 P 档，跳过 UI 刷新；驻车后可执行 reload-ui。"
+                    tesla_popup_send "[3/3] ✓ 已恢复后台服务（当前非 P 档，驻车后刷新桌面显示图标）" "#fbbf24"
+                fi
+            else
+                tesla_popup_send "[3/3] ✓ 重新激活完成（已按 --no-reload 跳过桌面刷新）" "#34d399"
+            fi
+
+            if [ "$RELOADED" -eq 1 ]; then
+                wait_qtcar_popup_ready
+                tesla_popup_send "✓ PlaidBox v$LOCAL_VER 重新激活成功！（零根分区补丁）" "#34d399"
+                tesla_popup_send "• 模式：车机重启后免下载快速恢复" "#e2e8f0"
+                tesla_popup_send "• 状态：守护进程、顶栏胶囊、L4 后台服务与双签名源已就绪" "#e2e8f0"
+                tesla_popup_send "• 打开方式：点击底部启动器 (...) → 打开「应用商店」" "#60a5fa"
+            fi
+
+            echo ""
+            echo "============================================================"
+            echo "  PlaidBox v$LOCAL_VER 重新激活成功！（免下载快速恢复）"
+            echo "============================================================"
+            exit 0
+        else
+            echo "==> [运行态自检] PlaidBox v$LOCAL_VER 已处于激活状态，正在同步守护进程与软件源..."
+            tesla_popup_send "PlaidBox v$LOCAL_VER · 运行状态检查与源同步" "#60a5fa"
+            /bin/bash "$STORE_DIR/bin/appstore-ctl.sh" sync >/dev/null 2>&1 || true
+            tesla_popup_send "[1/2] ✓ 零补丁内存挂载、守护进程与顶栏服务运行正常" "#34d399"
+
+            /bin/bash "$STORE_DIR/bin/appstore-ctl.sh" sync-sources >/dev/null 2>&1 || true
+            tesla_popup_send "[2/2] ✓ 官方源与极客源已同步至最新，可直接打开使用" "#34d399"
+
+            if [ "$FORCE_RELOAD" -eq 1 ]; then
+                if /bin/bash "$STORE_DIR/bin/appstore-ctl.sh" reload-ui; then
+                    wait_qtcar_popup_ready
+                    tesla_popup_send "✓ PlaidBox v$LOCAL_VER 已完成桌面刷新并就绪" "#34d399"
+                fi
+            fi
+
+            echo ""
+            echo "============================================================"
+            echo "  PlaidBox v$LOCAL_VER 已处于激活运行态（无需重复安装）"
+            echo "  如需强制覆盖重装请加参数：--reinstall"
+            echo "============================================================"
+            exit 0
+        fi
+    fi
+
+    # ============================================================
+    # MODE C: Fresh Install or Version Upgrade
+    # ============================================================
+    local MODE_TITLE="全新在线安装 PlaidBox ($ver_disp)"
+    if [ "$HAS_INSTALL" -eq 1 ]; then
+        MODE_TITLE="在线平滑升级 PlaidBox (v$LOCAL_VER → $ver_disp)"
+    fi
+    echo "==> [$MODE_TITLE]"
+    tesla_popup_send "$MODE_TITLE" "#60a5fa"
+
     local PARENT_DIR
     PARENT_DIR="$(dirname "$STORE_DIR")"
     mkdir -p "$PARENT_DIR"
@@ -75,11 +233,11 @@ main() {
     FREE_MB="$(df -Pm "$PARENT_DIR" 2>/dev/null | awk 'NR==2 {print $4}' || echo 999)"
     if [ "${FREE_MB:-0}" -lt 30 ]; then
         echo "[ERROR] 目标分区 $PARENT_DIR 剩余空间不足 (${FREE_MB} MB < 30 MB)。" >&2
+        tesla_popup_send "[错误] 分区剩余空间不足 (${FREE_MB} MB < 30 MB)" "#ef4444"
         exit 1
     fi
 
     PLAIDBOX_INSTALL_TMP="$(mktemp -d /tmp/plaidbox-install.XXXXXX)"
-    trap 'rm -rf "${PLAIDBOX_INSTALL_TMP:-}"' EXIT
     local TMP_DIR="$PLAIDBOX_INSTALL_TMP"
 
     local PUB_PEM="$TMP_DIR/official.pub"
@@ -90,26 +248,33 @@ MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEASa/OVDEZJuKYEFm+2A810yCRafu
 -----END PUBLIC KEY-----
 __PLAIDBOX_PUB_EOF__
 
-    local BUNDLE_URL="$BASE_URL/official-v2/installer/plaidbox-infoz-cn-latest.tar.gz"
-    local SIG_URL="$BASE_URL/official-v2/installer/plaidbox-infoz-cn-latest.tar.gz.sig"
+    local BUNDLE_URL="$BASE_URL/official-v2/installer/plaidbox-infoz-cn-v2.8.1.tar.gz"
+    local SIG_URL="$BASE_URL/official-v2/installer/plaidbox-infoz-cn-v2.8.1.tar.gz.sig"
     local BUNDLE_TGZ="$TMP_DIR/bundle.tar.gz"
     local SIG_B64="$TMP_DIR/bundle.tar.gz.sig"
     local SIG_BIN="$TMP_DIR/bundle.sig"
 
     echo "==> [1/5] 下载官方签名安装包..."
+    tesla_popup_send "[1/5] 正在从官方服务器拉取签名安装包 (v2.8.1)..." "#e2e8f0"
     curl -fSL --connect-timeout 15 --retry 2 -o "$BUNDLE_TGZ" "$BUNDLE_URL"
     curl -fsSL --connect-timeout 15 --retry 2 -o "$SIG_B64" "$SIG_URL"
+    local KB_SIZE
+    KB_SIZE="$(( ($(wc -c < "$BUNDLE_TGZ" 2>/dev/null || echo 0) + 1023) / 1024 ))"
+    tesla_popup_send "[1/5] ✓ 安装包下载完成 (${KB_SIZE} KB)" "#34d399"
 
     echo "==> [2/5] 校验离线 ECDSA P-256 数字签名..."
     tr -d ' 	
 ' < "$SIG_B64" | openssl base64 -d -A > "$SIG_BIN"
     if ! openssl dgst -sha256 -verify "$PUB_PEM" -signature "$SIG_BIN" "$BUNDLE_TGZ" >/dev/null 2>&1; then
         echo "[ERROR] ECDSA P-256 验签失败！安装包可能被篡改或下载不完整，已终止安装。" >&2
+        tesla_popup_send "[2/5] ✗ ECDSA P-256 验签失败，已中止安装！" "#ef4444"
         exit 1
     fi
     echo "    ECDSA P-256 签名验证通过。"
+    tesla_popup_send "[2/5] ✓ 官方 ECDSA P-256 离线公钥验签通过" "#34d399"
 
     echo "==> [3/5] 零数据丢失解压安装到 $STORE_DIR ..."
+    tesla_popup_send "[3/5] 正在写入持久化目录（保留已装应用，零根分区修改）..." "#e2e8f0"
     mkdir -p "$TMP_DIR/stage"
     tar -xzf "$BUNDLE_TGZ" -C "$TMP_DIR/stage"
 
@@ -120,10 +285,10 @@ __PLAIDBOX_PUB_EOF__
         SRC_DIR="$TMP_DIR/stage/realcar-appstore"
     else
         echo "[ERROR] 压缩包结构异常，未找到 appstore 目录。" >&2
+        tesla_popup_send "[3/5] ✗ 压缩包结构异常，已中止" "#ef4444"
         exit 1
     fi
 
-    # 若已安装旧版，先安全卸除内存挂载（绝不删除 state/、已装第三方 webapps/ 与 services/）
     if [ -f "$STORE_DIR/bin/appstore-ctl.sh" ]; then
         echo "    检测到已存在 PlaidBox，正在保留已装应用与配置并平滑升级..."
         /bin/bash "$STORE_DIR/bin/appstore-ctl.sh" disable >/dev/null 2>&1 || true
@@ -150,17 +315,37 @@ __PLAIDBOX_PUB_EOF__
 
     local INST_VER
     INST_VER="$(cat "$STORE_DIR/current_version" 2>/dev/null | tr -d ' 
-' || echo 'v2.8.0')"
+' || echo 'v2.8.1')"
+    tesla_popup_send "[3/5] ✓ 持久化组件部署完成 (v$INST_VER)" "#34d399"
 
     echo "==> [4/5] 激活零补丁内存挂载与守护进程 (v$INST_VER)..."
-    /bin/bash "$STORE_DIR/bin/appstore-ctl.sh" enable
+    /bin/bash "$STORE_DIR/bin/appstore-ctl.sh" enable $ENABLE_ARG
+    tesla_popup_send "[4/5] ✓ 零补丁内存挂载与后台守护进程已启动" "#34d399"
 
     echo "==> [5/5] 同步远端官方源与极客源..."
     /bin/bash "$STORE_DIR/bin/appstore-ctl.sh" sync-sources >/dev/null 2>&1 || true
 
+    local RELOADED=0
     if [ "$NO_RELOAD" -eq 0 ]; then
         echo "    检查驻车 P 档安全联锁并刷新车机 UI..."
-        /bin/bash "$STORE_DIR/bin/appstore-ctl.sh" reload-ui || echo "    [提示] 当前非 P 档或跳过 UI 刷新，驻车后可执行: /bin/bash $STORE_DIR/bin/appstore-ctl.sh reload-ui"
+        if /bin/bash "$STORE_DIR/bin/appstore-ctl.sh" check-park >/dev/null 2>&1; then
+            tesla_popup_send "[5/5] 正在刷新车机桌面以加载图标（约 3 秒）..." "#fbbf24"
+            [ "${PLAIDBOX_POPUP_ACTIVE:-0}" -eq 1 ] && sleep 0.8
+            /bin/bash "$STORE_DIR/bin/appstore-ctl.sh" reload-ui && RELOADED=1 || true
+        else
+            echo "    [提示] 当前非 P 档，跳过 UI 刷新，驻车后可执行: /bin/bash $STORE_DIR/bin/appstore-ctl.sh reload-ui"
+            tesla_popup_send "[5/5] ✓ 安装完成（当前非 P 档，驻车后刷新桌面显示图标）" "#fbbf24"
+        fi
+    else
+        tesla_popup_send "[5/5] ✓ 安装并激活成功（已跳过 UI 刷新）" "#34d399"
+    fi
+
+    if [ "$RELOADED" -eq 1 ]; then
+        wait_qtcar_popup_ready
+        tesla_popup_send "✓ PlaidBox v$INST_VER 安装并激活成功！（零根分区补丁）" "#34d399"
+        tesla_popup_send "• 模式：$MODE_TITLE" "#e2e8f0"
+        tesla_popup_send "• 状态：守护进程、顶栏微胶囊与双签名源均已在线" "#e2e8f0"
+        tesla_popup_send "• 打开方式：点击底部启动器 (...) → 打开「应用商店」" "#60a5fa"
     fi
 
     echo ""
@@ -169,8 +354,7 @@ __PLAIDBOX_PUB_EOF__
     echo "============================================================"
     echo "  安装目录: $STORE_DIR"
     echo "  点击车机底部启动器「PlaidBox / 应用商店」图标即可打开。"
-    echo "  车机硬重启后一行恢复命令："
-    echo "    /bin/bash $STORE_DIR/bin/plaidbox-boot-hook.sh && /bin/bash $STORE_DIR/bin/appstore-ctl.sh reload-ui"
+    echo "  车机硬重启后执行同一条命令即可免下载快速重新激活！"
 }
 
 main "$@"

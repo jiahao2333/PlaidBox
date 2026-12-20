@@ -5,7 +5,7 @@ PlaidBox 是一套面向 Tesla INFOZ (AMD Ryzen) 与 MCU2 (Intel Atom) 车机的
 ---
 
 
-## 一条指令实车安装 (v2.8.0)
+## 一条指令实车安装 / 重启后快速重激活 (v2.8.1)
 
 在已获取 root shell 权限且处于 **P 驻车档**的 Tesla INFOZ / MCU2 车机上，直接执行一条命令即可自动下载离线 ECDSA P-256 签名整包、完成验签并零根分区补丁激活（升级时自动保留已装应用与全部配置）：
 
@@ -13,6 +13,8 @@ PlaidBox 是一套面向 Tesla INFOZ (AMD Ryzen) 与 MCU2 (Intel Atom) 车机的
 curl -fsSL https://plaidbox.lolis.in/install.sh | bash
 ```
 
+- **开启原车屏幕原生弹窗显示进度**：`curl -fsSL https://plaidbox.lolis.in/install.sh | bash -s -- --popup`（或直接 `curl -fsSL "https://plaidbox.lolis.in/install.sh?popup=1" | bash`）
+- 车机重启后执行**同一条命令**即可自动免下载快速重新激活
 - 仅安装不刷新车机 UI：`curl -fsSL https://plaidbox.lolis.in/install.sh | bash -s -- --no-reload`
 - 彻底卸载还原原厂：`curl -fsSL https://plaidbox.lolis.in/install.sh | bash -s -- --uninstall`
 
