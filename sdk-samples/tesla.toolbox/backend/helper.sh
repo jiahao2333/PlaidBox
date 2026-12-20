@@ -110,9 +110,6 @@ get_gear() {
     local g=""
     g="$(read_dv VehicleService VAPI_gear)"
     if [ -z "$g" ] || [ "$g" = "<invalid>" ] || [ "$g" = "SNA" ]; then
-        g="$(read_dv VehicleService VAPI_shiftState)"
-    fi
-    if [ -z "$g" ] || [ "$g" = "<invalid>" ] || [ "$g" = "SNA" ]; then
         g="$(read_dv CenterDisplay GUI_shiftState)"
     fi
     g="$(printf '%s' "$g" | tr -d '"' | tr '[:lower:]' '[:upper:]')"
@@ -492,22 +489,34 @@ emit_full_status() {
     show_tb="$(cfg_get 'if .show_topbar == false then "false" else "true" end' 'true')"
     show_sw="$(cfg_get 'if .show_switch == false then "false" else "true" end' 'true')"
 
+    # Batch-read all CenterDisplay GUI_* mode flags in ONE single ldvs call (~80ms vs 6s!)
+    local dv_snap
+    dv_snap="$(timeout 3 /usr/local/bin/ldvs CenterDisplay 2>/dev/null | grep -E '^(GUI_serviceMode|GUI_serviceModePlus|GUI_developerMode|GUI_debugToolsMenu|GUI_dasDebugOn|GUI_chromiumDebugLogsEnabled|GUI_factoryMode|GUI_factoryModeLimitOverride|GUI_showroomMode|GUI_screenCleaningMode|GUI_arcadePassengerPlayAllowed|GUI_007Mode),' || true)"
+    snap_bool() {
+        local val
+        val="$(printf '%s\n' "$dv_snap" | awk -F, -v k="$1" '$1 == k {print $2; exit}')"
+        if [ "$val" = "true" ]; then echo "true"; else echo "false"; fi
+    }
+
     local m_svc m_svcp m_dev m_dbg m_das m_chr m_fac m_fac_ov m_show m_clean m_pass m_007
-    m_svc="$(read_dv_bool GUI_serviceMode)"
-    m_svcp="$(read_dv_bool GUI_serviceModePlus)"
-    m_dev="$(read_dv_bool GUI_developerMode)"
-    m_dbg="$(read_dv_bool GUI_debugToolsMenu)"
-    m_das="$(read_dv_bool GUI_dasDebugOn)"
-    m_chr="$(read_dv_bool GUI_chromiumDebugLogsEnabled)"
-    m_fac="$(read_dv_bool GUI_factoryMode)"
-    m_fac_ov="$(read_dv_bool GUI_factoryModeLimitOverride)"
-    m_show="$(read_dv_bool GUI_showroomMode)"
-    m_clean="$(read_dv_bool GUI_screenCleaningMode)"
-    m_pass="$(read_dv_bool GUI_arcadePassengerPlayAllowed)"
-    m_007="$(read_dv_bool GUI_007Mode)"
+    m_svc="$(snap_bool GUI_serviceMode)"
+    m_svcp="$(snap_bool GUI_serviceModePlus)"
+    m_dev="$(snap_bool GUI_developerMode)"
+    m_dbg="$(snap_bool GUI_debugToolsMenu)"
+    m_das="$(snap_bool GUI_dasDebugOn)"
+    m_chr="$(snap_bool GUI_chromiumDebugLogsEnabled)"
+    m_fac="$(snap_bool GUI_factoryMode)"
+    m_fac_ov="$(snap_bool GUI_factoryModeLimitOverride)"
+    m_show="$(snap_bool GUI_showroomMode)"
+    m_clean="$(snap_bool GUI_screenCleaningMode)"
+    m_pass="$(snap_bool GUI_arcadePassengerPlayAllowed)"
+    m_007="$(snap_bool GUI_007Mode)"
+
+    local svc_ui_up=0
+    if sv status service-ui 2>/dev/null | grep -q '^run:'; then svc_ui_up=1; fi
 
     local svc_level="off"
-    if [ "$m_svcp" = "true" ]; then svc_level="plus"
+    if [ "$m_svcp" = "true" ] || { [ "$m_svc" = "true" ] && [ "$svc_ui_up" -eq 1 ]; }; then svc_level="plus"
     elif [ "$m_svc" = "true" ]; then svc_level="std"; fi
 
     local hw_j keys_j
@@ -656,7 +665,13 @@ case "$CMD" in
     tick)
         sync_runtime
         ;;
-    status|switch-status)
+    switch-status)
+        sync_runtime
+        running_now="false"
+        if is_toolbox_sshd_running; then running_now="true"; fi
+        jq -n --argjson en "$running_now" '{ok:true, enabled:$en}'
+        ;;
+    status)
         emit_full_status ""
         ;;
     toggle-ssh|statusbar-toggle|switch-toggle)
@@ -771,10 +786,12 @@ case "$CMD" in
             off)
                 write_dv GUI_serviceModePlus false || true
                 write_dv GUI_serviceMode false || true
+                sv down service-ui >/dev/null 2>&1 || true
                 emit_full_status "已退出服务模式"
                 ;;
             std)
                 write_dv GUI_serviceModePlus false || true
+                sv down service-ui >/dev/null 2>&1 || true
                 write_dv GUI_serviceMode true || true
                 emit_full_status "已开启标准服务模式 (GUI_serviceMode=true)"
                 ;;
@@ -782,7 +799,7 @@ case "$CMD" in
                 write_dv GUI_serviceMode true || true
                 write_dv GUI_serviceModePlus true || true
                 sv up service-ui >/dev/null 2>&1 || true
-                emit_full_status "已开启 Service Mode Plus 并拉起 service-ui"
+                emit_full_status "已开启服务模式 + Odin service-ui 工程服务"
                 ;;
             *)
                 jq -n '{ok:false, message:"未知服务模式级别"}'
@@ -811,24 +828,29 @@ case "$CMD" in
                 jq -n --arg g "$cur_g" '{ok:false, message:("安全联锁：当前档位为 " + $g + "，仅允许在驻车 P 档开启工厂模式！")}'
                 exit 0
             fi
-            # Safety guardrail: ALWAYS assert LimitOverride BEFORE FactoryMode (memory-only, zero gateway EEPROM write)
+            # Safety guardrail: ALWAYS assert LimitOverride BEFORE FactoryMode (never touches Gateway EEPROM)
+            # Note: QtCar intentionally restarts its UI process to enter Factory UI when GUI_factoryMode flips.
             write_dv GUI_factoryModeLimitOverride true || true
-            write_dv GUI_factoryMode true || true
-            tesla_popup "⚠️ PlaidBox · 工厂模式内存态已开启 (防限速保护生效 · 重启自动恢复)" "#fbbf24"
-            emit_full_status "已开启工厂模式安全内存态 (GUI_factoryMode=true + LimitOverride=true)"
+            tesla_popup "⚠️ PlaidBox · 正在切换工厂模式 UI (防限速保护已置位 · 约 5 秒重载桌面)" "#fbbf24"
+            nohup /bin/bash -c 'sleep 0.5; /usr/local/bin/sdv GUI_factoryMode true >/dev/null 2>&1 || true' >/dev/null 2>&1 </dev/null &
+            emit_full_status "已置位防限速保护并触发工厂模式 UI 切换（QtCar 将自动重载约 5 秒）"
         else
-            write_dv GUI_factoryMode false || true
             write_dv GUI_factoryModeLimitOverride false || true
-            tesla_popup "✓ PlaidBox · 已安全退出工厂模式内存态" "#34d399"
+            tesla_popup "✓ PlaidBox · 正在退出工厂模式并恢复原厂桌面..." "#34d399"
+            nohup /bin/bash -c 'sleep 0.5; /usr/local/bin/sdv GUI_factoryMode false >/dev/null 2>&1 || true' >/dev/null 2>&1 </dev/null &
             emit_full_status "已安全退出工厂模式并还原限速覆盖标志"
         fi
         ;;
     panic-reset)
-        for k in GUI_factoryMode GUI_factoryModeLimitOverride GUI_serviceModePlus GUI_serviceMode GUI_developerMode GUI_debugToolsMenu GUI_debugMenuMode GUI_dasDebugOn GUI_chromiumDebugLogsEnabled GUI_showroomMode GUI_screenCleaningMode; do
+        for k in GUI_factoryModeLimitOverride GUI_serviceModePlus GUI_serviceMode GUI_developerMode GUI_debugToolsMenu GUI_debugMenuMode GUI_dasDebugOn GUI_chromiumDebugLogsEnabled GUI_showroomMode GUI_screenCleaningMode; do
             write_dv "$k" false || true
         done
+        sv down service-ui >/dev/null 2>&1 || true
         cfg_update '.temp_pwd_enabled = false | .temp_pwd = "" | .temp_pwd_expires = 0'
         unmount_shadow_overlay
+        if [ "$(read_dv_bool GUI_factoryMode)" = "true" ]; then
+            write_dv GUI_factoryMode false || true
+        fi
         tesla_popup "✓ PlaidBox 工程工具箱 · 已一键恢复原厂安全态" "#34d399"
         emit_full_status "已一键退出全部高阶/工厂/调试模式并撤销临时密码"
         ;;
