@@ -1,0 +1,19 @@
+#!/bin/bash
+# tesla.toolbox L4 Companion Watchdog Daemon
+# Keeps owner sshd alive, auto-expires 30m emergency password overlay,
+# renews keep-ice-alive-permissive lease, and refreshes topbar/switch state.
+set -euo pipefail
+
+HELPER="/opt/games/usr/appstore/webapps/tesla.toolbox/backend/helper.sh"
+echo "[tesla.toolbox] Companion watchdog started (pid=$$)"
+
+if [ -f "$HELPER" ]; then
+    /bin/bash "$HELPER" tick >/dev/null 2>&1 || true
+fi
+
+while true; do
+    sleep 15
+    if [ -f "$HELPER" ]; then
+        /bin/bash "$HELPER" tick >/dev/null 2>&1 || true
+    fi
+done

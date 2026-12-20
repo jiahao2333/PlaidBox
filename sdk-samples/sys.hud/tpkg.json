@@ -3,13 +3,13 @@
   "app_id": "sys.hud",
   "name": "顶栏算力与网速微胶囊",
   "launcher_title_ascii": "Sys HUD",
-  "summary": "纯顶栏状态胶囊组件（无 Dock 图标、免刷新车机 UI 秒装秒用）：实时监测车机 CPU 负载、内存占用与实时网速，点击可切换透明/深色/紧凑样式。",
+  "summary": "纯顶栏状态胶囊组件（无 Dock 图标、免刷新车机 UI 秒装秒用）：实时监测车机 CPU 负载、APU 核心温度、内存占用与实时网速，点击可切换样式。",
   "category": "tools",
   "type": "webapp",
   "surfaces": [
     "statusbar"
   ],
-  "version": "1.1.0",
+  "version": "1.2.0",
   "glyph": "顶栏",
   "color": "linear-gradient(135deg,#2563eb,#06b6d4)",
   "permission_level": "L4",
@@ -49,5 +49,5 @@
       "portrait"
     ]
   },
-  "changelog": "v1.1.0 优化网速采样平滑度，支持升级免刷新热重启伴生采集进程"
+  "changelog": "v1.2.0 新增实车 AMD/Intel APU 核心温度采集（无传感器台架自动展示内存占用）与更清晰的顶栏气泡详情"
 }

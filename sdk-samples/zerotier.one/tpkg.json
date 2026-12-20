@@ -17,7 +17,7 @@
     "subtitle_off": "已暂停组网",
     "default_enabled": true
   },
-  "version": "1.2.1",
+  "version": "1.2.2",
   "glyph": "ZT",
   "color": "linear-gradient(135deg,#f59e0b,#ea580c)",
   "permission_level": "L4",
@@ -56,5 +56,5 @@
       "landscape"
     ]
   },
-  "changelog": "v1.2.1 新增 on-stop/on-uninstall 守护进程与防火墙清理钩子及离线 ECDSA 包签名"
+  "changelog": "v1.2.2 支持自动探测并从 U 盘导入实车静态 zerotier-one 二进制，并与「特斯拉工程工具箱」SSH 异地直连无缝联动"
 }

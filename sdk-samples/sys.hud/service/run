@@ -20,6 +20,25 @@ read_rx_bytes() {
     awk -F'[: ]+' 'NR>2 && $1 !~ /^lo$/ && $2 != "" {sum+=$3} END {printf "%.0f\n", sum+0}' /proc/net/dev 2>/dev/null || echo "0"
 }
 
+read_temp_c() {
+    local f v best=0
+    for f in /sys/class/hwmon/hwmon*/temp1_input /sys/class/thermal/thermal_zone*/temp; do
+        [ -r "$f" ] || continue
+        v="$(cat "$f" 2>/dev/null | tr -dc '0-9' || true)"
+        if [ -n "$v" ] && [ "$v" -gt 1000 ] && [ "$v" -lt 130000 ]; then
+            v=$((v / 1000))
+        fi
+        if [ -n "$v" ] && [ "$v" -ge 15 ] && [ "$v" -le 125 ] && [ "$v" -gt "$best" ]; then
+            best="$v"
+        fi
+    done
+    if [ "$best" -gt 0 ]; then
+        echo "${best}°C"
+    else
+        echo ""
+    fi
+}
+
 read -r prev_idle prev_tot <<< "$(read_cpu)"
 prev_rx="$(read_rx_bytes)"
 
@@ -34,11 +53,11 @@ while true; do
     dt=$((cur_tot - prev_tot))
     [ "$dt" -gt 0 ] || dt=1
     cpu_pct=$(( (100 * (dt - di)) / dt ))
-    [ "$cpu_pct" -lt 0 ] && cpu_pct=0
-    [ "$cpu_pct" -gt 100 ] && cpu_pct=100
+    if [ "$cpu_pct" -lt 0 ]; then cpu_pct=0; fi
+    if [ "$cpu_pct" -gt 100 ]; then cpu_pct=100; fi
 
     drx=$((cur_rx - prev_rx))
-    [ "$drx" -lt 0 ] && drx=0
+    if [ "$drx" -lt 0 ]; then drx=0; fi
     kbps=$(( drx / 2048 ))
     if [ "$kbps" -ge 1024 ]; then
         spd_txt="$(awk -v k="$kbps" 'BEGIN{printf "%.1fM/s", k/1024.0}')"
@@ -46,7 +65,9 @@ while true; do
         spd_txt="${kbps}K/s"
     fi
 
-    mem_txt="$(awk '/MemTotal:/{t=$2} /MemAvailable:/{a=$2} END{if(t>0) printf "RAM %.1f/%.1fG", (t-a)/1048576.0, t/1048576.0; else print "RAM --"}' /proc/meminfo 2>/dev/null || echo "RAM --")"
+    mem_txt="$(awk '/MemTotal:/{t=$2} /MemAvailable:/{a=$2} END{if(t>0) printf "内存 %.1f/%.1fG (%d%%)", (t-a)/1048576.0, t/1048576.0, int(((t-a)*100)/t); else print "内存 --"}' /proc/meminfo 2>/dev/null || echo "内存 --")"
+    mem_pct="$(awk '/MemTotal:/{t=$2} /MemAvailable:/{a=$2} END{if(t>0) printf "%d%%", int(((t-a)*100)/t); else print "--"}' /proc/meminfo 2>/dev/null || echo "--")"
+    temp_txt="$(read_temp_c)"
 
     prev_idle="$cur_idle"
     prev_tot="$cur_tot"
@@ -62,8 +83,13 @@ while true; do
     lbl="$(jq -r '.label // "CPU"' "$CFG_FILE" 2>/dev/null || echo "CPU")"
     rad="$(jq -r '.radius // 16' "$CFG_FILE" 2>/dev/null || echo 16)"
 
-    det="${cpu_pct}% · ↓${spd_txt}"
-    sub="${mem_txt} · 纯顶栏免图标组件"
+    if [ -n "$temp_txt" ]; then
+        det="${cpu_pct}% · ${temp_txt} · ↓${spd_txt}"
+        sub="CPU ${cpu_pct}% · ${temp_txt} · ${mem_txt} · ↓${spd_txt}"
+    else
+        det="${cpu_pct}% · M${mem_pct} · ↓${spd_txt}"
+        sub="CPU ${cpu_pct}% · ${mem_txt} · ↓${spd_txt}"
+    fi
 
     tmp="${SB_FILE}.tmp.$$"
     jq -n --arg id "sys.hud" --arg lbl "$lbl" --arg det "$det" \

@@ -1,6 +1,6 @@
 {
-    "sentry.viewer": {
-        "title": "Sentry Files",
+    "tesla.toolbox": {
+        "title": "Toolbox",
         "url": "http://127.0.0.1:49508/",
         "platforms": [
             "ice",
@@ -16,13 +16,13 @@
         "buttonImage": "",
         "showInLauncher": true,
         "appIconIsVisibleExpression": "{true}",
-        "allowInDrive": false,
+        "allowInDrive": true,
         "canMaximizeAppWindow": true,
         "showAppWindowTopBar": true,
         "appWindowDefaultOpensToMaximized": false,
         "appWindowDefaultOpensToWindowed": true,
         "isBackgroundMainlyDark": true,
-        "appWindowBackgroundColorDefinition": "#0b101b #0b101b #0b101b",
+        "appWindowBackgroundColorDefinition": "#0b1120 #0b1120 #0b1120",
         "verticalOffsetForTopAppWindowBar": 60,
         "allowedWithBaseConnectivity": true,
         "zoom": {

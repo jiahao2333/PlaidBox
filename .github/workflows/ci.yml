@@ -43,11 +43,19 @@ jobs:
           bash -n realcar-appstore/releases/*/bin/appstore-ctl.sh
           bash -n sdk-samples/root.cockpit/service/run
           bash -n sdk-samples/root.cockpit/backend/helper.sh
+          bash -n sdk-samples/tesla.toolbox/service/run
+          bash -n sdk-samples/tesla.toolbox/backend/helper.sh
+          bash -n sdk-samples/sys.hud/service/run
+          bash -n sdk-samples/sys.hud/backend/helper.sh
+          bash -n sdk-samples/zerotier.one/service/run
+          bash -n sdk-samples/zerotier.one/backend/helper.sh
           python3 - <<'PY'
           import re, subprocess, tempfile, os
           for p in (
               "realcar-appstore/webapps/appstore.hub/http/index.html",
               "sdk-samples/root.cockpit/http/index.html",
+              "sdk-samples/tesla.toolbox/http/index.html",
+              "sdk-samples/zerotier.one/http/index.html",
           ):
               txt = open(p, encoding="utf-8").read()
               for sc in re.findall(r"<script(?![^>]*src=)[^>]*>(.*?)</script>", txt, flags=re.S):
@@ -95,6 +103,9 @@ jobs:
           TMP=$(mktemp -d)
           python3 sdk/tesla_app_sdk.py keygen -o "$TMP/keys" --name ci
           python3 sdk/tesla_app_sdk.py pack sdk-samples/root.cockpit -o "$TMP/pkgs" --sign-key "$TMP/keys/ci.key"
+          python3 sdk/tesla_app_sdk.py pack sdk-samples/tesla.toolbox -o "$TMP/pkgs" --sign-key "$TMP/keys/ci.key"
+          python3 sdk/tesla_app_sdk.py pack sdk-samples/sys.hud -o "$TMP/pkgs" --sign-key "$TMP/keys/ci.key"
+          python3 sdk/tesla_app_sdk.py pack sdk-samples/zerotier.one -o "$TMP/pkgs" --sign-key "$TMP/keys/ci.key"
           python3 sdk/tesla_app_sdk.py repo-build "$TMP/pkgs" -o "$TMP/repo" \
             --repo-id ci-test --repo-name "CI Test Repo" --base-url "https://example.invalid/repo" \
             --sign-key "$TMP/keys/ci.key"

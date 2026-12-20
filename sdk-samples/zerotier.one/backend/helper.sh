@@ -58,8 +58,22 @@ EOF
 }
 
 find_zt_bin() {
-    for p in /opt/games/usr/zerotier/zerotier-one /usr/sbin/zerotier-one /usr/bin/zerotier-one; do
+    local p cand magic
+    for p in /opt/games/usr/zerotier/zerotier-one /opt/games/usr/appstore/bin/zerotier-one /usr/sbin/zerotier-one /usr/bin/zerotier-one; do
         if [ -x "$p" ]; then echo "$p"; return 0; fi
+    done
+    # Auto-import static x86_64 ELF zerotier-one binary from attached USB drive if present
+    for cand in /media/*/zerotier-one /media/*/*/zerotier-one; do
+        [ -f "$cand" ] || continue
+        magic="$(head -c 4 "$cand" 2>/dev/null | od -An -tx1 | tr -d ' \n' || true)"
+        if [ "$magic" = "7f454c46" ]; then
+            mkdir -p /opt/games/usr/zerotier
+            if cp -f "$cand" /opt/games/usr/zerotier/zerotier-one 2>/dev/null; then
+                chmod 755 /opt/games/usr/zerotier/zerotier-one 2>/dev/null || true
+                echo "/opt/games/usr/zerotier/zerotier-one"
+                return 0
+            fi
+        fi
     done
     echo ""
 }
