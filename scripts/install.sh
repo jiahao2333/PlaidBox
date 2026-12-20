@@ -132,8 +132,7 @@ main() {
     local HAS_INSTALL=0 LOCAL_VER="" IS_MOUNTED=0 DAEMON_UP=0
     if [ -f "$STORE_DIR/bin/appstore-ctl.sh" ] && [ -f "$STORE_DIR/current_version" ]; then
         HAS_INSTALL=1
-        LOCAL_VER="$(cat "$STORE_DIR/current_version" 2>/dev/null | tr -d ' 
-' || true)"
+        LOCAL_VER="$(cat "$STORE_DIR/current_version" 2>/dev/null | tr -d ' \r\n' || true)"
     fi
     if awk '$2 == "/usr/tesla/UI/assets/web-apps" {found=1} END {exit !found}' /proc/mounts 2>/dev/null; then
         IS_MOUNTED=1
@@ -147,7 +146,9 @@ main() {
     fi
 
     local ENABLE_ARG=""
-    [ "$FORCE_ENABLE" -eq 1 ] && ENABLE_ARG="--force"
+    if [ "$FORCE_ENABLE" -eq 1 ]; then
+        ENABLE_ARG="--force"
+    fi
 
     # ============================================================
     # MODE A / B: Already installed & up-to-date -> Reactivate or Health-Sync
@@ -168,7 +169,7 @@ main() {
             if [ "$NO_RELOAD" -eq 0 ]; then
                 if /bin/bash "$STORE_DIR/bin/appstore-ctl.sh" check-park >/dev/null 2>&1; then
                     tesla_popup_send "[3/3] 正在刷新车机桌面以恢复应用图标（约 3 秒）..." "#fbbf24"
-                    [ "${PLAIDBOX_POPUP_ACTIVE:-0}" -eq 1 ] && sleep 0.8
+                    if [ "${PLAIDBOX_POPUP_ACTIVE:-0}" -eq 1 ]; then sleep 0.8; fi
                     /bin/bash "$STORE_DIR/bin/appstore-ctl.sh" reload-ui && RELOADED=1 || true
                 else
                     echo "    [提示] 当前非 P 档，跳过 UI 刷新；驻车后可执行 reload-ui。"
@@ -219,9 +220,9 @@ main() {
     # ============================================================
     # MODE C: Fresh Install or Version Upgrade
     # ============================================================
-    local MODE_TITLE="全新在线安装 PlaidBox ($ver_disp)"
+    local MODE_TITLE="全新在线安装 PlaidBox (v2.8.1)"
     if [ "$HAS_INSTALL" -eq 1 ]; then
-        MODE_TITLE="在线平滑升级 PlaidBox (v$LOCAL_VER → $ver_disp)"
+        MODE_TITLE="在线平滑升级 PlaidBox (v$LOCAL_VER → v2.8.1)"
     fi
     echo "==> [$MODE_TITLE]"
     tesla_popup_send "$MODE_TITLE" "#60a5fa"
@@ -263,8 +264,7 @@ __PLAIDBOX_PUB_EOF__
     tesla_popup_send "[1/5] ✓ 安装包下载完成 (${KB_SIZE} KB)" "#34d399"
 
     echo "==> [2/5] 校验离线 ECDSA P-256 数字签名..."
-    tr -d ' 	
-' < "$SIG_B64" | openssl base64 -d -A > "$SIG_BIN"
+    tr -d ' \t\r\n' < "$SIG_B64" | openssl base64 -d -A > "$SIG_BIN"
     if ! openssl dgst -sha256 -verify "$PUB_PEM" -signature "$SIG_BIN" "$BUNDLE_TGZ" >/dev/null 2>&1; then
         echo "[ERROR] ECDSA P-256 验签失败！安装包可能被篡改或下载不完整，已终止安装。" >&2
         tesla_popup_send "[2/5] ✗ ECDSA P-256 验签失败，已中止安装！" "#ef4444"
@@ -307,15 +307,18 @@ __PLAIDBOX_PUB_EOF__
         rm -rf "$STORE_DIR/local-repos"
         cp -a "$SRC_DIR/local-repos" "$STORE_DIR/local-repos"
     fi
-    [ -f "$SRC_DIR/current_version" ] && cp -f "$SRC_DIR/current_version" "$STORE_DIR/current_version"
-    [ -f "$SRC_DIR/.bundle_version" ] && cp -f "$SRC_DIR/.bundle_version" "$STORE_DIR/.bundle_version"
+    if [ -f "$SRC_DIR/current_version" ]; then
+        cp -f "$SRC_DIR/current_version" "$STORE_DIR/current_version"
+    fi
+    if [ -f "$SRC_DIR/.bundle_version" ]; then
+        cp -f "$SRC_DIR/.bundle_version" "$STORE_DIR/.bundle_version"
+    fi
 
     chmod 755 "$STORE_DIR/bin/"* 2>/dev/null || true
     chmod 755 "$STORE_DIR/releases/"*/bin/* 2>/dev/null || true
 
     local INST_VER
-    INST_VER="$(cat "$STORE_DIR/current_version" 2>/dev/null | tr -d ' 
-' || echo 'v2.8.1')"
+    INST_VER="$(cat "$STORE_DIR/current_version" 2>/dev/null | tr -d ' \r\n' || echo 'v2.8.1')"
     tesla_popup_send "[3/5] ✓ 持久化组件部署完成 (v$INST_VER)" "#34d399"
 
     echo "==> [4/5] 激活零补丁内存挂载与守护进程 (v$INST_VER)..."
@@ -330,7 +333,7 @@ __PLAIDBOX_PUB_EOF__
         echo "    检查驻车 P 档安全联锁并刷新车机 UI..."
         if /bin/bash "$STORE_DIR/bin/appstore-ctl.sh" check-park >/dev/null 2>&1; then
             tesla_popup_send "[5/5] 正在刷新车机桌面以加载图标（约 3 秒）..." "#fbbf24"
-            [ "${PLAIDBOX_POPUP_ACTIVE:-0}" -eq 1 ] && sleep 0.8
+            if [ "${PLAIDBOX_POPUP_ACTIVE:-0}" -eq 1 ]; then sleep 0.8; fi
             /bin/bash "$STORE_DIR/bin/appstore-ctl.sh" reload-ui && RELOADED=1 || true
         else
             echo "    [提示] 当前非 P 档，跳过 UI 刷新，驻车后可执行: /bin/bash $STORE_DIR/bin/appstore-ctl.sh reload-ui"

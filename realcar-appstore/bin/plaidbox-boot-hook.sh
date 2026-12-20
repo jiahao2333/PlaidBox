@@ -8,7 +8,9 @@ STORE_DIR="${APPSTORE_DIR:-/opt/games/usr/appstore}"
 LOG="/var/log/appstore-boot.log"
 POPUP=0
 for arg in "$@"; do
-    [ "$arg" = "--popup" ] && POPUP=1
+    if [ "$arg" = "--popup" ]; then
+        POPUP=1
+    fi
 done
 
 {
