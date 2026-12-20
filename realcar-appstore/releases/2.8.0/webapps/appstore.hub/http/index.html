@@ -599,8 +599,8 @@
             <button class="btn btn-primary btn-sm" onclick="addSourceFromInput()">添加并验签</button>
           </div>
           <div style="display:flex;gap:8px;margin-top:10px;flex-wrap:wrap;">
-            <button class="btn btn-sm" onclick="fillPreset('http://192.168.90.2:18088/geek-community-v2/index.json')">预设：台架极客高权限源</button>
-            <button class="btn btn-sm" onclick="fillPreset('https://repo.tesla-appstore.cn/v2/index.json')">重置官方默认地址</button>
+            <button class="btn btn-sm" onclick="fillPreset('https://plaidbox.lolis.in/geek-community-v2/index.json')">预设：极客高权限源</button>
+            <button class="btn btn-sm" onclick="fillPreset('https://plaidbox.lolis.in/official-v2/index.json')">重置官方默认地址</button>
           </div>
         </div>
       </div>
@@ -658,7 +658,7 @@
     <h2 id="forceGateTitle" style="margin:0 0 8px;font-size:22px;font-weight:900;">PlaidBox 应用商店强制安全更新</h2>
     <p id="forceGateReason" style="margin:0 0 14px;font-size:13.5px;color:#cbd5e1;line-height:1.6;"></p>
     <div style="padding:14px 16px;border-radius:16px;background:rgba(255,255,255,0.05);border:1px solid rgba(148,163,184,0.22);font-size:13px;line-height:1.7;">
-      <div>版本变更：<b class="mono" id="forceGateVer">v2.7.0 → v2.7.1</b></div>
+      <div>版本变更：<b class="mono" id="forceGateVer">v2.7.1 → v2.8.0</b></div>
       <div id="forceGateNotes" style="color:#94a3b8;margin-top:4px;"></div>
     </div>
     <div id="forceUpdProgress" class="mono" style="margin-top:12px;min-height:20px;font-size:12.5px;color:#93c5fd;"></div>
@@ -1591,7 +1591,7 @@ function renderDrawer() {
 
   const needStoreUpd = Boolean(selVerObj.store_upgrade_required || (selVer === a.version && a.store_upgrade_required));
   const minStoreVer = selVerObj.min_store_version || a.min_store_version || '';
-  const curStoreVer = (state.status && state.status.version) || '2.7.0';
+  const curStoreVer = (state.status && state.status.version) || '2.8.0';
   const storeReqBox = needStoreUpd
     ? `<div class="store-req-box">
          <b>需先升级 PlaidBox 应用商店</b><br>
@@ -1896,7 +1896,7 @@ async function addSourceFromInput() {
   const url = document.getElementById('newSourceUrl').value.trim();
   if (!url) { toast('请输入软件源 index.json 地址'); return; }
   toast('宿主机正在拉取并校验软件源签名...');
-  const payload = url.includes('repo.tesla-appstore.cn') ? { id: 'official', url } : { url };
+  const payload = (url.includes('/official-v2/index.json') || url.includes('repo.tesla-appstore.cn')) ? { id: 'official', url } : { url };
   const res = await apiFetch('/api/v2/sources/add', {
     method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify(payload)
   });

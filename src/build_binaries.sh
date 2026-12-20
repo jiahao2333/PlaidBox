@@ -15,9 +15,8 @@ echo "Building cockpit-d..."
 gcc "${CFLAGS[@]}" -o "$OUT_DIR/cockpit-d" "$SCRIPT_DIR/cockpit_daemon.c" -lpthread -lutil
 strip --strip-unneeded "$OUT_DIR/cockpit-d"
 
-echo "Building plaidbox-statusbar (requires libX11, libXext, libXrender, libXft, libfontconfig, libfreetype)..."
-gcc "${CFLAGS[@]}" -o "$OUT_DIR/plaidbox-statusbar" "$SCRIPT_DIR/plaidbox_statusbar.c" \
-    $(pkg-config --cflags --libs x11 xext xrender xft fontconfig freetype2) -lpthread -lm
+echo "Building plaidbox-statusbar (requires libx11-dev; Cairo & Xcomposite are loaded via dlopen)..."
+gcc "${CFLAGS[@]}" -o "$OUT_DIR/plaidbox-statusbar" "$SCRIPT_DIR/plaidbox_statusbar.c" -lX11 -lm -ldl -lpthread
 strip --strip-unneeded "$OUT_DIR/plaidbox-statusbar"
 
 echo "Done! Binaries written to $OUT_DIR"

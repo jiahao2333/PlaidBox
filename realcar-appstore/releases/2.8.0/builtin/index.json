@@ -4,8 +4,8 @@
     "id": "official",
     "name": "官方精选源",
     "maintainer": "PlaidBox Official Team",
-    "homepage": "http://192.168.90.2:18088/official-v2",
-    "updated_at": "2026-12-20T12:11:43Z",
+    "homepage": "https://plaidbox.lolis.in/official-v2",
+    "updated_at": "2026-12-20T17:04:57Z",
     "pubkey_ecdsa_p256_pem": "-----BEGIN PUBLIC KEY-----\nMFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEASa/OVDEZJuKYEFm+2A810yCRafu\n6/h9m2mIe4VgTY00u9kIdkeU1yHIjwE4G+Jz6TD51npnxDMkhsu754TXHg==\n-----END PUBLIC KEY-----\n",
     "pubkey_sha256": "0d614c87ac8ccd863af4cc1452b8d16675f428401c298b57c4b40185a4a78e4c"
   },
@@ -24,8 +24,8 @@
       "version": "2.0.0",
       "glyph": "BM",
       "color": "linear-gradient(135deg,#10b981,#047857)",
-      "icon_url": "http://192.168.90.2:18088/official-v2/icons/bench.mon.png",
-      "package_url": "http://192.168.90.2:18088/official-v2/pkgs/bench.mon-2.0.0.tpkg.tar.gz",
+      "icon_url": "https://plaidbox.lolis.in/official-v2/icons/bench.mon.png",
+      "package_url": "https://plaidbox.lolis.in/official-v2/pkgs/bench.mon-2.0.0.tpkg.tar.gz",
       "sha256": "66539e5f2be916d27ce9123161c1a7a5f62ab844de397a5aebb3e1cffac03828",
       "size_bytes": 15933,
       "min_os_arch": "x86_64",
@@ -82,8 +82,8 @@
       "version": "1.1.0",
       "glyph": "车",
       "color": "linear-gradient(135deg,#f59e0b,#ea580c)",
-      "icon_url": "http://192.168.90.2:18088/official-v2/icons/carinfo.dash.png",
-      "package_url": "http://192.168.90.2:18088/official-v2/pkgs/carinfo.dash-1.1.0.tpkg.tar.gz",
+      "icon_url": "https://plaidbox.lolis.in/official-v2/icons/carinfo.dash.png",
+      "package_url": "https://plaidbox.lolis.in/official-v2/pkgs/carinfo.dash-1.1.0.tpkg.tar.gz",
       "sha256": "9ff6f50c8c22c2f224e2abbf56edf0c2c8592c0241ff1cf107b491ff416c1506",
       "size_bytes": 14405,
       "min_os_arch": "x86_64",
@@ -136,8 +136,8 @@
       "version": "1.1.0",
       "glyph": "顶栏",
       "color": "linear-gradient(135deg,#2563eb,#06b6d4)",
-      "icon_url": "http://192.168.90.2:18088/official-v2/icons/sys.hud.png",
-      "package_url": "http://192.168.90.2:18088/official-v2/pkgs/sys.hud-1.1.0.tpkg.tar.gz",
+      "icon_url": "https://plaidbox.lolis.in/official-v2/icons/sys.hud.png",
+      "package_url": "https://plaidbox.lolis.in/official-v2/pkgs/sys.hud-1.1.0.tpkg.tar.gz",
       "sha256": "0641e7d7523e1438d0746fc829c2f288a0f7584b7ee33191c2d45404f0e286f7",
       "size_bytes": 11374,
       "min_os_arch": "x86_64",
@@ -196,8 +196,8 @@
       "version": "1.0.0",
       "glyph": "顶栏",
       "color": "linear-gradient(135deg,#2563eb,#06b6d4)",
-      "icon_url": "http://192.168.90.2:18088/official-v2/icons/sys.hud.png",
-      "package_url": "http://192.168.90.2:18088/official-v2/pkgs/sys.hud-1.0.0.tpkg.tar.gz",
+      "icon_url": "https://plaidbox.lolis.in/official-v2/icons/sys.hud.png",
+      "package_url": "https://plaidbox.lolis.in/official-v2/pkgs/sys.hud-1.0.0.tpkg.tar.gz",
       "sha256": "1a32921914462c10743ff21d32e0be3f4b63b6920163dfd139766eaacfa495d3",
       "size_bytes": 10514,
       "min_os_arch": "x86_64",
@@ -253,10 +253,10 @@
         "app_id": "root.cockpit",
         "source_id": "geek-community",
         "title": "Root Cockpit v2.0 · 触屏文件与持久真终端",
-        "subtitle": "服务端动态主推：四区三态触屏文件管理器 + 抽屉式 /dev/ptmx 多会话持久真终端，支持空闲目录联动与在线原子编辑。",
+        "subtitle": "四区三态触屏文件管理器 + 抽屉式 /dev/ptmx 多会话持久终端：支持空闲目录联动、在线 JSON 原子编辑与 HTTP Range 视频直出。",
         "badges": [
           "官方主推",
-          "v2.0 重构",
+          "重磅重构 v2.0",
           "L4 满血Root"
         ],
         "gradient": "linear-gradient(135deg, #0f2043 0%, #1c3566 52%, #0e4a52 100%)",
@@ -270,7 +270,7 @@
         "app_id": "zerotier.one",
         "source_id": "geek-community",
         "title": "ZeroTier 车载异地组网 · 顶栏胶囊实时监控",
-        "subtitle": "L4 异地虚拟局域网组网工具：顶栏实时状态胶囊支持全样式自定义与原车位置图标动态避让。",
+        "subtitle": "L4 异地虚拟局域网组网工具：顶栏实时状态胶囊支持全样式自定义与原车位置图标动态避让，随时随地安全直连回家。",
         "badges": [
           "极客精选",
           "全形态 · Dock+顶栏+开关"
@@ -280,33 +280,33 @@
         "action": "app"
       },
       {
-        "id": "hero-announce",
+        "id": "hero-plaidbox-v27",
         "enabled": true,
         "type": "announcement",
         "app_id": "",
         "source_id": "",
         "title": "PlaidBox v2.7 · 零补丁纯 Chromium 开放生态",
-        "subtitle": "全量软件源与商店热更新均经离线 ECDSA P-256 强验签，支持双层商店强制更新保护与防变砖安全阀。",
+        "subtitle": "所有软件源与商店热更新均经离线 ECDSA P-256 强验签，支持手机扫码添源、N-1 秒级回滚与双保险防变砖安全阀。",
         "badges": [
           "官方公告",
-          "ECDSA 防劫持"
+          "ECDSA 防劫持",
+          "零系统补丁"
         ],
         "gradient": "linear-gradient(135deg, #0c2c3a 0%, #0f4c5c 52%, #1d3557 100%)",
         "cta_text": "检查商店更新",
         "action": "self_update"
       }
-    ],
-    "updated_at": "2026-12-20T11:50:33Z"
+    ]
   },
   "self_update": {
-    "version": "2.7.1",
-    "package_url": "http://192.168.90.2:18088/official-v2/pkgs/appstore.core-2.7.1.tpkg.tar.gz",
+    "package_url": "https://plaidbox.lolis.in/official-v2/pkgs/appstore.core-2.7.1.tpkg.tar.gz",
     "sha256": "5544947f3b38e6880885b954bd4923042e4817e48f4fd7ed7f201b4475408a42",
     "size_bytes": 473370,
-    "notes": "PlaidBox v2.7.1 正式版：服务端 Hero 多卡轮播推送 + 双层商店强制更新保护 + 匿名车机运营统计",
-    "force": true,
-    "min_required_version": "2.7.1",
-    "force_title": "PlaidBox v2.7.1 核心安全强制更新",
-    "force_message": "官方服务端已下发必装通信协议与验签安全更新，请点击下方一键完成 2 秒无感热升级后继续使用商店。"
+    "version": "2.7.1",
+    "notes": "PlaidBox v2.7.1 官方热自升级包（服务端 Hero 轮播推送 + 双层强制更新网关）",
+    "force": false,
+    "min_required_version": "",
+    "force_title": "",
+    "force_message": ""
   }
 }

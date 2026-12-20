@@ -16,7 +16,7 @@
 set -euo pipefail
 
 STORE_DIR="${APPSTORE_DIR:-/opt/games/usr/appstore}"
-CUR_VER="$(cat "$STORE_DIR/current_version" 2>/dev/null | tr -d ' \r\n' || echo "2.6.0")"
+CUR_VER="$(cat "$STORE_DIR/current_version" 2>/dev/null | tr -d ' \r\n' || echo "2.8.0")"
 REL_DIR="$STORE_DIR/releases/$CUR_VER"
 RUN_DIR="/run/appstore"
 STATE_LOCK="$RUN_DIR/state.lock"
@@ -159,15 +159,22 @@ EOF
     fi
 
     if [ ! -f "$SOURCES_FILE" ]; then
-        local off_fp
+        local off_fp gfp
         off_fp="$(official_pubkey_fp)"
-        jq -n --arg fp "$off_fp" '{
+        gfp="28e890da5e3eb89378f4ffbab82417b76862b8ac0a7f6454344731c91c52e74b"
+        local geek_idx="$STORE_DIR/local-repos/geek-community/index.json"
+        if [ -f "$geek_idx" ]; then
+            local local_gfp
+            local_gfp="$(jq -r '.repo.pubkey_sha256 // ""' "$geek_idx" 2>/dev/null || true)"
+            [ -n "$local_gfp" ] && gfp="$local_gfp"
+        fi
+        jq -n --arg fp "$off_fp" --arg gfp "$gfp" --arg off_url "https://plaidbox.lolis.in/official-v2/index.json" --arg geek_url "https://plaidbox.lolis.in/geek-community-v2/index.json" '{
             schema: "tesla-appstore-sources/v2",
             sources: [
                 {
                     id: "official",
                     name: "官方精选源",
-                    url: "https://repo.tesla-appstore.cn/v2/index.json",
+                    url: $off_url,
                     fallback: "builtin://official",
                     trust_level: "official",
                     pinned_pubkey_sha256: $fp,
@@ -175,28 +182,36 @@ EOF
                     priority: 100,
                     last_sync: "",
                     last_status: "pending",
-                    sync_mode: "builtin"
+                    sync_mode: "remote"
+                },
+                {
+                    id: "geek-community",
+                    name: "车友极客高权限源",
+                    url: $geek_url,
+                    fallback: "file:///opt/games/usr/appstore/local-repos/geek-community/index.json",
+                    trust_level: "signed",
+                    pinned_pubkey_sha256: $gfp,
+                    enabled: true,
+                    priority: 50,
+                    last_sync: "",
+                    last_status: "pending",
+                    sync_mode: "remote"
                 }
             ]
         }' > "$SOURCES_FILE"
-        local geek_idx="$STORE_DIR/local-repos/geek-community/index.json"
-        if [ -f "$geek_idx" ]; then
-            local gfp
-            gfp="$(jq -r '.repo.pubkey_sha256 // ""' "$geek_idx" 2>/dev/null || true)"
-            local tmp="${SOURCES_FILE}.tmp.$$"
-            jq --arg gfp "$gfp" '.sources += [{
-                id: "geek-community",
-                name: "车友极客高权限源",
-                url: "http://192.168.90.2:18088/geek-community-v2/index.json",
-                fallback: "file:///opt/games/usr/appstore/local-repos/geek-community/index.json",
-                trust_level: "signed",
-                pinned_pubkey_sha256: $gfp,
-                enabled: true,
-                priority: 50,
-                last_sync: "",
-                last_status: "pending",
-                sync_mode: "local-fallback"
-            }]' "$SOURCES_FILE" > "$tmp" && mv -f "$tmp" "$SOURCES_FILE"
+    else
+        # Migrate legacy bench/placeholder source URLs automatically on upgrade
+        if grep -qE 'repo\.tesla-appstore\.cn|192\.168\.90\.2:18088|192\.168\.2\.217:18088' "$SOURCES_FILE" 2>/dev/null; then
+            local tmp="${SOURCES_FILE}.mig.$$"
+            jq --arg off_url "https://plaidbox.lolis.in/official-v2/index.json" --arg geek_url "https://plaidbox.lolis.in/geek-community-v2/index.json" '
+                .sources |= map(
+                    if .id == "official" and ((.url // "") | test("repo\\.tesla-appstore\\.cn|192\\.168\\.90\\.2:18088|192\\.168\\.2\\.217:18088")) then
+                        .url = $off_url
+                    elif .id == "geek-community" and ((.url // "") | test("192\\.168\\.90\\.2:18088|192\\.168\\.2\\.217:18088")) then
+                        .url = $geek_url
+                    else . end
+                )
+            ' "$SOURCES_FILE" > "$tmp" && mv -f "$tmp" "$SOURCES_FILE"
         fi
     fi
 
@@ -304,7 +319,7 @@ plaidbox_client_hdr() {
             fwv="$(echo "$vp" | jq -r '.firmware_version // "unknown"' 2>/dev/null || echo unknown)"
         fi
     fi
-    printf 'X-PlaidBox-Client: PlaidBox/%s; platform=%s; model=%s; fw=%s' "${CUR_VER:-2.7.0}" "$plat" "$vmod" "$fwv"
+    printf 'X-PlaidBox-Client: PlaidBox/%s; platform=%s; model=%s; fw=%s' "${CUR_VER:-2.8.0}" "$plat" "$vmod" "$fwv"
 }
 
 fetch_url_to_file() {

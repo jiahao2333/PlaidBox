@@ -61,7 +61,15 @@
 
 > **前提**：请确保车辆处于 **P 驻车档** 且电量充足。以下所有操作仅写入持久数据分区 `/opt/games/usr/appstore/` 与内存 `/run/appstore/`，**绝不触碰根分区 `/`**。
 
-### 3.1 上传并激活（方式 A：直接车机 SSH）
+### 3.0 推荐方式：一条指令在线安装（v2.8.0 起支持）
+
+```bash
+curl -fsSL https://plaidbox.lolis.in/install.sh | bash
+```
+
+脚本仅依赖车机原厂自带的 `curl`、`openssl`、`tar`、`jq`（零 Python / 零 wget），会自动从官方服务器拉取整包与 `.sig` 签名、使用离线 ECDSA P-256 公钥验签、零数据丢失安装至 `/opt/games/usr/appstore`，并在 P 档安全联锁下自动激活。
+
+### 3.1 离线上传并激活（方式 A：直接车机 SSH）
 
 ```bash
 # 1. 从电脑上传发布包至车机 /tmp

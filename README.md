@@ -1,6 +1,20 @@
-# PlaidBox · Tesla INFOZ 零补丁纯 Chromium 车机应用商店客户端与开发者 SDK (v2.7)
+# PlaidBox · Tesla INFOZ 零补丁纯 Chromium 车机应用商店客户端与开发者 SDK (v2.8)
 
 PlaidBox 是一套面向 Tesla INFOZ (AMD Ryzen) 与 MCU2 (Intel Atom) 车机的**零系统根分区补丁（Zero Rootfs Patch）**第三方应用商店客户端、权限桥接运行时与开放开发者工具链。
+
+---
+
+
+## 一条指令实车安装 (v2.8.0)
+
+在已获取 root shell 权限且处于 **P 驻车档**的 Tesla INFOZ / MCU2 车机上，直接执行一条命令即可自动下载离线 ECDSA P-256 签名整包、完成验签并零根分区补丁激活（升级时自动保留已装应用与全部配置）：
+
+```bash
+curl -fsSL https://plaidbox.lolis.in/install.sh | bash
+```
+
+- 仅安装不刷新车机 UI：`curl -fsSL https://plaidbox.lolis.in/install.sh | bash -s -- --no-reload`
+- 彻底卸载还原原厂：`curl -fsSL https://plaidbox.lolis.in/install.sh | bash -s -- --uninstall`
 
 ---
 
