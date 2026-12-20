@@ -78,9 +78,9 @@ main() {
         exit 1
     fi
 
-    local TMP_DIR
-    TMP_DIR="$(mktemp -d /tmp/plaidbox-install.XXXXXX)"
-    trap 'rm -rf "$TMP_DIR"' EXIT
+    PLAIDBOX_INSTALL_TMP="$(mktemp -d /tmp/plaidbox-install.XXXXXX)"
+    trap 'rm -rf "${PLAIDBOX_INSTALL_TMP:-}"' EXIT
+    local TMP_DIR="$PLAIDBOX_INSTALL_TMP"
 
     local PUB_PEM="$TMP_DIR/official.pub"
     cat > "$PUB_PEM" <<'__PLAIDBOX_PUB_EOF__'

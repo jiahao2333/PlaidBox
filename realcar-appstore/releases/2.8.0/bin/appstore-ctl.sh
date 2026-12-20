@@ -205,9 +205,9 @@ EOF
             local tmp="${SOURCES_FILE}.mig.$$"
             jq --arg off_url "https://plaidbox.lolis.in/official-v2/index.json" --arg geek_url "https://plaidbox.lolis.in/geek-community-v2/index.json" '
                 .sources |= map(
-                    if .id == "official" and ((.url // "") | test("repo\\.tesla-appstore\\.cn|192\\.168\\.90\\.2:18088|192\\.168\\.2\\.217:18088")) then
+                    if .id == "official" and ((.url // "") | (contains("repo.tesla-appstore.cn") or contains("192.168.90.2:18088") or contains("192.168.2.217:18088"))) then
                         .url = $off_url
-                    elif .id == "geek-community" and ((.url // "") | test("192\\.168\\.90\\.2:18088|192\\.168\\.2\\.217:18088")) then
+                    elif .id == "geek-community" and ((.url // "") | (contains("192.168.90.2:18088") or contains("192.168.2.217:18088"))) then
                         .url = $geek_url
                     else . end
                 )
