@@ -154,11 +154,12 @@ jobs:
           ls -lh dist/
 
       - name: Upload Build & Release Artifacts
+        continue-on-error: true
         uses: actions/upload-artifact@v4
         with:
           name: plaidbox-release-v${{ steps.pkg.outputs.version }}
           path: dist/
-          retention-days: 30
+          retention-days: 3
 
       - name: Publish GitHub Release on Version Tag
         if: startsWith(github.ref, 'refs/tags/v')
