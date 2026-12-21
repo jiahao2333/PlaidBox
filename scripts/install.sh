@@ -74,27 +74,46 @@ cleanup_stuck_enable() {
     pkill -TERM -f 'appstore-ctl.sh enable' 2>/dev/null || true
     sleep 0.2
     pkill -9 -f 'appstore-ctl.sh enable' 2>/dev/null || true
+    if [ -e "/run/appstore/state.lock" ]; then
+        local fdlink pid tgt
+        for fdlink in /proc/[0-9]*/fd/*; do
+            [ -L "$fdlink" ] || continue
+            tgt="$(readlink "$fdlink" 2>/dev/null || true)"
+            case "$tgt" in
+                /run/appstore/state.lock*)
+                    pid="${fdlink#/proc/}"
+                    pid="${pid%%/*}"
+                    if [ "$pid" != "$$" ]; then
+                        kill -9 "$pid" 2>/dev/null || true
+                    fi
+                    ;;
+            esac
+        done
+    fi
 }
 
 run_ctl_enable() {
     local extra_arg="${1:-}"
-    local err_file="${PLAIDBOX_INSTALL_TMP:-/tmp}/plaidbox-enable-err.$$.log"
+    local log_file="${PLAIDBOX_INSTALL_TMP:-/tmp}/plaidbox-enable.$$.log"
     cleanup_stuck_enable
     local rc=0
     if [ -n "$extra_arg" ]; then
         PLAIDBOX_INSTALL_POPUP="$PLAIDBOX_POPUP_ACTIVE" PLAIDBOX_SKIP_USB_SAFE_CHECK=1 \
-            timeout 90 /bin/bash "$STORE_DIR/bin/appstore-ctl.sh" enable "$extra_arg" 2>"$err_file" || rc=$?
+            timeout 90 /bin/bash "$STORE_DIR/bin/appstore-ctl.sh" enable "$extra_arg" >"$log_file" 2>&1 || rc=$?
     else
         PLAIDBOX_INSTALL_POPUP="$PLAIDBOX_POPUP_ACTIVE" PLAIDBOX_SKIP_USB_SAFE_CHECK=1 \
-            timeout 90 /bin/bash "$STORE_DIR/bin/appstore-ctl.sh" enable 2>"$err_file" || rc=$?
+            timeout 90 /bin/bash "$STORE_DIR/bin/appstore-ctl.sh" enable >"$log_file" 2>&1 || rc=$?
     fi
-    if [ -s "$err_file" ]; then
-        cat "$err_file" >&2
+    if [ -s "$log_file" ]; then
+        cat "$log_file"
     fi
     if [ "$rc" -ne 0 ]; then
         local detail=""
-        detail="$(tail -n 2 "$err_file" 2>/dev/null | tr '\r\n' ' ' | cut -c1-120 || true)"
-        rm -f "$err_file" 2>/dev/null || true
+        detail="$(jq -r '.message // empty' "$log_file" 2>/dev/null || true)"
+        if [ -z "$detail" ]; then
+            detail="$(tail -n 2 "$log_file" 2>/dev/null | tr '\r\n' ' ' | cut -c1-120 || true)"
+        fi
+        rm -f "$log_file" 2>/dev/null || true
         echo "[ERROR] appstore-ctl.sh enable 失败 (rc=$rc): $detail" >&2
         PLAIDBOX_ERR_SENT=1
         if [ "$rc" -eq 124 ]; then
@@ -104,7 +123,7 @@ run_ctl_enable() {
         fi
         return "$rc"
     fi
-    rm -f "$err_file" 2>/dev/null || true
+    rm -f "$log_file" 2>/dev/null || true
     return 0
 }
 
