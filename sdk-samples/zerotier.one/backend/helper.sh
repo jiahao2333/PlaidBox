@@ -108,20 +108,32 @@ has_tun_dev() {
     return 1
 }
 
-# Return an actually executable native zerotier-one path (bundled binary checked first)
+# Return an actually executable native zerotier-one path (atomic stage to /run tmpfs to avoid ETXTBSY)
 find_exec_zt_bin() {
-    local p
+    # Fast path: reuse already-staged executable in /run unless bundled binary is newer
+    if [ -x "$RUN_ZT_BIN" ]; then
+        if [ ! -f "$APP_ZT_BIN" ] || [ ! "$APP_ZT_BIN" -nt "$RUN_ZT_BIN" ]; then
+            if "$RUN_ZT_BIN" -v >/dev/null 2>&1; then
+                echo "$RUN_ZT_BIN"
+                return 0
+            fi
+        fi
+    fi
+    local p tmp_bin
     for p in "$APP_ZT_BIN" /usr/sbin/zerotier-one /usr/bin/zerotier-one /opt/games/usr/zerotier/zerotier-one /opt/games/usr/appstore/bin/zerotier-one; do
         if [ -f "$p" ]; then
             if [ -x "$p" ] && "$p" -v >/dev/null 2>&1; then
                 echo "$p"
                 return 0
             fi
-            cp -f "$p" "$RUN_ZT_BIN" 2>/dev/null || true
-            chmod 755 "$RUN_ZT_BIN" 2>/dev/null || true
-            if [ -x "$RUN_ZT_BIN" ] && "$RUN_ZT_BIN" -v >/dev/null 2>&1; then
-                echo "$RUN_ZT_BIN"
-                return 0
+            tmp_bin="${RUN_ZT_BIN}.stage.$$"
+            if cp -f "$p" "$tmp_bin" 2>/dev/null && chmod 755 "$tmp_bin" 2>/dev/null && mv -f "$tmp_bin" "$RUN_ZT_BIN" 2>/dev/null; then
+                if "$RUN_ZT_BIN" -v >/dev/null 2>&1; then
+                    echo "$RUN_ZT_BIN"
+                    return 0
+                fi
+            else
+                rm -f "$tmp_bin" 2>/dev/null || true
             fi
         fi
     done
@@ -282,7 +294,7 @@ publish_surfaces() {
         --arg ts "$(date -Iseconds)" \
         '{
             ok: true,
-            version: "2.1.0",
+            version: "2.1.1",
             enabled: $en,
             online: $onl,
             network_id: $nwid,

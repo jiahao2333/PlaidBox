@@ -17,7 +17,7 @@
     "subtitle_off": "已暂停组网",
     "default_enabled": true
   },
-  "version": "2.1.0",
+  "version": "2.1.1",
   "glyph": "ZT",
   "color": "linear-gradient(135deg,#f59e0b,#ea580c)",
   "permission_level": "L4",
@@ -57,5 +57,5 @@
     ],
     "cpuid_dispatched_elf": true
   },
-  "changelog": "v2.1.0 彻底移除服务端云网关中转，恢复 100% 纯原生内置官方 zerotier-one 1.16.2 引擎（本地 /dev/net/tun 创建 zt* 网卡直连 ZeroTier 网络）；保留彻底退旧网重连、非覆盖触屏 16 进制键盘、10 位 Node ID 授权引导与顶栏胶囊样式工作台。"
+  "changelog": "v2.1.1 修复 noexec 分区下每次轮询覆盖 /run/appstore/bin/zerotier-one 引发 Text file busy (ETXTBSY) 的问题（改为原子暂存与复用）；纯原生内置官方 zerotier-one 1.16.2 引擎（本地 /dev/net/tun，零云端中转）。"
 }
