@@ -1,12 +1,12 @@
 #!/bin/bash
-# PlaidBox Per-Request HTTP/1.1 API Handler (v2.8.6, Pure dm-verity Stock Binaries)
+# PlaidBox Per-Request HTTP/1.1 API Handler (v2.8.7, Pure dm-verity Stock Binaries)
 # Invoked by socat UNIX-LISTEN:/run/appstore/api.sock in the HOST network & mount namespace.
 # Full API parity with appstore_daemon.c (/api/v2/* + legacy /api/*).
 
 set -uo pipefail
 export LANG=C LC_ALL=C
 export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:${PATH:-}"
-export APPSTORE_DAEMON_VERSION="2.8.6"
+export APPSTORE_DAEMON_VERSION="2.8.7"
 
 STORE_DIR="${APPSTORE_DIR:-/opt/games/usr/appstore}"
 CTL_SCRIPT="$STORE_DIR/bin/appstore-ctl.sh"

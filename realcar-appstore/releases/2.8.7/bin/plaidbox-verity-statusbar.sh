@@ -1,15 +1,21 @@
 #!/bin/bash
-# PlaidBox Pure Stock dm-verity Top Status Bar Capsules & Quick Switch Overlay (v2.8.6)
-# 100% stock dm-verity binaries (/bin/bash, /usr/bin/gst-launch-1.0, /usr/bin/imlib2_conv,
-# /usr/bin/feh, /usr/bin/xdotool, /usr/bin/evtest, /usr/bin/awk, /usr/bin/jq).
-# Window title is set to "TeslaTest" to match /etc/compton/center-display.conf paint-allow.
+# PlaidBox Pure Stock dm-verity Top Status Bar Capsules & Quick Switch Overlay (v2.8.7)
+# 100% UNCONFINED stock dm-verity binaries (/bin/bash, /usr/bin/gst-launch-1.0,
+# /usr/bin/xdotool, /usr/bin/xwininfo, /usr/bin/evtest, /usr/bin/awk, /usr/bin/jq).
+# ZERO /usr/bin/feh (which is confined by real-car AppArmor usr.bin.feh).
+# Window WM_NAME is natively set to "TeslaTest" via `gst-launch-1.0 --prog-name=TeslaTest`
+# to match /etc/compton/center-display.conf paint-allow.
 # Bash 3.2.57 compatible, AppArmor usr.bin.jq pure-pipe clean, zero unguarded `[ ] &&`.
 
 set -uo pipefail
 export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:${PATH:-}"
+unset LANG LC_ALL
 export DISPLAY="${DISPLAY:-:0}"
 
-APPSTORE_VER="2.8.6"
+# Load stock Tesla GStreamer registry & plugin environment once
+. /etc/gst-registry.vars 2>/dev/null || true
+
+APPSTORE_VER="2.8.7"
 STORE_DIR="${APPSTORE_DIR:-/opt/games/usr/appstore}"
 CTL_SCRIPT="$STORE_DIR/bin/appstore-ctl.sh"
 RUN_DIR="/run/appstore"
@@ -17,10 +23,9 @@ STATUS_DIR="$RUN_DIR/statusbar"
 SWITCH_DIR="$RUN_DIR/switches"
 UI_PREFS_FILE="$RUN_DIR/ui_prefs.json"
 UI_THEME_OUT="$RUN_DIR/ui_theme.json"
+STATE_OUT="$RUN_DIR/sb_state.json"
 LOCK_FILE="$RUN_DIR/statusbar.lock"
 PID_FILE="$RUN_DIR/statusbar.pid"
-PILL_PNG="$RUN_DIR/sb_pill.png"
-POP_PNG="$RUN_DIR/sb_pop.png"
 TOUCH_FIFO="$RUN_DIR/sb_touch.fifo"
 
 case "${1:-}" in
@@ -29,7 +34,7 @@ case "${1:-}" in
         exit 0
         ;;
     --self-test)
-        for tool in /bin/bash /usr/bin/gst-launch-1.0 /usr/bin/imlib2_conv /usr/bin/feh /usr/bin/xdotool /usr/bin/awk /usr/bin/jq; do
+        for tool in /bin/bash /usr/bin/gst-launch-1.0 /usr/bin/xdotool /usr/bin/xwininfo /usr/bin/awk /usr/bin/jq; do
             if [ ! -x "$tool" ]; then
                 echo "STATUSBAR_SELF_TEST_FAIL missing $tool" >&2
                 exit 1
@@ -84,8 +89,8 @@ if ! flock -n 8; then
 fi
 echo "$$" > "$PID_FILE"
 
-FEH_PILL_PID=""
-FEH_POP_PID=""
+GST_PILL_PID=""
+GST_POP_PID=""
 TOUCH_PID=""
 PILL_WID=""
 POP_WID=""
@@ -102,6 +107,8 @@ POP_W=376
 POP_H=190
 SCR_W=1920
 SCR_H=1200
+LAST_SPAWN_PID=""
+LAST_SPAWN_WID=""
 
 kill_safe() {
     local p="${1:-}"
@@ -112,10 +119,10 @@ kill_safe() {
 
 cleanup() {
     set +e
-    kill_safe "$FEH_POP_PID"
-    kill_safe "$FEH_PILL_PID"
+    kill_safe "$GST_POP_PID"
+    kill_safe "$GST_PILL_PID"
     kill_safe "$TOUCH_PID"
-    rm -f "$TOUCH_FIFO" "$PILL_PNG" "$POP_PNG" "$RUN_DIR/sb_pill.bmp" "$RUN_DIR/sb_pop.bmp" 2>/dev/null || true
+    rm -f "$TOUCH_FIFO" "$STATE_OUT" 2>/dev/null || true
 }
 trap cleanup TERM INT EXIT
 
@@ -141,111 +148,100 @@ pango_esc() {
     printf '%s' "$1" | sed -e 's/&/\&amp;/g' -e 's/</\&lt;/g' -e 's/>/\&gt;/g' -e "s/'/\&apos;/g" -e 's/"/\&quot;/g'
 }
 
-# Render Pango markup string into a crisp 32-bit BGRx PNG via stock gst-launch-1.0 + LC_ALL=C awk BMP + imlib2_conv
-render_markup_png() {
-    local out_png="$1" w="$2" h="$3" bg_argb="$4" fg_hex="$5" markup="$6" font_sz="${7:-11}" valign="${8:-center}" halign="${9:-center}"
-    local tmp_bmp="${out_png}.tmp.$$.bmp"
-    local tmp_png="${out_png}.tmp.$$.png"
-    local raw_bin="${out_png}.tmp.$$.raw"
+list_teslatest_wids() {
+    DISPLAY="$DISPLAY" /usr/bin/xwininfo -root -children 2>/dev/null \
+        | awk '/"TeslaTest"/ {printf "%s ", $1}' || true
+}
 
-    LC_ALL=C /usr/bin/awk -v w="$w" -v h="$h" 'BEGIN {
-        sz = 54 + w * h * 4;
-        printf "BM";
-        printf "%c%c%c%c", sz%256, int(sz/256)%256, int(sz/65536)%256, int(sz/16777216)%256;
-        printf "%c%c%c%c", 0,0,0,0;
-        printf "%c%c%c%c", 54,0,0,0;
-        printf "%c%c%c%c", 40,0,0,0;
-        printf "%c%c%c%c", w%256, int(w/256)%256, int(w/65536)%256, int(w/16777216)%256;
-        printf "%c%c%c%c", h%256, int(h/256)%256, int(h/65536)%256, int(h/16777216)%256;
-        printf "%c%c", 1,0;
-        printf "%c%c", 32,0;
-        for (i=0; i<24; i++) printf "%c", 0;
-    }' > "$tmp_bmp"
-
-    (
-        . /etc/gst-registry.vars 2>/dev/null || true
-        export LANG=en_US.UTF-8 LC_ALL=en_US.UTF-8
-        /usr/bin/gst-launch-1.0 -q \
-            videotestsrc num-buffers=1 pattern=solid-color foreground-color="$bg_argb" \
-            ! "video/x-raw,width=${w},height=${h},format=BGRx" \
-            ! textoverlay text="<span foreground=\"${fg_hex}\">${markup}</span>" \
-              font-desc="Noto Sans CJK SC Bold ${font_sz}" \
-              valignment="$valign" halignment="$halign" xpad=10 ypad=4 \
-              draw-shadow=false draw-outline=false \
-            ! videoflip method=vertical-flip \
-            ! fdsink fd=1 > "$raw_bin" 2>/dev/null
-    ) || { rm -f "$tmp_bmp" "$raw_bin"; return 1; }
-
-    local expected=$((w * h * 4))
-    local got
-    got="$(wc -c < "$raw_bin" 2>/dev/null | tr -d ' \r\n' || echo 0)"
-    if [ "${got:-0}" -lt "$expected" ]; then
-        rm -f "$tmp_bmp" "$raw_bin"
-        return 1
-    fi
-    /bin/cat "$raw_bin" >> "$tmp_bmp"
-    rm -f "$raw_bin"
-    if /usr/bin/imlib2_conv "$tmp_bmp" "$tmp_png" >/dev/null 2>&1; then
-        mv -f "$tmp_png" "$out_png"
-        rm -f "$tmp_bmp"
-        return 0
-    fi
-    rm -f "$tmp_bmp" "$tmp_png"
+find_new_teslatest_wid() {
+    local old_wids="$1" want_dim="$2"
+    local line wid
+    while IFS= read -r line; do
+        [ -n "$line" ] || continue
+        case "$line" in
+            *'"TeslaTest"'*"${want_dim}+"*)
+                wid="$(printf '%s' "$line" | awk '{print $1}')"
+                case " $old_wids " in
+                    *" $wid "*) continue ;;
+                esac
+                printf '%s\n' "$wid"
+                return 0
+                ;;
+        esac
+    done < <(DISPLAY="$DISPLAY" /usr/bin/xwininfo -root -children 2>/dev/null || true)
     return 1
 }
 
-ensure_pill_window() {
-    local need_restart=0
-    if [ -z "$FEH_PILL_PID" ] || ! kill -0 "$FEH_PILL_PID" 2>/dev/null; then
-        need_restart=1
-    elif [ "${1:-0}" = "1" ]; then
-        need_restart=1
-    fi
-    if [ "$need_restart" -eq 1 ]; then
-        kill_safe "$FEH_PILL_PID"
-        FEH_PILL_PID=""
-        PILL_WID=""
-        DISPLAY="$DISPLAY" /usr/bin/feh -x --no-menus --title "TeslaTest" -R 2 \
-            -g "${PILL_W}x${PILL_H}+${PILL_X}+${PILL_Y}" "$PILL_PNG" </dev/null >/dev/null 2>&1 8>&- &
-        FEH_PILL_PID="$!"
-        sleep 0.25
-        PILL_WID="$(DISPLAY="$DISPLAY" LANG=C /usr/bin/xdotool search --pid "$FEH_PILL_PID" 2>/dev/null | tail -n 1 || true)"
-        if [ -n "$PILL_WID" ]; then
-            DISPLAY="$DISPLAY" LANG=C /usr/bin/xdotool windowmove "$PILL_WID" "$PILL_X" "$PILL_Y" windowraise "$PILL_WID" 2>/dev/null || true
+# Spawn an unconfined GStreamer ximagesink window with native WM_NAME="TeslaTest"
+# Sets LAST_SPAWN_PID and LAST_SPAWN_WID
+spawn_gst_window() {
+    local w="$1" h="$2" x="$3" y="$4" bg_argb="$5" fg_hex="$6" markup="$7" font_sz="${8:-13}" valign="${9:-center}" halign="${10:-center}"
+    LAST_SPAWN_PID=""
+    LAST_SPAWN_WID=""
+
+    local old_wids
+    old_wids="$(list_teslatest_wids)"
+
+    /usr/bin/gst-launch-1.0 -q --prog-name=TeslaTest \
+        videotestsrc is-live=true pattern=solid-color foreground-color="$bg_argb" \
+        ! "video/x-raw,width=${w},height=${h},framerate=1/2,format=BGRx" \
+        ! textoverlay text="<span foreground=\"${fg_hex}\">${markup}</span>" \
+          font-desc="Noto Sans CJK SC Bold ${font_sz}" \
+          valignment="$valign" halignment="$halign" xpad=12 ypad=4 \
+          draw-shadow=false draw-outline=false \
+        ! ximagesink sync=false </dev/null >/dev/null 2>&1 8>&- 7>&- &
+    local gpid="$!"
+
+    local wid="" _t
+    for _t in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25; do
+        if ! kill -0 "$gpid" 2>/dev/null; then
+            return 1
         fi
-    else
-        kill -USR1 "$FEH_PILL_PID" 2>/dev/null || true
-        if [ -n "$PILL_WID" ]; then
-            DISPLAY="$DISPLAY" LANG=C /usr/bin/xdotool windowraise "$PILL_WID" 2>/dev/null || true
+        wid="$(find_new_teslatest_wid "$old_wids" "${w}x${h}" || true)"
+        if [ -n "$wid" ]; then
+            break
         fi
+        sleep 0.05
+    done
+
+    if [ -n "$wid" ]; then
+        DISPLAY="$DISPLAY" /usr/bin/xdotool windowmove "$wid" "$x" "$y" windowraise "$wid" 2>/dev/null || true
     fi
+    LAST_SPAWN_PID="$gpid"
+    LAST_SPAWN_WID="$wid"
+    return 0
+}
+
+write_sb_state() {
+    local tmp="${STATE_OUT}.tmp.$$"
+    printf '{"ok":true,"mode":"verity-gst-x11","version":"%s","pill_pid":%s,"pill_wid":"%s","pill_x":%d,"pill_y":%d,"pill_w":%d,"pill_h":%d,"pop_open":%d}\n' \
+        "$APPSTORE_VER" "${GST_PILL_PID:-0}" "${PILL_WID:-}" "$PILL_X" "$PILL_Y" "$PILL_W" "$PILL_H" "$POP_OPEN" \
+        > "$tmp" 2>/dev/null && mv -f "$tmp" "$STATE_OUT" 2>/dev/null || true
 }
 
 close_popover() {
-    kill_safe "$FEH_POP_PID"
-    FEH_POP_PID=""
+    kill_safe "$GST_POP_PID"
+    GST_POP_PID=""
     POP_WID=""
     POP_OPEN=0
     POP_MODE="none"
     POP_TARGET=""
-    rm -f "$POP_PNG" 2>/dev/null || true
+    write_sb_state
 }
 
-show_popover_png() {
-    local px="$1" py="$2" pw="$3" ph="$4"
+show_popover_gst() {
+    local px="$1" py="$2" pw="$3" ph="$4" bg_argb="$5" fg_hex="$6" markup="$7"
     POP_X="$px"; POP_Y="$py"; POP_W="$pw"; POP_H="$ph"
-    kill_safe "$FEH_POP_PID"
-    FEH_POP_PID=""
-    POP_WID=""
-    DISPLAY="$DISPLAY" /usr/bin/feh -x --no-menus --title "TeslaTest" -R 2 \
-        -g "${POP_W}x${POP_H}+${POP_X}+${POP_Y}" "$POP_PNG" </dev/null >/dev/null 2>&1 8>&- &
-    FEH_POP_PID="$!"
-    sleep 0.2
-    POP_WID="$(DISPLAY="$DISPLAY" LANG=C /usr/bin/xdotool search --pid "$FEH_POP_PID" 2>/dev/null | tail -n 1 || true)"
-    if [ -n "$POP_WID" ]; then
-        DISPLAY="$DISPLAY" LANG=C /usr/bin/xdotool windowmove "$POP_WID" "$POP_X" "$POP_Y" windowraise "$POP_WID" 2>/dev/null || true
+    local old_pid="$GST_POP_PID"
+    if spawn_gst_window "$pw" "$ph" "$px" "$py" "$bg_argb" "$fg_hex" "$markup" 12 top left; then
+        GST_POP_PID="$LAST_SPAWN_PID"
+        POP_WID="$LAST_SPAWN_WID"
+        POP_OPEN=1
+        kill_safe "$old_pid"
+        write_sb_state
+        return 0
     fi
-    POP_OPEN=1
+    return 1
 }
 
 # Resolve effective day/night theme and publish /run/appstore/ui_theme.json
@@ -261,7 +257,6 @@ update_theme_state() {
     elif [ "$tmode" = "day" ]; then
         EFF_IS_DAY=1
     else
-        # Auto: default daytime unless QtCar/time indicates night
         local hr
         hr="$(date +%H 2>/dev/null || echo 12)"
         hr="${hr#0}"
@@ -275,7 +270,7 @@ update_theme_state() {
     local vt="day" isd_b="true"
     if [ "$veh_day" -eq 0 ]; then vt="night"; isd_b="false"; fi
     local tmp="${UI_THEME_OUT}.tmp.$$"
-    printf '{"vehicle_theme":"%s","is_day":%s,"luma":%d,"bg_hex":"%s","source":"verity-statusbar"}\n' \
+    printf '{"vehicle_theme":"%s","is_day":%s,"luma":%d,"bg_hex":"%s","source":"verity-gst-statusbar"}\n' \
         "$vt" "$isd_b" "$luma" "$bg_hex" > "$tmp" && mv -f "$tmp" "$UI_THEME_OUT" || true
 }
 
@@ -344,7 +339,6 @@ CAP_TITLES=()
 CAP_SUBS=()
 CAP_ONLINES=()
 LAST_SIG=""
-LAST_W=0
 
 render_switch_popover() {
     local bg_argb="0xfff1f5f9" fg_hex="#0f172a"
@@ -367,15 +361,13 @@ render_switch_popover() {
 ${badge}  <b>${t_esc}</b>"
         done
     fi
-    local ph=$((78 + (cnt > 0 ? cnt : 1) * 34))
-    local pw=380
-    local px=$((PILL_X))
+    local ph=$((82 + (cnt > 0 ? cnt : 1) * 36))
+    local pw=400
+    local px="$PILL_X"
     if [ $((px + pw)) -gt $((SCR_W - 20)) ]; then px=$((SCR_W - pw - 20)); fi
-    if render_markup_png "$POP_PNG" "$pw" "$ph" "$bg_argb" "$fg_hex" "$lines" 11 top left; then
-        POP_MODE="switches"
-        POP_TARGET=""
-        show_popover_png "$px" "$POP_Y" "$pw" "$ph"
-    fi
+    POP_MODE="switches"
+    POP_TARGET=""
+    show_popover_gst "$px" "$POP_Y" "$pw" "$ph" "$bg_argb" "$fg_hex" "$lines" || true
 }
 
 render_item_popover() {
@@ -394,14 +386,12 @@ render_item_popover() {
 <span foreground=\"#64748b\">${sub_e}</span>
 
 <span foreground=\"#3b82f6\">[ 切换启停 ]</span>      <span foreground=\"#f59e0b\">[ 隐藏胶囊 ]</span>      <span foreground=\"#94a3b8\">[ 关闭 ]</span>"
-    local pw=376 ph=136
-    local px=$((PILL_X))
+    local pw=390 ph=142
+    local px="$PILL_X"
     if [ $((px + pw)) -gt $((SCR_W - 20)) ]; then px=$((SCR_W - pw - 20)); fi
-    if render_markup_png "$POP_PNG" "$pw" "$ph" "$bg_argb" "$fg_hex" "$lines" 11 top left; then
-        POP_MODE="item"
-        POP_TARGET="$aid"
-        show_popover_png "$px" "$POP_Y" "$pw" "$ph"
-    fi
+    POP_MODE="item"
+    POP_TARGET="$aid"
+    show_popover_gst "$px" "$POP_Y" "$pw" "$ph" "$bg_argb" "$fg_hex" "$lines" || true
 }
 
 refresh_state_and_pill() {
@@ -430,15 +420,16 @@ refresh_state_and_pill() {
     done
 
     CAP_IDS=(); CAP_LABELS=(); CAP_DETAILS=(); CAP_TITLES=(); CAP_SUBS=(); CAP_ONLINES=()
-    local cf
+    local cf all_cap_cnt=0
     for cf in "$STATUS_DIR"/*.json; do
         [ -s "$cf" ] || continue
         case "$(basename "$cf")" in .*) continue ;; esac
-        local crow caid clbl cdet ctit csub con cdot
+        local crow caid clbl cdet ctit csub con
         crow="$(jq -r '[(.app_id // ""), (.label // ""), (.detail // ""), (.title // .label // ""), (.subtitle // .detail // ""), (if .online == true then "true" else "false" end)] | @tsv' "$cf" 2>/dev/null || true)"
         [ -n "$crow" ] || continue
         IFS=$'\t' read -r caid clbl cdet ctit csub con <<< "$crow"
         [ -n "$caid" ] || continue
+        all_cap_cnt=$((all_cap_cnt + 1))
         if [ "$hide_all" = "true" ]; then continue; fi
         if printf '%s\n' "$hidden_list" | jq -e --arg id "$caid" 'index($id) != null' >/dev/null 2>&1; then
             continue
@@ -452,12 +443,13 @@ refresh_state_and_pill() {
     done
 
     local cap_cnt="${#CAP_IDS[@]}"
-    if [ "$cap_cnt" -eq 0 ] && [ "$sw_tot" -eq 0 ]; then
-        if [ -n "$FEH_PILL_PID" ]; then
-            kill_safe "$FEH_PILL_PID"
-            FEH_PILL_PID=""
+    if [ "$cap_cnt" -eq 0 ] && [ "$sw_tot" -eq 0 ] && [ "$all_cap_cnt" -eq 0 ]; then
+        if [ -n "$GST_PILL_PID" ]; then
+            kill_safe "$GST_PILL_PID"
+            GST_PILL_PID=""
             PILL_WID=""
             LAST_SIG=""
+            write_sb_state
         fi
         if [ "$POP_OPEN" -eq 1 ]; then close_popover; fi
         return 0
@@ -465,12 +457,15 @@ refresh_state_and_pill() {
 
     # Compose markup and approximate segment hitboxes
     SEG_IDS=(); SEG_KINDS=(); SEG_X0=(); SEG_X1=()
-    local markup="" cur_x=10
+    local markup="" cur_x=12
     if [ "$sw_tot" -gt 0 ]; then
         local sw_dot="#38bdf8"
         if [ "$sw_on" -gt 0 ]; then sw_dot="#10b981"; fi
         markup="<span foreground=\"${sw_dot}\">●</span> <b>开关</b> ${sw_on}/${sw_tot}"
-        SEG_IDS+=("_cc"); SEG_KINDS+=("cc"); SEG_X0+=("$cur_x"); cur_x=$((cur_x + 92)); SEG_X1+=("$cur_x")
+        SEG_IDS+=("_cc"); SEG_KINDS+=("cc"); SEG_X0+=("$cur_x"); cur_x=$((cur_x + 104)); SEG_X1+=("$cur_x")
+    elif [ "$cap_cnt" -eq 0 ] && [ "$all_cap_cnt" -gt 0 ]; then
+        markup="<span foreground=\"#94a3b8\">●</span> <b>顶栏已隐身</b>"
+        SEG_IDS+=("_cc"); SEG_KINDS+=("cc"); SEG_X0+=("$cur_x"); cur_x=$((cur_x + 124)); SEG_X1+=("$cur_x")
     fi
 
     local i max_caps=3
@@ -484,18 +479,18 @@ refresh_state_and_pill() {
         det_e="$(pango_esc "$short_det")"
         if [ -n "$markup" ]; then
             markup="${markup}   <span foreground=\"#64748b\">|</span>   "
-            cur_x=$((cur_x + 18))
+            cur_x=$((cur_x + 22))
         fi
         markup="${markup}<span foreground=\"${dcol}\">●</span> <b>${lbl_e}</b> ${det_e}"
         seg_txt="${lbl} ${short_det}"
-        seg_w=$((34 + ${#seg_txt} * 8))
-        if [ "$seg_w" -lt 78 ]; then seg_w=78; fi
+        seg_w=$((38 + ${#seg_txt} * 9))
+        if [ "$seg_w" -lt 88 ]; then seg_w=88; fi
         SEG_IDS+=("${CAP_IDS[$i]}"); SEG_KINDS+=("item"); SEG_X0+=("$cur_x"); cur_x=$((cur_x + seg_w)); SEG_X1+=("$cur_x")
     done
 
-    PILL_W=$((cur_x + 14))
-    if [ "$PILL_W" -lt 140 ]; then PILL_W=140; fi
-    if [ "$PILL_W" -gt 620 ]; then PILL_W=620; fi
+    PILL_W=$((cur_x + 16))
+    if [ "$PILL_W" -lt 150 ]; then PILL_W=150; fi
+    if [ "$PILL_W" -gt 640 ]; then PILL_W=640; fi
     PILL_X=1088
     if [ $((PILL_X + PILL_W)) -gt $((SCR_W - 140)) ]; then
         PILL_X=$((SCR_W - PILL_W - 140))
@@ -508,14 +503,32 @@ refresh_state_and_pill() {
         fg_hex="#f8fafc"
     fi
 
+    local need_respawn=0
     local sig="${EFF_IS_DAY}|${PILL_X}|${PILL_W}|${markup}"
-    if [ "$sig" != "$LAST_SIG" ] || [ -z "$FEH_PILL_PID" ] || ! kill -0 "$FEH_PILL_PID" 2>/dev/null; then
-        local geom_changed=0
-        if [ "$PILL_W" -ne "$LAST_W" ]; then geom_changed=1; fi
-        if render_markup_png "$PILL_PNG" "$PILL_W" "$PILL_H" "$bg_argb" "$fg_hex" "$markup" 11 center center; then
-            ensure_pill_window "$geom_changed"
+    if [ "$sig" != "$LAST_SIG" ] || [ -z "$GST_PILL_PID" ] || ! kill -0 "$GST_PILL_PID" 2>/dev/null; then
+        need_respawn=1
+    elif [ -n "$PILL_WID" ] && ! DISPLAY="$DISPLAY" /usr/bin/xwininfo -id "$PILL_WID" >/dev/null 2>&1; then
+        need_respawn=1
+    fi
+
+    if [ "$need_respawn" -eq 1 ]; then
+        local old_pid="$GST_PILL_PID"
+        if spawn_gst_window "$PILL_W" "$PILL_H" "$PILL_X" "$PILL_Y" "$bg_argb" "$fg_hex" "$markup" 13 center center; then
+            GST_PILL_PID="$LAST_SPAWN_PID"
+            PILL_WID="$LAST_SPAWN_WID"
             LAST_SIG="$sig"
-            LAST_W="$PILL_W"
+            kill_safe "$old_pid"
+            if [ "$POP_OPEN" -eq 1 ] && [ -n "$POP_WID" ]; then
+                DISPLAY="$DISPLAY" /usr/bin/xdotool windowraise "$POP_WID" 2>/dev/null || true
+            fi
+            write_sb_state
+        fi
+    else
+        if [ -n "$PILL_WID" ]; then
+            DISPLAY="$DISPLAY" /usr/bin/xdotool windowraise "$PILL_WID" 2>/dev/null || true
+        fi
+        if [ "$POP_OPEN" -eq 1 ] && [ -n "$POP_WID" ]; then
+            DISPLAY="$DISPLAY" /usr/bin/xdotool windowraise "$POP_WID" 2>/dev/null || true
         fi
     fi
 }
@@ -562,11 +575,11 @@ handle_tap() {
             if [ "$ry" -le 36 ] && [ "$rx" -ge $((POP_W - 130)) ]; then
                 close_popover
             elif [ "$ry" -gt 36 ] && [ "${#SW_IDS[@]}" -gt 0 ]; then
-                local row=$(((ry - 38) / 34))
+                local row=$(((ry - 38) / 36))
                 if [ "$row" -ge 0 ] && [ "$row" -lt "${#SW_IDS[@]}" ]; then
                     local next_st="on"
                     if [ "${SW_ENABLED[$row]}" = "true" ]; then next_st="off"; fi
-                    APPSTORE_LOCK_HELD=0 /bin/bash "$CTL_SCRIPT" switch-toggle "${SW_IDS[$row]}" "$next_st" >/dev/null 2>&1 8>&- &
+                    APPSTORE_LOCK_HELD=0 /bin/bash "$CTL_SCRIPT" switch-toggle "${SW_IDS[$row]}" "$next_st" >/dev/null 2>&1 8>&- 7>&- &
                     sleep 0.3
                     refresh_state_and_pill
                     render_switch_popover
@@ -574,11 +587,11 @@ handle_tap() {
             fi
         elif [ "$POP_MODE" = "item" ] && [ -n "$POP_TARGET" ]; then
             if [ "$ry" -ge $((POP_H - 48)) ]; then
-                if [ "$rx" -lt 135 ]; then
-                    APPSTORE_LOCK_HELD=0 /bin/bash "$CTL_SCRIPT" statusbar-action "$POP_TARGET" toggle >/dev/null 2>&1 8>&- &
+                if [ "$rx" -lt 140 ]; then
+                    APPSTORE_LOCK_HELD=0 /bin/bash "$CTL_SCRIPT" statusbar-action "$POP_TARGET" toggle >/dev/null 2>&1 8>&- 7>&- &
                     close_popover
-                elif [ "$rx" -lt 265 ]; then
-                    APPSTORE_LOCK_HELD=0 /bin/bash "$CTL_SCRIPT" capsule-visibility "$POP_TARGET" hide >/dev/null 2>&1 8>&- &
+                elif [ "$rx" -lt 275 ]; then
+                    APPSTORE_LOCK_HELD=0 /bin/bash "$CTL_SCRIPT" capsule-visibility "$POP_TARGET" hide >/dev/null 2>&1 8>&- 7>&- &
                     close_popover
                 else
                     close_popover
@@ -594,7 +607,7 @@ handle_tap() {
     fi
 }
 
-echo "[plaidbox-verity-statusbar v${APPSTORE_VER}] starting pure stock dm-verity X11 overlay (${SCR_W}x${SCR_H}, pid=$$)" >&2
+echo "[plaidbox-verity-statusbar v${APPSTORE_VER}] starting unconfined GStreamer ximagesink X11 overlay (${SCR_W}x${SCR_H}, pid=$$)" >&2
 start_touch_listener
 refresh_state_and_pill
 

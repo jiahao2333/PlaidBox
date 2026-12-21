@@ -5,7 +5,7 @@
     "name": "官方精选源",
     "maintainer": "PlaidBox Official Team",
     "homepage": "https://plaidbox.lolis.in/official-v2",
-    "updated_at": "2026-12-21T04:55:55Z",
+    "updated_at": "2026-12-21T05:44:57Z",
     "pubkey_ecdsa_p256_pem": "-----BEGIN PUBLIC KEY-----\nMFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEASa/OVDEZJuKYEFm+2A810yCRafu\n6/h9m2mIe4VgTY00u9kIdkeU1yHIjwE4G+Jz6TD51npnxDMkhsu754TXHg==\n-----END PUBLIC KEY-----\n",
     "pubkey_sha256": "0d614c87ac8ccd863af4cc1452b8d16675f428401c298b57c4b40185a4a78e4c"
   },
@@ -322,11 +322,11 @@
     "updated_at": "2026-12-20T18:53:36Z"
   },
   "self_update": {
-    "package_url": "https://plaidbox.lolis.in/official-v2/pkgs/appstore.core-2.8.5.tpkg.tar.gz",
-    "sha256": "b08dd542a2289ee44bd43b9840309e26cd4040f5643d336bd9514fe402b1fe75",
-    "size_bytes": 217932,
-    "version": "2.8.5",
-    "notes": "PlaidBox v2.8.1：同一条指令智能兼容安装与重启后 3 秒重激活，新增 --popup 原生车机弹窗进度提示",
+    "package_url": "https://plaidbox.lolis.in/official-v2/pkgs/appstore.core-2.8.6.tpkg.tar.gz",
+    "sha256": "df1d2aeff370dd5bf1820262e0b4cf9d647990851e3c167b750431e07f1fc9e8",
+    "size_bytes": 229008,
+    "version": "2.8.6",
+    "notes": "PlaidBox v2.8.6：修复实车 XPin 顶栏胶囊与 Root Cockpit 降级、多 netns 离线抖动、异步下载卡 2%/假篡改、重启激活 1 分钟卡顿及 Model Y 车型识别",
     "force": false,
     "min_required_version": "",
     "force_title": "",

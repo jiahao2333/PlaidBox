@@ -556,7 +556,7 @@
     <header class="topbar">
       <div class="top-left">
         <span class="top-title">PlaidBox 应用商店</span>
-        <span class="ver-chip mono" id="verChip">v2.8.6</span>
+        <span class="ver-chip mono" id="verChip">v2.8.7</span>
         <span class="status-pill"><span class="dot" id="daemonDot"></span><span id="daemonTxt">连接中...</span></span>
         <span class="status-pill mono" id="profilePill" onclick="switchTab('dev')" style="cursor:pointer;" title="点击进入兼容模拟台与硬件画像">探测车机画像...</span>
       </div>
@@ -700,6 +700,7 @@ const state = {
   wsDaySeen: false,
   jobs: {},
   notifiedJobs: {},
+  _syncFallbackTried: {},
   jobTimer: null,
   autostart: null,
   pairTimer: null,
@@ -780,7 +781,7 @@ function updateHeaderFromStatus(st) {
     state.status = st;
     if (st.vehicle_profile) state.vehicleProfile = st.vehicle_profile;
     if (st.autostart) state.autostart = st.autostart;
-    document.getElementById('verChip').textContent = 'v' + (st.version || '2.8.6');
+    document.getElementById('verChip').textContent = 'v' + (st.version || '2.8.7');
     document.getElementById('daemonDot').className = 'dot ok';
     document.getElementById('daemonTxt').textContent = ':49509 · ' + (st.active_mounts ? st.active_mounts.length : 0) + ' 挂载';
     const vp = state.vehicleProfile;
@@ -811,7 +812,7 @@ function updateHeaderFromStatus(st) {
     return true;
   }
   state._failStreak = (state._failStreak || 0) + 1;
-  const knownVer = (state.status && state.status.version) || '2.8.6';
+  const knownVer = (state.status && state.status.version) || '2.8.7';
   document.getElementById('verChip').textContent = 'v' + knownVer;
   if (state._failStreak >= 2 || !state.wasOnline) {
     document.getElementById('daemonDot').className = 'dot err';
@@ -928,6 +929,45 @@ async function cancelJob(jobId, appId) {
   }
 }
 
+async function runSyncInstallFallback(appId, sourceId, targetVer, permLevel, forceCompat) {
+  if (!appId || state._syncFallbackTried[appId]) return;
+  state._syncFallbackTried[appId] = true;
+  toast('后台任务异常中断，正在自动切换直连通道完成安装...', 4000);
+  state.jobs[appId] = {
+    job_id: 'sync-' + Date.now(),
+    app_id: appId,
+    phase: 'installing',
+    phase_label: '直连安装中',
+    percent: 65,
+    speed_human: '',
+    done: false,
+    _optimistic: true
+  };
+  render();
+  if (state.drawerApp && document.getElementById('drawerBg').classList.contains('open')) renderDrawer();
+  try {
+    const res = await apiFetch('/api/v2/apps/install', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        id: appId,
+        source_id: sourceId || '',
+        target_version: targetVer || '',
+        permission_level: permLevel || '',
+        force_compat: Boolean(forceCompat)
+      })
+    });
+    delete state.jobs[appId];
+    toast((res && res.message) || (res && res.ok ? (appId + ' 安装完成') : (appId + ' 安装失败')), 5000);
+    await refreshAll();
+  } catch (e) {
+    delete state.jobs[appId];
+    toast('直连安装失败，请检查车机网络后重试', 4500);
+    render();
+    if (state.drawerApp && document.getElementById('drawerBg').classList.contains('open')) renderDrawer();
+  }
+}
+
 function ingestJobs(list, notifyDone) {
   const activeIds = new Set();
   let anyActive = false;
@@ -935,13 +975,24 @@ function ingestJobs(list, notifyDone) {
   (list || []).forEach(j => {
     if (!j || !j.app_id) return;
     if (!j.done) {
+      const prev = state.jobs[j.app_id];
+      if (prev && prev._permLevel && !j._permLevel) j._permLevel = prev._permLevel;
+      if (prev && prev._forceCompat !== undefined && j._forceCompat === undefined) j._forceCompat = prev._forceCompat;
       state.jobs[j.app_id] = j;
       activeIds.add(j.app_id);
       anyActive = true;
     } else {
-      const prev = state.jobs[j.app_id];
-      if (notifyDone && !state.notifiedJobs[j.job_id] && prev && !prev.done) {
+      if (!notifyDone && j.job_id) {
         state.notifiedJobs[j.job_id] = true;
+      }
+      const prev = state.jobs[j.app_id];
+      if (notifyDone && !state.notifiedJobs[j.job_id] && prev && prev.job_id === j.job_id && !prev.done) {
+        state.notifiedJobs[j.job_id] = true;
+        if (j.ok === false && (j.phase_label === '已重置' || j.phase_label === '下载中断') && !state._syncFallbackTried[j.app_id]) {
+          delete state.jobs[j.app_id];
+          runSyncInstallFallback(j.app_id, j.source_id, j.version, prev._permLevel || state.drawerLevel || '', Boolean(prev._forceCompat));
+          return;
+        }
         toast(j.message || (j.ok ? (j.app_id + ' 安装完成') : (j.app_id + ' 安装失败')), 5000);
         needRefresh = true;
       }
@@ -1770,6 +1821,7 @@ async function doInstall(targetVer) {
   const a = state.drawerApp;
   if (!a) return;
   const tv = targetVer || state.drawerTargetVer || a.version;
+  delete state._syncFallbackTried[a.app_id];
   state.jobs[a.app_id] = {
     job_id: 'pending-' + Date.now(),
     app_id: a.app_id,
@@ -1778,7 +1830,9 @@ async function doInstall(targetVer) {
     percent: 1,
     speed_human: '',
     done: false,
-    _optimistic: true
+    _optimistic: true,
+    _permLevel: state.drawerLevel,
+    _forceCompat: Boolean(state.forceCompat)
   };
   render();
   renderDrawer();

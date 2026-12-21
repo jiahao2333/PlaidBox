@@ -109,7 +109,7 @@ jq() {
 }
 
 STORE_DIR="${APPSTORE_DIR:-/opt/games/usr/appstore}"
-CUR_VER="$(cat "$STORE_DIR/current_version" 2>/dev/null | tr -d ' \r\n' || echo "2.8.6")"
+CUR_VER="$(cat "$STORE_DIR/current_version" 2>/dev/null | tr -d ' \r\n' || echo "2.8.7")"
 REL_DIR="$STORE_DIR/releases/$CUR_VER"
 RUN_DIR="/run/appstore"
 STATE_LOCK="$RUN_DIR/state.lock"
@@ -434,7 +434,7 @@ plaidbox_client_hdr() {
             fwv="$(echo "$vp" | jq -r '.firmware_version // "unknown"' 2>/dev/null || echo unknown)"
         fi
     fi
-    printf 'X-PlaidBox-Client: PlaidBox/%s; platform=%s; model=%s; fw=%s' "${CUR_VER:-2.8.6}" "$plat" "$vmod" "$fwv"
+    printf 'X-PlaidBox-Client: PlaidBox/%s; platform=%s; model=%s; fw=%s' "${CUR_VER:-2.8.7}" "$plat" "$vmod" "$fwv"
 }
 
 fetch_url_to_file() {
@@ -969,8 +969,9 @@ stop_statusbar() {
     pkill -f '/run/appstore/bin/plaidbox-statusbar' 2>/dev/null || true
     pkill -f 'plaidbox-verity-statusbar.sh' 2>/dev/null || true
     pkill -f 'feh.*--title TeslaTest' 2>/dev/null || true
+    pkill -f 'gst-launch-1.0.*--prog-name=TeslaTest' 2>/dev/null || true
     pkill -f 'evtest /dev/input/' 2>/dev/null || true
-    rm -f "$RUN_DIR/statusbar.lock" "$RUN_DIR/sb_pill.png" "$RUN_DIR/sb_pop.png" "$RUN_DIR/sb_touch.fifo" 2>/dev/null || true
+    rm -f "$RUN_DIR/statusbar.lock" "$RUN_DIR/sb_pill.png" "$RUN_DIR/sb_pop.png" "$RUN_DIR/sb_touch.fifo" "$RUN_DIR/sb_state.json" 2>/dev/null || true
 }
 
 cleanup_legacy_native_mounts() {
@@ -1881,6 +1882,7 @@ cmd_enable() {
     sync_webapps
     sync_services
     sync_switches
+    purge_stale_jobs_all
     install_popup_step "• 正在启动本地守护进程与顶栏服务..." "#94a3b8"
     start_daemon
     start_statusbar
@@ -2640,7 +2642,14 @@ now_uptime_ms() {
 }
 
 write_job_json() {
-    local jid="$1" aid="$2" sid="$3" ver="$4" phase="$5" label="$6" pct="$7" dl="$8" tot="$9" spd="${10}" done_b="${11}" ok_v="${12}" msg="${13}" started="${14}" fin_ep="${15}"
+    local jid="$1" aid="$2" sid="$3" ver="$4" phase="$5" label="$6" pct="${7:-0}" dl="${8:-0}" tot="${9:-0}" spd="${10:-0}" done_b="${11:-false}" ok_v="${12:-null}" msg="${13:-}" started="${14:-}" fin_ep="${15:-0}"
+    case "$pct" in ''|*[!0-9]*) pct=0 ;; esac
+    case "$dl" in ''|*[!0-9]*) dl=0 ;; esac
+    case "$tot" in ''|*[!0-9]*) tot=0 ;; esac
+    case "$spd" in ''|*[!0-9]*) spd=0 ;; esac
+    case "$fin_ep" in ''|*[!0-9]*) fin_ep=0 ;; esac
+    case "$done_b" in true|false) ;; *) done_b=false ;; esac
+    case "$ok_v" in true|false|null) ;; *) ok_v=null ;; esac
     local spd_h
     spd_h="$(format_speed_bps "$spd")"
     local jfile="$JOBS_DIR/${jid}.json"
@@ -2661,6 +2670,55 @@ write_job_json() {
         }' > "$tmp" && mv -f "$tmp" "$jfile"
 }
 
+purge_stale_jobs_all() {
+    [ -d "$JOBS_DIR" ] || return 0
+    local jf jid_base is_done pfile wpid
+    for jf in "$JOBS_DIR"/*.json; do
+        [ -f "$jf" ] || continue
+        jid_base="$(basename "$jf" .json)"
+        is_done="$(jq -r 'if .done == true then "true" else "false" end' "$jf" 2>/dev/null || echo "true")"
+        pfile="$JOBS_DIR/${jid_base}.pid"
+        if [ "$is_done" = "true" ]; then
+            rm -f "$jf" "$pfile" "$JOBS_DIR/${jid_base}.req" 2>/dev/null || true
+        else
+            wpid=""
+            if [ -f "$pfile" ]; then wpid="$(cat "$pfile" 2>/dev/null | tr -dc '0-9' || true)"; fi
+            if [ -z "$wpid" ] || ! kill -0 "$wpid" 2>/dev/null; then
+                rm -f "$jf" "$pfile" "$JOBS_DIR/${jid_base}.req" "$CACHE_DIR/pkgs/.${jid_base}.part" 2>/dev/null || true
+            fi
+        fi
+    done
+}
+
+# Purge finished or dead jobs for a specific app_id; echoes existing live job_id if already actively running
+purge_old_app_jobs() {
+    local target_aid="$1"
+    [ -d "$JOBS_DIR" ] || return 0
+    local jf jid_base jaid is_done pfile wpid live_jid=""
+    for jf in "$JOBS_DIR"/*.json; do
+        [ -f "$jf" ] || continue
+        jid_base="$(basename "$jf" .json)"
+        jaid="$(jq -r '.app_id // ""' "$jf" 2>/dev/null || true)"
+        if [ "$jaid" != "$target_aid" ]; then continue; fi
+        is_done="$(jq -r 'if .done == true then "true" else "false" end' "$jf" 2>/dev/null || echo "true")"
+        pfile="$JOBS_DIR/${jid_base}.pid"
+        if [ "$is_done" = "true" ]; then
+            rm -f "$jf" "$pfile" "$JOBS_DIR/${jid_base}.req" 2>/dev/null || true
+        else
+            wpid=""
+            if [ -f "$pfile" ]; then wpid="$(cat "$pfile" 2>/dev/null | tr -dc '0-9' || true)"; fi
+            if [ -n "$wpid" ] && kill -0 "$wpid" 2>/dev/null; then
+                if [ -z "$live_jid" ]; then live_jid="$jid_base"; fi
+            else
+                rm -f "$jf" "$pfile" "$JOBS_DIR/${jid_base}.req" "$CACHE_DIR/pkgs/.${jid_base}.part" 2>/dev/null || true
+            fi
+        fi
+    done
+    if [ -n "$live_jid" ]; then
+        printf '%s\n' "$live_jid"
+    fi
+}
+
 cmd_jobs_json() {
     ensure_dirs fast
     local now_ep
@@ -2672,24 +2730,26 @@ cmd_jobs_json() {
         jid_base="$(basename "$jf" .json)"
         is_done="$(jq -r 'if .done == true then "true" else "false" end' "$jf" 2>/dev/null || echo "false")"
         fin_ep="$(jq -r '.finished_epoch // 0' "$jf" 2>/dev/null || echo 0)"
-        if [ "$is_done" = "true" ] && [ "$fin_ep" -gt 0 ] && [ $((now_ep - fin_ep)) -gt 120 ]; then
+        if [ "$is_done" = "true" ] && [ "$fin_ep" -gt 0 ] && [ $((now_ep - fin_ep)) -gt 25 ]; then
             rm -f "$jf" "$JOBS_DIR/${jid_base}.pid" "$JOBS_DIR/${jid_base}.req" 2>/dev/null || true
             continue
         fi
-        # Auto-reap orphaned/crashed workers so jobs can NEVER get stuck at done:false forever
+        # Auto-reap orphaned/crashed workers with startup grace window so t=0ms pollJobs never races
         if [ "$is_done" != "true" ]; then
             local pfile="$JOBS_DIR/${jid_base}.pid"
-            local is_dead=0
+            local mtime_s age_s is_dead=0
+            mtime_s="$(stat -c '%Y' "$jf" 2>/dev/null || echo "$now_ep")"
+            age_s=$((now_ep - mtime_s))
             if [ -f "$pfile" ]; then
-                local wpid
-                wpid="$(cat "$pfile" 2>/dev/null | tr -dc '0-9' || true)"
-                if [ -z "$wpid" ] || ! kill -0 "$wpid" 2>/dev/null; then
-                    is_dead=1
+                if [ "$age_s" -ge 5 ]; then
+                    local wpid
+                    wpid="$(cat "$pfile" 2>/dev/null | tr -dc '0-9' || true)"
+                    if [ -z "$wpid" ] || ! kill -0 "$wpid" 2>/dev/null; then
+                        is_dead=1
+                    fi
                 fi
             else
-                local mtime_s
-                mtime_s="$(stat -c '%Y' "$jf" 2>/dev/null || echo "$now_ep")"
-                if [ $((now_ep - mtime_s)) -gt 15 ]; then
+                if [ "$age_s" -ge 30 ]; then
                     is_dead=1
                 fi
             fi
@@ -2818,6 +2878,15 @@ cmd_job_start_install() {
     pver="$(echo "$entry" | jq -r '.version')"
     total_sz="$(echo "$entry" | jq -r '.size_bytes // 0')"
 
+    # Clean stale/finished jobs for this app; reuse live worker if one is already actively running
+    local existing_live
+    existing_live="$(purge_old_app_jobs "$app_id")"
+    if [ -n "$existing_live" ]; then
+        jq -n --arg jid "$existing_live" --arg aid "$app_id" --arg sid "$sid" --arg ver "$pver" \
+            '{ok:true, job_id:$jid, app_id:$aid, source_id:$sid, version:$ver, message:("应用 " + $aid + " 正在后台下载中，已自动接管进度")}'
+        return 0
+    fi
+
     local jid started_at
     jid="job-$(date +%s)-$$-$(openssl rand -hex 3)"
     started_at="$(date -Iseconds)"
@@ -2828,7 +2897,14 @@ cmd_job_start_install() {
 
     write_job_json "$jid" "$app_id" "$sid" "$pver" "queued" "准备下载" 1 0 "${total_sz:-0}" 0 false null "正在启动下载任务..." "$started_at" 0
 
-    APPSTORE_LOCK_HELD=0 nohup /bin/bash "$STORE_DIR/bin/appstore-ctl.sh" job-worker-install "$jid" >> "$JOBS_LOG" 2>&1 </dev/null 9>&- &
+    (
+        APPSTORE_LOCK_HELD=0
+        export APPSTORE_LOCK_HELD
+        exec </dev/null >> "$JOBS_LOG" 2>&1 9>&-
+        setsid /bin/bash "$STORE_DIR/bin/appstore-ctl.sh" job-worker-install "$jid" &
+        local wpid="$!"
+        printf '%s\n' "$wpid" > "$JOBS_DIR/${jid}.pid.tmp.$$" && mv -f "$JOBS_DIR/${jid}.pid.tmp.$$" "$JOBS_DIR/${jid}.pid"
+    )
 
     jq -n --arg jid "$jid" --arg aid "$app_id" --arg sid "$sid" --arg ver "$pver" \
         '{ok:true, job_id:$jid, app_id:$aid, source_id:$sid, version:$ver, message:("已开始后台下载并安装 " + $aid + " v" + $ver)}'
@@ -2856,14 +2932,9 @@ cmd_job_update_all() {
         total_sz="$(echo "$entry" | jq -r '.size_bytes // 0')"
         granted_lv="$(echo "$entry" | jq -r '.granted_level // ""')"
 
-        for jf in "$JOBS_DIR"/*.json; do
-            [ -f "$jf" ] || continue
-            if jq -e --arg id "$aid" '.app_id == $id and .done == false' "$jf" >/dev/null 2>&1; then
-                active_dup=1
-                break
-            fi
-        done
-        [ "$active_dup" -eq 0 ] || continue
+        local existing_live
+        existing_live="$(purge_old_app_jobs "$aid")"
+        if [ -n "$existing_live" ]; then continue; fi
 
         local jid started_at
         jid="job-$(date +%s)-$$-$(openssl rand -hex 3)"
@@ -2872,7 +2943,14 @@ cmd_job_update_all() {
             '{entry:$entry, perm_override:$po, rate_limit:$rl, started_at:$st}' > "$JOBS_DIR/${jid}.req"
         chmod 600 "$JOBS_DIR/${jid}.req"
         write_job_json "$jid" "$aid" "$sid" "$pver" "queued" "准备升级" 1 0 "${total_sz:-0}" 0 false null "正在启动升级至 v${pver}..." "$started_at" 0
-        APPSTORE_LOCK_HELD=0 nohup /bin/bash "$STORE_DIR/bin/appstore-ctl.sh" job-worker-install "$jid" >> "$JOBS_LOG" 2>&1 </dev/null 9>&- &
+        (
+            APPSTORE_LOCK_HELD=0
+            export APPSTORE_LOCK_HELD
+            exec </dev/null >> "$JOBS_LOG" 2>&1 9>&-
+            setsid /bin/bash "$STORE_DIR/bin/appstore-ctl.sh" job-worker-install "$jid" &
+            local wpid="$!"
+            printf '%s\n' "$wpid" > "$JOBS_DIR/${jid}.pid.tmp.$$" && mv -f "$JOBS_DIR/${jid}.pid.tmp.$$" "$JOBS_DIR/${jid}.pid"
+        )
 
         jids="$(echo "$jids" | jq --arg j "$jid" '. + [$j]')"
         aids="$(echo "$aids" | jq --arg a "$aid" '. + [$a]')"
@@ -2883,20 +2961,58 @@ cmd_job_update_all() {
         '{ok:true, count:$c, job_ids:$jids, app_ids:$aids, message:("已启动 " + ($c|tostring) + " 款应用的后台批量更新")}'
 }
 
-cmd_job_worker_install() {
-    ensure_dirs
-    local jid="${1:-}"
-    local spec="$JOBS_DIR/${jid}.req"
-    local pfile="$JOBS_DIR/${jid}.pid"
-    [ -f "$spec" ] || exit 1
-    echo "$$" > "$pfile"
+# Global state for job-worker EXIT trap (MUST NOT be function-local so EXIT trap never hits unbound variable)
+JW_TERMINAL_WRITTEN=0
+JW_JID=""
+JW_APP_ID=""
+JW_SID=""
+JW_PVER=""
+JW_TOTAL_SZ=0
+JW_STARTED_AT=""
+JW_PFILE=""
+JW_SPEC=""
+JW_PART_FILE=""
+JW_INST_TMP=""
+JW_LAST_LINE=0
 
-    local JOB_TERMINAL_WRITTEN=0
+job_worker_cleanup_trap() {
+    local exit_rc=$?
+    set +eu
+    if [ "${JW_TERMINAL_WRITTEN:-0}" -ne 1 ] && [ -n "${JW_JID:-}" ]; then
+        local reason="后台下载异常中断 (line=${JW_LAST_LINE:-0}, rc=${exit_rc})，请点击重试"
+        write_job_json "$JW_JID" "${JW_APP_ID:-unknown}" "${JW_SID:-official}" "${JW_PVER:-}" "error" "下载中断" 0 0 "${JW_TOTAL_SZ:-0}" 0 true false "$reason" "${JW_STARTED_AT:-}" "$(date +%s)" 2>/dev/null || true
+    fi
+    if [ -n "${JW_PFILE:-}" ]; then rm -f "$JW_PFILE" 2>/dev/null || true; fi
+    if [ -n "${JW_SPEC:-}" ]; then rm -f "$JW_SPEC" 2>/dev/null || true; fi
+    if [ -n "${JW_PART_FILE:-}" ]; then rm -f "$JW_PART_FILE" 2>/dev/null || true; fi
+    if [ -n "${JW_INST_TMP:-}" ]; then rm -f "$JW_INST_TMP" 2>/dev/null || true; fi
+}
+
+cmd_job_worker_install() {
+    ensure_dirs fast
+    JW_TERMINAL_WRITTEN=0
+    JW_LAST_LINE=0
+    JW_JID="${1:-}"
+    JW_SPEC="$JOBS_DIR/${JW_JID}.req"
+    JW_PFILE="$JOBS_DIR/${JW_JID}.pid"
+    JW_PART_FILE="$CACHE_DIR/pkgs/.${JW_JID}.part"
+    JW_INST_TMP="$RUN_DIR/inst.${JW_JID}.out"
+    local jid="$JW_JID"
+    local spec="$JW_SPEC"
+    local pfile="$JW_PFILE"
+    local part_file="$JW_PART_FILE"
+    [ -f "$spec" ] || exit 1
+    printf '%s\n' "$$" > "${pfile}.tmp.$$" && mv -f "${pfile}.tmp.$$" "$pfile"
+
+    trap 'JW_LAST_LINE=$LINENO' ERR
+    trap job_worker_cleanup_trap EXIT
+
     local entry perm_override rate_limit started_at
     entry="$(jq -c '.entry' "$spec")"
     perm_override="$(jq -r '.perm_override // ""' "$spec")"
     rate_limit="$(jq -r '.rate_limit // ""' "$spec")"
     started_at="$(jq -r '.started_at // ""' "$spec")"
+    JW_STARTED_AT="$started_at"
 
     local app_id sid purl exp_sha pver pub_fp strust total_sz
     app_id="$(echo "$entry" | jq -r '.app_id')"
@@ -2907,16 +3023,10 @@ cmd_job_worker_install() {
     pub_fp="$(echo "$entry" | jq -r '.pubkey_sha256 // ""')"
     strust="$(echo "$entry" | jq -r '.trust_level // "unverified"')"
     total_sz="$(echo "$entry" | jq -r '.size_bytes // 0')"
-
-    local part_file="$CACHE_DIR/pkgs/.${jid}.part"
-    job_worker_cleanup_trap() {
-        set +e
-        if [ "$JOB_TERMINAL_WRITTEN" -ne 1 ]; then
-            write_job_json "$jid" "$app_id" "$sid" "$pver" "error" "下载中断" 0 0 "${total_sz:-0}" 0 true false "后台下载异常中断，请点击重试" "$started_at" "$(date +%s)" 2>/dev/null || true
-        fi
-        rm -f "$pfile" "$spec" "$part_file" 2>/dev/null || true
-    }
-    trap job_worker_cleanup_trap EXIT
+    JW_APP_ID="$app_id"
+    JW_SID="$sid"
+    JW_PVER="$pver"
+    JW_TOTAL_SZ="${total_sz:-0}"
 
     if [ -z "$perm_override" ] && [ "$strust" = "unverified" ]; then
         perm_override="L1"
@@ -2995,7 +3105,7 @@ cmd_job_worker_install() {
             fi
             write_job_json "$jid" "$app_id" "$sid" "$pver" "downloading" "正在下载" "$pct" "$cur_bytes" "${total_sz:-0}" "$spd" false null "正在下载安装包..." "$started_at" 0
         done
-        if wait "$cpid" 2>/dev/null; then
+        if wait "$cpid" 2>/dev/null && [ -s "$part_file" ]; then
             dl_ok=1
         fi
     fi
@@ -3012,7 +3122,7 @@ cmd_job_worker_install() {
             write_job_json "$jid" "$app_id" "$sid" "$pver" "downloading" "切换离线内置包" 88 "$(wc -c < "$part_file" 2>/dev/null | tr -d ' \r\n' || echo 0)" "${total_sz:-0}" 0 false null "网络不可达，已切换官方内置离线包" "$started_at" 0
         else
             rm -f "$spec"
-            JOB_TERMINAL_WRITTEN=1
+            JW_TERMINAL_WRITTEN=1
             write_job_json "$jid" "$app_id" "$sid" "$pver" "error" "下载失败" 0 0 "${total_sz:-0}" 0 true false "下载安装包失败: $purl" "$started_at" "$(date +%s)"
             exit 1
         fi
@@ -3039,7 +3149,7 @@ cmd_job_worker_install() {
         fi
         if [ "$got_sha" != "$exp_sha" ]; then
             rm -f "$pkg_file" "$spec"
-            JOB_TERMINAL_WRITTEN=1
+            JW_TERMINAL_WRITTEN=1
             write_job_json "$jid" "$app_id" "$sid" "$pver" "error" "校验失败" 92 "$cur_bytes" "$total_sz" 0 true false "安装包 SHA-256 校验失败（已重新同步软件源核验仍不匹配，疑似被篡改）" "$started_at" "$(date +%s)"
             exit 1
         fi
@@ -3051,7 +3161,7 @@ cmd_job_worker_install() {
     tmpd="$(mktemp -d /run/appstore/unpack.XXXXXX)"
     if ! tar -xzf "$pkg_file" -C "$tmpd" 2>/dev/null; then
         rm -rf "$tmpd" "$spec"
-        JOB_TERMINAL_WRITTEN=1
+        JW_TERMINAL_WRITTEN=1
         write_job_json "$jid" "$app_id" "$sid" "$pver" "error" "解压失败" 96 "$cur_bytes" "$total_sz" 0 true false "安装包 tar.gz 解压失败" "$started_at" "$(date +%s)"
         exit 1
     fi
@@ -3059,16 +3169,17 @@ cmd_job_worker_install() {
     top="$(find "$tmpd" -mindepth 1 -maxdepth 1 -type d | head -n 1 || true)"
     if [ -z "$top" ] || [ "$(basename "$top")" != "$app_id" ]; then
         rm -rf "$tmpd" "$spec"
-        JOB_TERMINAL_WRITTEN=1
+        JW_TERMINAL_WRITTEN=1
         write_job_json "$jid" "$app_id" "$sid" "$pver" "error" "包结构无效" 96 "$cur_bytes" "$total_sz" 0 true false "安装包顶层目录名必须为 ${app_id}" "$started_at" "$(date +%s)"
         exit 1
     fi
 
     local inst_out="" inst_rc=0
-    inst_out="$(install_extracted_pkg "$top" "$app_id" "$sid" "$pub_fp" "$perm_override" 2>&1)" || inst_rc=$?
-    rm -rf "$tmpd" "$spec"
+    install_extracted_pkg "$top" "$app_id" "$sid" "$pub_fp" "$perm_override" > "$JW_INST_TMP" 2>>"$JOBS_LOG" || inst_rc=$?
+    inst_out="$(cat "$JW_INST_TMP" 2>/dev/null || true)"
+    rm -rf "$tmpd" "$spec" "$JW_INST_TMP"
 
-    JOB_TERMINAL_WRITTEN=1
+    JW_TERMINAL_WRITTEN=1
     if [ "$inst_rc" -eq 0 ]; then
         auto_trim_pkg_cache "$app_id"
         local ok_msg

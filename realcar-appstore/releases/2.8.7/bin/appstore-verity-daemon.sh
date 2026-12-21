@@ -1,5 +1,5 @@
 #!/bin/bash
-# PlaidBox Pure dm-verity Stock-Binary Daemon (v2.8.6)
+# PlaidBox Pure dm-verity Stock-Binary Daemon (v2.8.7)
 # Runs 100% through stock Tesla rootfs binaries (/bin/bash, /usr/bin/socat, /sbin/ip)
 # so real-car XPin (dm-verity execution pinning) stays 100% enforced and unmodified.
 #
@@ -18,7 +18,7 @@
 set -Eeuo pipefail
 export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:${PATH:-}"
 
-APPSTORE_VER="2.8.6"
+APPSTORE_VER="2.8.7"
 STORE_DIR="${APPSTORE_DIR:-/opt/games/usr/appstore}"
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 CTL_SCRIPT="$STORE_DIR/bin/appstore-ctl.sh"
