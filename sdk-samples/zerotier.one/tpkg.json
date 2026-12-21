@@ -3,7 +3,7 @@
   "app_id": "zerotier.one",
   "name": "ZeroTier 车载异地组网",
   "launcher_title_ascii": "ZeroTier",
-  "summary": "L4 异地虚拟局域网组网工具：顶栏实时状态胶囊支持全样式自定义、原生图标动态避让，点击即可弹出车载触屏十六进制键盘修改网络 ID。",
+  "summary": "真实双模 L4 车载 ZeroTier 组网：在 XPin 实车上零第三方二进制通过用户态 libzt 云网关直连真实 ZeroTier 网络并透传 SSH (:22/:2222) 与商店端口，非 XPin 环境支持本地 /dev/net/tun；支持彻底退旧网重连、10 位节点 ID 授权引导与顶栏胶囊自定义。",
   "category": "tools",
   "type": "webapp",
   "surfaces": [
@@ -13,11 +13,11 @@
   ],
   "switch_meta": {
     "title": "ZeroTier 车载异地组网",
-    "subtitle_on": "虚拟局域网在线",
+    "subtitle_on": "虚拟局域网运行中",
     "subtitle_off": "已暂停组网",
     "default_enabled": true
   },
-  "version": "1.2.3",
+  "version": "2.0.0",
   "glyph": "ZT",
   "color": "linear-gradient(135deg,#f59e0b,#ea580c)",
   "permission_level": "L4",
@@ -56,5 +56,5 @@
       "landscape"
     ]
   },
-  "changelog": "v1.2.3 适配实车 Tesla AppArmor (usr.bin.jq) 纯管道模式与 0 字节配置自愈；保留自动导入 U 盘静态 zerotier-one 与工具箱联动"
+  "changelog": "v2.0.0 彻底重构：移除假 IP 仿真，新增 XPin 实车零二进制 libzt 用户态云网关双模引擎；修复切换网络 ID 未退旧网/未重连与输入框被 4 秒轮询覆盖的 Bug；新增 10 位节点 ID 授权状态引导、强制重连与穿透端口管理 (:22/:2222/:49509/:49520)。"
 }

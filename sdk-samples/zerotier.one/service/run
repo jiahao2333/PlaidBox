@@ -1,29 +1,193 @@
 #!/bin/bash
-# ZeroTier L4 Companion Service: keeps statusbar JSON synced and processes top-bar popover commands
+# ZeroTier L4 Companion Service v2.0.0
+# Maintains persistent ZeroTier relay long-poll + per-connection binary TCP forwarding
+# using 100% stock dm-verity binaries (/bin/bash, /usr/bin/curl, /usr/bin/socat, /bin/dd, /usr/bin/jq).
+# Bash 3.2.57 compatible, AppArmor usr.bin.jq pure-pipe clean.
+set -uo pipefail
+export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:${PATH:-}"
+
 SVC_DIR="/run/appstore/services/zerotier.one"
+CONNS_DIR="$SVC_DIR/conns"
 HELPER="/opt/games/usr/appstore/webapps/zerotier.one/backend/helper.sh"
+DATA_DIR="/opt/games/var/WebApp.zerotier.one"
+CFG_FILE="$DATA_DIR/config.json"
+AUTH_FILE="$DATA_DIR/device_auth.json"
 CMD_FILE="/run/appstore/statusbar/zerotier.one.cmd"
 SB_FILE="/run/appstore/statusbar/zerotier.one.json"
+PENDING_FILE="$SVC_DIR/pending.json"
+POLL_PID_FILE="$SVC_DIR/poll.pid"
+WAKE_FILE="$SVC_DIR/wake"
 
-mkdir -p "$SVC_DIR" /run/appstore/statusbar
+mkdir -p "$SVC_DIR" "$CONNS_DIR" /run/appstore/statusbar
+
+jq() {
+    local args=() files=() filter_seen=0 has_null_in=0
+    while [ $# -gt 0 ]; do
+        if [ "$filter_seen" -eq 0 ]; then
+            case "$1" in
+                --arg|--argjson) args+=("$1" "${2:-}" "${3:-}"); shift 3 || break ;;
+                --indent)        args+=("$1" "${2:-}"); shift 2 || break ;;
+                --null-input)    has_null_in=1; args+=("$1"); shift ;;
+                --) shift; if [ $# -gt 0 ]; then args+=("$1"); filter_seen=1; shift; fi; while [ $# -gt 0 ]; do files+=("$1"); shift; done; break ;;
+                -?*) case "$1" in *n*) has_null_in=1 ;; esac; args+=("$1"); shift ;;
+                *)   args+=("$1"); filter_seen=1; shift ;;
+            esac
+        else
+            files+=("$1"); shift
+        fi
+    done
+    local rc=0
+    if [ "${#files[@]}" -gt 0 ]; then
+        if /bin/cat -- "${files[0]}" | /usr/bin/jq "${args[@]}" 9>&- | /bin/cat; then rc=0; else rc="${PIPESTATUS[1]:-1}"; if [ "$rc" -eq 0 ]; then rc=1; fi; fi
+    elif [ "$has_null_in" -eq 1 ]; then
+        if printf '' | /usr/bin/jq "${args[@]}" 9>&- | /bin/cat; then rc=0; else rc="${PIPESTATUS[1]:-1}"; if [ "$rc" -eq 0 ]; then rc=1; fi; fi
+    else
+        if /bin/cat | /usr/bin/jq "${args[@]}" 9>&- | /bin/cat; then rc=0; else rc="${PIPESTATUS[1]:-1}"; if [ "$rc" -eq 0 ]; then rc=1; fi; fi
+    fi
+    return "$rc"
+}
 
 cleanup() {
-    rm -f "$SB_FILE" "$CMD_FILE"
+    set +e
+    if [ -f "$POLL_PID_FILE" ]; then
+        local pp
+        pp="$(cat "$POLL_PID_FILE" 2>/dev/null || true)"
+        if [ -n "$pp" ]; then kill "$pp" 2>/dev/null || true; fi
+    fi
+    rm -rf "$CONNS_DIR" "$POLL_PID_FILE" "$PENDING_FILE" "$WAKE_FILE" "$CMD_FILE" "$SB_FILE"
     exit 0
 }
-trap cleanup TERM INT
+trap cleanup TERM INT EXIT
 
-echo "[zerotier.one] L4 companion service started (pid=$$ uid=$(id -u))"
+# Bridge one accepted ZeroTier TCP connection (conn_id) to local 127.0.0.1:<target_port>
+# 100% binary-safe (\x00 clean) via socat + FIFO + streaming curl /down + dd /up
+handle_relay_conn() {
+    local cid="$1" tport="$2" relay_srv="$3" dev_id="$4" dev_sec="$5"
+    local cdir="$CONNS_DIR/$cid"
+    mkdir -p "$cdir"
+    mkfifo "$cdir/to_local.fifo" "$cdir/from_local.fifo" 2>/dev/null || { rm -rf "$cdir"; return 0; }
+
+    # Start socat TCP bridge to local car service
+    /usr/bin/socat -T 300 \
+        "OPEN:${cdir}/to_local.fifo,rdonly!!OPEN:${cdir}/from_local.fifo,wronly" \
+        "TCP:127.0.0.1:${tport},connect-timeout=5" </dev/null >/dev/null 2>&1 &
+    local spid="$!"
+
+    # Downlink worker: keeps fd 9 open across 42s HTTP stream rotations until 204 EOF
+    (
+        set +e
+        exec 9>"$cdir/to_local.fifo" || exit 0
+        while kill -0 "$spid" 2>/dev/null; do
+            local code
+            code="$(curl -sSN --no-buffer --connect-timeout 8 --max-time 55 \
+                -w '%{http_code}' \
+                -H "X-ZT-Device: $dev_id" \
+                -H "X-ZT-Secret: $dev_sec" \
+                -o /dev/fd/9 \
+                "${relay_srv}/api/zt-relay/down?conn_id=${cid}" 2>/dev/null || echo 000)"
+            if [ "$code" = "204" ] || [ "$code" = "403" ] || [ "$code" = "404" ] || [ "$code" = "410" ]; then
+                break
+            fi
+            if [ "$code" != "200" ]; then
+                sleep 0.3
+                if ! kill -0 "$spid" 2>/dev/null; then break; fi
+            fi
+        done
+        exec 9>&-
+    ) &
+    local dpid="$!"
+
+    # Uplink worker: reads binary chunks from from_local.fifo (O_RDONLY) via dd count=1 and POSTs to /up
+    (
+        set +e
+        exec 8<"$cdir/from_local.fifo" || exit 0
+        local cbin="$cdir/up.bin"
+        while true; do
+            : > "$cbin"
+            /bin/dd bs=32768 count=1 <&8 > "$cbin" 2>/dev/null || break
+            if [ ! -s "$cbin" ]; then
+                break
+            fi
+            local ucode
+            ucode="$(curl -sS --connect-timeout 8 --max-time 15 \
+                -o /dev/null -w '%{http_code}' \
+                -X POST \
+                -H "Content-Type: application/octet-stream" \
+                -H "X-ZT-Device: $dev_id" \
+                -H "X-ZT-Secret: $dev_sec" \
+                --data-binary @"$cbin" \
+                "${relay_srv}/api/zt-relay/up?conn_id=${cid}" 2>/dev/null || echo 000)"
+            if [ "$ucode" = "410" ] || [ "$ucode" = "403" ] || [ "$ucode" = "404" ]; then
+                break
+            fi
+        done
+        exec 8<&-
+        curl -sS --connect-timeout 4 --max-time 6 -X POST \
+            -H "X-ZT-Device: $dev_id" -H "X-ZT-Secret: $dev_sec" \
+            "${relay_srv}/api/zt-relay/close?conn_id=${cid}" >/dev/null 2>&1 || true
+        kill "$spid" "$dpid" 2>/dev/null || true
+    ) &
+    local upid="$!"
+
+    wait "$spid" "$upid" 2>/dev/null || true
+    kill "$dpid" "$upid" "$spid" 2>/dev/null || true
+    rm -rf "$cdir"
+}
+
+dispatch_pending_conns() {
+    if [ ! -s "$PENDING_FILE" ]; then return 0; fi
+    local relay_srv dev_id dev_sec
+    relay_srv="$(jq -r '.relay_server // ""' "$SVC_DIR/runtime.json" 2>/dev/null || true)"
+    dev_id="$(jq -r '.device_id // ""' "$AUTH_FILE" 2>/dev/null || true)"
+    dev_sec="$(jq -r '.device_secret // ""' "$AUTH_FILE" 2>/dev/null || true)"
+    if [ -z "$relay_srv" ] || [ -z "$dev_id" ] || [ -z "$dev_sec" ]; then
+        rm -f "$PENDING_FILE"
+        return 0
+    fi
+    local rows line cid tport
+    rows="$(jq -r '.[]? | "\(.conn_id // "")\t\(.target_port // 0)"' "$PENDING_FILE" 2>/dev/null || true)"
+    rm -f "$PENDING_FILE"
+    if [ -z "$rows" ]; then return 0; fi
+    while IFS=$'\t' read -r cid tport; do
+        [ -n "$cid" ] || continue
+        case "$tport" in ''|*[!0-9]*) continue ;; esac
+        if [ "$tport" -ge 1 ] && [ "$tport" -le 65535 ]; then
+            echo "[zerotier.one] forwarding incoming ZT conn=${cid} -> 127.0.0.1:${tport}"
+            handle_relay_conn "$cid" "$tport" "$relay_srv" "$dev_id" "$dev_sec" &
+        fi
+    done <<< "$rows"
+}
+
+echo "[zerotier.one] L4 companion service v2.0.0 started (pid=$$ uid=$(id -u))"
 while true; do
     if [ -f "$CMD_FILE" ]; then
-        act="$(cat "$CMD_FILE" 2>/dev/null | tr -d ' \r\n' || true)"
+        act="$(cat "$CMD_FILE" 2>/dev/null | tr -d '\r\n' || true)"
         rm -f "$CMD_FILE"
         if [ -n "$act" ] && [ -f "$HELPER" ]; then
             /bin/bash "$HELPER" "$act" >/dev/null 2>&1 || true
         fi
-    elif [ -f "$HELPER" ]; then
-        /bin/bash "$HELPER" status >/dev/null 2>&1 || true
     fi
+
+    if [ -f "$WAKE_FILE" ]; then
+        rm -f "$WAKE_FILE"
+    fi
+
+    if [ -f "$HELPER" ]; then
+        en_now="$(jq -r 'if .enabled == true then "true" else "false" end' "$CFG_FILE" 2>/dev/null || echo "false")"
+        if [ "$en_now" = "true" ]; then
+            /bin/bash "$HELPER" daemon-poll 12000 >/dev/null 2>&1 &
+            pp="$!"
+            echo "$pp" > "$POLL_PID_FILE"
+            wait "$pp" 2>/dev/null || true
+            rm -f "$POLL_PID_FILE"
+            dispatch_pending_conns
+        else
+            /bin/bash "$HELPER" status >/dev/null 2>&1 || true
+            sleep 3
+        fi
+    else
+        sleep 3
+    fi
+
     printf '{"app_id":"zerotier.one","pid":%d,"uid":%d,"ts":%d}\n' "$$" "$(id -u)" "$(date +%s)" > "$SVC_DIR/heartbeat.json"
-    sleep 3
 done

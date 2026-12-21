@@ -3,13 +3,13 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,user-scalable=no">
-<title>ZeroTier 车载异地组网 v1.1</title>
+<title>ZeroTier 车载异地组网 v2.0</title>
 <script src="./appstore-bridge.js"></script>
 <style>
   :root {
-    --bg:#080d18; --card:rgba(17,24,39,0.86); --sub:rgba(15,23,42,0.72);
+    --bg:#070b14; --card:rgba(15,23,42,0.88); --sub:rgba(30,41,59,0.7);
     --bd:rgba(255,255,255,0.12); --txt:#f1f5f9; --mut:#94a3b8;
-    --acc:#3b82f6; --green:#10b981; --amber:#f59e0b;
+    --acc:#3b82f6; --green:#10b981; --amber:#f59e0b; --red:#ef4444;
   }
   body.day {
     --bg:#eef2f7; --card:#ffffff; --sub:#f1f5f9;
@@ -17,41 +17,67 @@
   }
   * { box-sizing:border-box; -webkit-tap-highlight-color:transparent; }
   body {
-    margin:0; padding:18px 20px 26px; background:var(--bg); color:var(--txt);
+    margin:0; padding:16px 20px 28px; background:var(--bg); color:var(--txt);
     font-family:"Noto Sans CJK SC","PingFang SC",-apple-system,sans-serif; user-select:none;
   }
-  .head { display:flex; justify-content:space-between; align-items:center; gap:12px; margin-bottom:16px; flex-wrap:wrap; }
-  .badge { padding:6px 13px; border-radius:999px; font-size:12px; font-weight:800; }
-  .on { background:rgba(16,185,129,0.18); border:1px solid rgba(52,211,153,0.5); color:#34d399; }
-  .off { background:rgba(148,163,184,0.18); border:1px solid rgba(148,163,184,0.4); color:#cbd5e1; }
-  body.day .on { color:#047857; } body.day .off { color:#475569; }
+  .head { display:flex; justify-content:space-between; align-items:center; gap:12px; margin-bottom:14px; flex-wrap:wrap; }
+  .badge { padding:6px 14px; border-radius:999px; font-size:12px; font-weight:800; letter-spacing:0.3px; }
+  .b-on { background:rgba(16,185,129,0.18); border:1px solid rgba(52,211,153,0.5); color:#34d399; }
+  .b-warn { background:rgba(245,158,11,0.18); border:1px solid rgba(251,191,36,0.55); color:#fbbf24; }
+  .b-err { background:rgba(239,68,68,0.18); border:1px solid rgba(248,113,113,0.55); color:#f87171; }
+  .b-off { background:rgba(148,163,184,0.18); border:1px solid rgba(148,163,184,0.4); color:#cbd5e1; }
+  body.day .b-on { color:#047857; } body.day .b-warn { color:#b45309; } body.day .b-err { color:#b91c1c; } body.day .b-off { color:#475569; }
 
-  .grid { display:grid; grid-template-columns:1.05fr 1fr; gap:16px; align-items:start; }
-  @media (max-width:880px){ .grid{grid-template-columns:1fr;} }
-  .card { background:var(--card); border:1px solid var(--bd); border-radius:20px; padding:18px; }
-  .card h2 { margin:0 0 8px; font-size:16px; font-weight:800; }
-  .mono { font-family:ui-monospace,Menlo,monospace; }
+  .grid { display:grid; grid-template-columns:1.12fr 0.88fr; gap:16px; align-items:start; }
+  @media (max-width:900px){ .grid{grid-template-columns:1fr;} }
+  .card { background:var(--card); border:1px solid var(--bd); border-radius:20px; padding:16px 18px; }
+  .card h2 { margin:0 0 8px; font-size:15px; font-weight:800; display:flex; align-items:center; justify-content:space-between; gap:8px; }
+  .mono { font-family:ui-monospace,Menlo,Consolas,monospace; }
   .row { display:flex; gap:8px; margin-top:10px; flex-wrap:wrap; align-items:center; }
   input {
     flex:1; min-width:140px; padding:10px 12px; border-radius:11px;
     border:1px solid var(--bd); background:var(--sub); color:inherit; font-size:14px;
+    user-select:text; -webkit-user-select:text;
   }
+  input:focus { outline:2px solid rgba(59,130,246,0.55); border-color:#3b82f6; }
   .btn {
     padding:9px 14px; border-radius:11px; border:1px solid transparent; font-size:13px;
     font-weight:700; cursor:pointer; color:#fff; background:linear-gradient(135deg,#f59e0b,#ea580c);
   }
   .btn:active { transform:scale(0.96); }
+  .btn:disabled { opacity:0.5; cursor:default; }
   .btn-green { background:linear-gradient(135deg,#10b981,#059669); }
   .btn-blue { background:linear-gradient(135deg,#3b82f6,#2563eb); }
+  .btn-red { background:linear-gradient(135deg,#ef4444,#dc2626); }
   .btn-sub { background:var(--sub); color:var(--txt); border-color:var(--bd); }
   .btn-sm { padding:6px 10px; font-size:12px; border-radius:9px; }
-  .stat { font-size:26px; font-weight:900; margin:4px 0; letter-spacing:0.5px; }
+  .stat { font-size:26px; font-weight:900; margin:4px 0; letter-spacing:0.4px; }
   .hint { font-size:12px; color:var(--mut); line-height:1.5; }
 
-  /* Built-in Touch Hex Keypad */
-  .keypad {
-    display:grid; grid-template-columns:repeat(6, 1fr); gap:6px; margin-top:10px;
+  .node-banner {
+    margin-top:10px; padding:10px 12px; border-radius:13px;
+    background:rgba(59,130,246,0.12); border:1px solid rgba(96,165,250,0.35);
+    display:flex; justify-content:space-between; align-items:center; gap:10px; flex-wrap:wrap;
   }
+  .node-banner.warn {
+    background:rgba(245,158,11,0.15); border-color:rgba(251,191,36,0.55);
+  }
+  .node-id-box { font-size:18px; font-weight:900; letter-spacing:1.2px; color:#60a5fa; }
+  .node-banner.warn .node-id-box { color:#fbbf24; }
+  body.day .node-id-box { color:#1d4ed8; }
+  body.day .node-banner.warn .node-id-box { color:#b45309; }
+
+  .stepper { display:grid; grid-template-columns:repeat(4, 1fr); gap:6px; margin-top:10px; }
+  .step {
+    padding:7px 8px; border-radius:10px; background:var(--sub); border:1px solid var(--bd);
+    font-size:11px; text-align:center; color:var(--mut); font-weight:700;
+  }
+  .step.done { border-color:rgba(16,185,129,0.55); color:#34d399; background:rgba(16,185,129,0.12); }
+  .step.act { border-color:rgba(245,158,11,0.6); color:#fbbf24; background:rgba(245,158,11,0.14); }
+  body.day .step.done { color:#047857; } body.day .step.act { color:#b45309; }
+
+  /* Built-in Touch Hex Keypad */
+  .keypad { display:grid; grid-template-columns:repeat(6, 1fr); gap:6px; margin-top:10px; }
   .kbtn {
     padding:10px 0; border-radius:10px; border:1px solid var(--bd); background:var(--sub);
     color:var(--txt); font-size:15px; font-weight:800; cursor:pointer; text-align:center;
@@ -65,8 +91,12 @@
     border:1px solid var(--bd); background:var(--sub); font-size:12px; cursor:pointer;
   }
   .net-chip.active { border-color:rgba(16,185,129,0.65); background:rgba(16,185,129,0.14); }
+  .net-del {
+    margin-left:4px; padding:1px 6px; border-radius:6px; border:none;
+    background:rgba(239,68,68,0.22); color:#f87171; font-weight:900; cursor:pointer;
+  }
 
-  /* Style Studio Pills */
+  /* Port pills & Style Studio */
   .opt-group { margin-top:12px; }
   .opt-lbl { font-size:12px; font-weight:700; color:var(--mut); margin-bottom:6px; }
   .pill-row { display:flex; gap:6px; flex-wrap:wrap; }
@@ -74,51 +104,68 @@
     padding:7px 11px; border-radius:10px; border:1px solid var(--bd); background:var(--sub);
     color:var(--txt); font-size:12px; font-weight:700; cursor:pointer;
   }
-  .opt-pill.sel {
-    background:rgba(59,130,246,0.22); border-color:#60a5fa; color:#93c5fd;
-  }
+  .opt-pill.sel { background:rgba(59,130,246,0.22); border-color:#60a5fa; color:#93c5fd; }
   body.day .opt-pill.sel { color:#1d4ed8; background:rgba(59,130,246,0.14); }
-  .swatch {
-    width:26px; height:26px; border-radius:50%; border:2px solid transparent; cursor:pointer;
-  }
+  .swatch { width:26px; height:26px; border-radius:50%; border:2px solid transparent; cursor:pointer; }
   .swatch.sel { border-color:#fff; box-shadow:0 0 0 2px #3b82f6; }
-  .toast { margin-top:8px; font-size:12px; color:#38bdf8; min-height:18px; font-weight:600; }
+  .toast { margin-top:8px; font-size:12px; color:#38bdf8; min-height:18px; font-weight:700; }
   body.day .toast { color:#0284c7; }
 </style>
 </head>
 <body>
   <div class="head">
     <div>
-      <h1 style="margin:0;font-size:21px;">ZeroTier 车载异地组网 <span class="mono" style="font-size:13px;color:var(--mut);">v1.1</span></h1>
-      <div class="hint">已接入 PlaidBox 顶栏胶囊引擎（支持自动避让原车位置/隐私图标 · 顶栏点击也可直接改网络 ID）</div>
+      <h1 style="margin:0;font-size:20px;">ZeroTier 车载异地组网 <span class="mono" style="font-size:13px;color:var(--mut);">v2.0</span></h1>
+      <div class="hint" id="engineDesc">正在检测实车 ZeroTier 双模引擎...</div>
     </div>
-    <span class="badge off" id="stBadge">读取中...</span>
+    <span class="badge b-off" id="stBadge">读取中...</span>
   </div>
 
   <div class="grid">
-    <!-- Left Column: Network Status + Built-in Touch Hex Keypad + Saved Networks -->
+    <!-- Left Column: Real Connection Status + Node Auth + Network ID Switcher -->
     <div style="display:flex;flex-direction:column;gap:14px;">
       <div class="card">
-        <div style="display:flex;justify-content:space-between;align-items:center;">
+        <div style="display:flex;justify-content:space-between;align-items:flex-start;gap:10px;flex-wrap:wrap;">
           <div>
-            <div class="hint">当前虚拟局域网 IP (zt+)</div>
+            <div class="hint">ZeroTier 真实分配虚拟 IP</div>
             <div class="stat mono" id="ipVal">--</div>
           </div>
-          <div style="display:flex;gap:8px;flex-wrap:wrap;">
-            <button class="btn btn-green" id="toggleBtn" onclick="doToggle()">启动 / 暂停</button>
-            <button class="btn btn-sub" id="tbBtn" onclick="toggleTopbar()">顶栏胶囊：开</button>
+          <div style="display:flex;gap:7px;flex-wrap:wrap;">
+            <button class="btn btn-green btn-sm" id="toggleBtn" onclick="doToggle()">启动组网</button>
+            <button class="btn btn-blue btn-sm" id="reconnBtn" onclick="doReconnect()">强制重连</button>
+            <button class="btn btn-sub btn-sm" id="tbBtn" onclick="toggleTopbar()">顶栏：开</button>
           </div>
         </div>
-        <div class="hint" id="modeTxt" style="margin-top:4px;">运行模式探测中...</div>
+
+        <div class="stepper">
+          <div class="step" id="st1">1. Planet 节点</div>
+          <div class="step" id="st2">2. 加入网络</div>
+          <div class="step" id="st3">3. 控制台授权</div>
+          <div class="step" id="st4">4. 穿透就绪</div>
+        </div>
+
+        <div class="node-banner" id="nodeBanner">
+          <div>
+            <div class="hint" style="font-weight:700;">本车 10 位 ZeroTier Node ID（请在 my.zerotier.com 勾选授权）</div>
+            <div class="node-id-box mono" id="nodeIdVal">等待握手...</div>
+          </div>
+          <div class="hint mono" id="curNetVal" style="text-align:right;">NET: 未设置</div>
+        </div>
+        <div class="hint" id="statusMsg" style="margin-top:8px;">正在同步状态...</div>
       </div>
 
       <div class="card">
-        <h2>修改 / 切换 16 位 ZeroTier 网络 ID</h2>
-        <div class="hint">支持直接点击下方车载触屏 16 进制键盘输入（无需依赖系统弹窗键盘），可保存备注到常用网络。</div>
+        <h2>
+          <span>切换 / 加入 16 位 ZeroTier 网络 ID</span>
+          <button class="btn btn-red btn-sm" onclick="doLeave()">断开离开</button>
+        </h2>
+        <div class="hint">切换网络会自动退出旧网络并重新握手（保持同一个 10 位 Node ID）。支持车载系统键盘或下方 16 进制触屏键盘输入。</div>
         <div class="row">
-          <input id="nwidIn" class="mono" maxlength="16" placeholder="16 位十六进制网络 ID">
-          <input id="netNameIn" style="max-width:150px;" maxlength="18" placeholder="备注名(可选)">
-          <button class="btn btn-blue" onclick="doSaveAndJoin()">加入网络</button>
+          <input id="nwidIn" class="mono" maxlength="20" placeholder="输入 16 位十六进制网络 ID"
+                 onfocus="markEditing()" oninput="onNwidInput()" onchange="markEditing()" onpaste="markEditing()">
+          <input id="netNameIn" style="max-width:140px;" maxlength="18" placeholder="备注(可选)"
+                 onfocus="markEditing()" oninput="markEditing()">
+          <button class="btn btn-blue" id="joinBtn" onclick="doSaveAndJoin()">加入并重连</button>
         </div>
         <div class="keypad">
           <button class="kbtn mono" onclick="kp('1')">1</button>
@@ -142,51 +189,61 @@
         </div>
         <div class="toast" id="msgBox"></div>
         <div style="margin-top:10px;">
-          <div class="opt-lbl">常用网络收藏夹（点选即刻切换）</div>
+          <div class="opt-lbl">常用网络收藏夹（点击立即退旧网并切换）</div>
           <div class="pill-row" id="savedList"></div>
         </div>
       </div>
     </div>
 
-    <!-- Right Column: Live Top-Bar Capsule Style Studio -->
-    <div class="card">
-      <h2>顶栏状态胶囊 · 样式自定义工作台</h2>
-      <div class="hint">修改后 &lt; 0.5 秒实时同步到屏幕最上方状态栏；开启「自动避让」后，当原车出现手机访问位置箭头/横幅时会自动右移或缩为紧凑模式。</div>
-
-      <div class="opt-group">
-        <div class="opt-lbl">视觉主题皮肤</div>
-        <div class="pill-row" id="themeRow"></div>
-      </div>
-
-      <div class="opt-group">
-        <div class="opt-lbl">显示内容模式</div>
-        <div class="pill-row" id="modeRow"></div>
-      </div>
-
-      <div class="opt-group">
-        <div class="opt-lbl">自定义顶栏前缀文字（支持中英文）</div>
-        <div class="pill-row" id="lblPresetRow" style="margin-bottom:8px;"></div>
-        <div class="row" style="margin-top:0;">
-          <input id="lblIn" maxlength="14" placeholder="如 ZT / 内网 / 家里NAS">
-          <button class="btn btn-blue btn-sm" onclick="applyCustomLabel()">应用前缀</button>
+    <!-- Right Column: Port Forwarding + Top-Bar Capsule Style Studio -->
+    <div style="display:flex;flex-direction:column;gap:14px;">
+      <div class="card">
+        <h2>远程穿透端口映射（ZeroTier IP → 本车）</h2>
+        <div class="hint">实车 XPin 云网关模式会将以下端口自动监听在您的 ZeroTier IP 上，连入后可直接 <span class="mono">ssh root@&lt;ZT_IP&gt;</span> 或 <span class="mono">-p 2222</span> 远程调试车机。</div>
+        <div class="pill-row" id="portRow" style="margin-top:10px;"></div>
+        <div class="row">
+          <input id="customPortIn" class="mono" style="max-width:150px;" maxlength="5" placeholder="添加端口如 8080">
+          <button class="btn btn-sub btn-sm" onclick="addCustomPort()">+ 添加端口</button>
         </div>
+        <div class="hint mono" id="sshCmdHint" style="margin-top:8px;"></div>
       </div>
 
-      <div class="opt-group">
-        <div class="opt-lbl">在线指示灯颜色 & 状态点</div>
-        <div class="pill-row" id="dotRow" style="align-items:center;"></div>
-      </div>
-
-      <div class="opt-group">
-        <div class="opt-lbl">胶囊圆角 & 顶栏避让锚点</div>
-        <div class="pill-row" id="shapeRow"></div>
+      <div class="card">
+        <h2>顶栏状态胶囊 · 样式工作台</h2>
+        <div class="opt-group" style="margin-top:6px;">
+          <div class="opt-lbl">视觉主题皮肤</div>
+          <div class="pill-row" id="themeRow"></div>
+        </div>
+        <div class="opt-group">
+          <div class="opt-lbl">显示内容模式</div>
+          <div class="pill-row" id="modeRow"></div>
+        </div>
+        <div class="opt-group">
+          <div class="opt-lbl">自定义顶栏前缀文字</div>
+          <div class="pill-row" id="lblPresetRow" style="margin-bottom:8px;"></div>
+          <div class="row" style="margin-top:0;">
+            <input id="lblIn" maxlength="14" placeholder="如 ZT / 内网 / 家里NAS" onfocus="editingLabel=true" onblur="setTimeout(()=>{editingLabel=false;},300)">
+            <button class="btn btn-blue btn-sm" onclick="applyCustomLabel()">应用前缀</button>
+          </div>
+        </div>
+        <div class="opt-group">
+          <div class="opt-lbl">在线指示灯颜色 & 圆角</div>
+          <div class="pill-row" id="dotRow" style="align-items:center;"></div>
+          <div class="pill-row" id="shapeRow" style="margin-top:8px;"></div>
+        </div>
       </div>
     </div>
   </div>
 
 <script>
-let cur = { online:false, show_topbar:true, network_id:'', style:{}, saved_networks:[] };
+let cur = {
+  enabled:false, online:false, show_topbar:true, network_id:'', node_id:'',
+  virtual_ip:'', net_status:'OFFLINE', mode:'cloud-relay',
+  style:{}, saved_networks:[], forward_ports:[22,2222,49509,49520], listening_ports:[]
+};
 let editingInput = false;
+let editingLabel = false;
+let busyAction = false;
 
 function toB64(obj) {
   const bytes = new TextEncoder().encode(JSON.stringify(obj));
@@ -195,20 +252,36 @@ function toB64(obj) {
   return btoa(bin);
 }
 
+function normHex16(s) {
+  return String(s || '').toLowerCase().replace(/[^0-9a-f]/g, '').slice(0, 16);
+}
+
+function markEditing() { editingInput = true; }
+function onNwidInput() {
+  editingInput = true;
+  const inp = document.getElementById('nwidIn');
+  const clean = normHex16(inp.value);
+  if (inp.value !== clean) inp.value = clean;
+  document.getElementById('msgBox').textContent = `已输入 ${clean.length}/16 位（点「加入并重连」生效）`;
+}
+
 async function runHelper(argStr) {
   const res = await window.TeslaAppStoreBridge.execHost(null, argStr);
   if (res && res.stdout) {
     try { return JSON.parse(res.stdout); } catch (e) {}
   }
-  return { ok:false, message:(res && res.stdout) || (res && res.message) || '执行失败' };
+  return { ok:false, message:(res && res.stdout) || (res && res.message) || '宿主机命令执行失败' };
 }
 
 function kp(key) {
   const inp = document.getElementById('nwidIn');
   editingInput = true;
-  if (key === 'back') inp.value = inp.value.slice(0, -1);
+  if (key === 'back') inp.value = normHex16(inp.value).slice(0, -1);
   else if (key === 'clear') inp.value = '';
-  else if (inp.value.length < 16) inp.value += key;
+  else {
+    const curV = normHex16(inp.value);
+    if (curV.length < 16) inp.value = curV + key;
+  }
   document.getElementById('msgBox').textContent = `当前输入 ${inp.value.length}/16 位`;
 }
 
@@ -216,14 +289,72 @@ async function applyStyle(patch) {
   const r = await runHelper('style-b64 ' + toB64(patch));
   if (r.ok) {
     render(r);
-    document.getElementById('msgBox').textContent = '顶栏胶囊样式已实时更新！';
+    document.getElementById('msgBox').textContent = '顶栏胶囊样式已实时同步';
   }
 }
 
 function applyCustomLabel() {
   const v = document.getElementById('lblIn').value.trim();
   if (!v) return;
+  editingLabel = false;
   applyStyle({ label: v });
+}
+
+async function togglePort(port) {
+  const set = new Set((cur.forward_ports || [22,2222,49509,49520]).map(Number));
+  if (set.has(port)) {
+    if (set.size <= 1) {
+      document.getElementById('msgBox').textContent = '至少保留 1 个穿透端口';
+      return;
+    }
+    set.delete(port);
+  } else {
+    if (set.size >= 8) {
+      document.getElementById('msgBox').textContent = '最多同时映射 8 个端口';
+      return;
+    }
+    set.add(port);
+  }
+  const arr = Array.from(set).sort((a,b) => a - b);
+  document.getElementById('msgBox').textContent = '正在应用端口映射并重启监听...';
+  const r = await runHelper('set-ports-b64 ' + toB64(arr));
+  if (r.ok) {
+    render(r);
+    document.getElementById('msgBox').textContent = '穿透端口已更新：' + arr.join(', ');
+  } else {
+    document.getElementById('msgBox').textContent = r.message || '端口更新失败';
+  }
+}
+
+async function addCustomPort() {
+  const inp = document.getElementById('customPortIn');
+  const p = parseInt(inp.value.trim(), 10);
+  if (!p || p < 1 || p > 65535) {
+    document.getElementById('msgBox').textContent = '请输入 1~65535 之间的端口号';
+    return;
+  }
+  inp.value = '';
+  const set = new Set((cur.forward_ports || []).map(Number));
+  set.add(p);
+  const arr = Array.from(set).sort((a,b) => a - b).slice(0, 8);
+  const r = await runHelper('set-ports-b64 ' + toB64(arr));
+  if (r.ok) { render(r); document.getElementById('msgBox').textContent = `已添加穿透端口 :${p}`; }
+}
+
+function renderPorts(fports, lports) {
+  const active = new Set((fports || [22,2222,49509,49520]).map(Number));
+  const listening = new Set((lports || []).map(Number));
+  const presets = [
+    [22, '22 原车SSH'], [2222, '2222 工具箱SSH'],
+    [49509, '49509 商店API'], [49520, '49520 Cockpit']
+  ];
+  const presetIds = new Set(presets.map(x => x[0]));
+  const extras = Array.from(active).filter(p => !presetIds.has(p)).map(p => [p, `:${p} 自定义`]);
+  document.getElementById('portRow').innerHTML = presets.concat(extras).map(([p, lbl]) => {
+    const on = active.has(p);
+    const live = listening.has(p);
+    return `<button class="opt-pill ${on?'sel':''}" onclick="togglePort(${p})">${live?'● ':''}${lbl}</button>`;
+  }).join('');
 }
 
 function renderStyleStudio(st) {
@@ -240,7 +371,7 @@ function renderStyleStudio(st) {
   ).join('');
 
   const modes = [
-    ['full','完整 (前缀+IP)'], ['ip_only','仅显示 IP'], ['compact','极简短标'], ['dot_only','隐身纯圆点']
+    ['full','完整 (前缀+IP)'], ['ip_only','仅显示 IP'], ['compact','极简短标'], ['dot_only','纯圆点']
   ];
   document.getElementById('modeRow').innerHTML = modes.map(([k,n]) =>
     `<button class="opt-pill ${s.display_mode===k?'sel':''}" onclick="applyStyle({display_mode:'${k}'})">${n}</button>`
@@ -250,7 +381,7 @@ function renderStyleStudio(st) {
   document.getElementById('lblPresetRow').innerHTML = lbls.map(l =>
     `<button class="opt-pill ${s.label===l?'sel':''}" onclick="document.getElementById('lblIn').value='${l}';applyStyle({label:'${l}'})">${l}</button>`
   ).join('');
-  if (document.activeElement !== document.getElementById('lblIn')) {
+  if (!editingLabel && document.activeElement !== document.getElementById('lblIn')) {
     document.getElementById('lblIn').value = s.label || 'ZT';
   }
 
@@ -263,26 +394,58 @@ function renderStyleStudio(st) {
   ).join('') + `<button class="opt-pill ${s.show_dot===false?'sel':''}" onclick="applyStyle({show_dot:${s.show_dot===false?'true':'false'}})">${s.show_dot===false?'已隐藏圆点':'隐藏圆点'}</button>`;
 
   document.getElementById('shapeRow').innerHTML = `
-    <button class="opt-pill ${s.radius>=14?'sel':''}" onclick="applyStyle({radius:16})">全圆角胶囊</button>
-    <button class="opt-pill ${s.radius<14 && s.radius>=6?'sel':''}" onclick="applyStyle({radius:8})">微圆角方牌</button>
-    <button class="opt-pill ${s.radius<6?'sel':''}" onclick="applyStyle({radius:3})">极客硬朗角</button>
-    <button class="opt-pill ${s.anchor!=='auto_right'?'sel':''}" onclick="applyStyle({anchor:'auto_left'})">左侧图标后避让</button>
-    <button class="opt-pill ${s.anchor==='auto_right'?'sel':''}" onclick="applyStyle({anchor:'auto_right'})">右侧气囊前避让</button>
+    <button class="opt-pill ${s.radius>=14?'sel':''}" onclick="applyStyle({radius:16})">全圆角</button>
+    <button class="opt-pill ${s.radius<14 && s.radius>=6?'sel':''}" onclick="applyStyle({radius:8})">微圆角</button>
+    <button class="opt-pill ${s.radius<6?'sel':''}" onclick="applyStyle({radius:3})">硬朗角</button>
   `;
 }
 
 function render(d) {
   if (!d || !d.ok) return;
   cur = d;
-  const b = document.getElementById('stBadge');
-  b.textContent = d.online ? '已连接 ONLINE' : '已暂停 OFFLINE';
-  b.className = 'badge ' + (d.online ? 'on' : 'off');
-  document.getElementById('ipVal').textContent = d.online ? (d.virtual_ip || '获取中...') : '— (未连接)';
-  document.getElementById('modeTxt').textContent = (d.mode === 'real-tun'
-    ? '实车内核 /dev/net/tun + zerotier-one 原生模式'
-    : 'QEMU 台架仿真预览模式（实车内置 tun.ko 自动切换原生模式）') + ' · Node ' + (d.node_id || '');
-  document.getElementById('toggleBtn').textContent = d.online ? '暂停 ZeroTier' : '启动 ZeroTier';
-  document.getElementById('tbBtn').textContent = d.show_topbar ? '顶栏胶囊：已开启' : '顶栏胶囊：已隐藏';
+
+  const badge = document.getElementById('stBadge');
+  let bCls = 'b-off', bTxt = d.status_label || '已暂停';
+  if (d.enabled) {
+    if (d.online && d.virtual_ip) { bCls = 'b-on'; bTxt = '已组网在线 ONLINE'; }
+    else if (d.net_status === 'ACCESS_DENIED') { bCls = 'b-warn'; bTxt = '待控制台勾选授权'; }
+    else if (d.net_status === 'NOT_FOUND' || d.net_status === 'NET_ERROR' || d.net_status === 'RELAY_UNAVAILABLE') { bCls = 'b-err'; bTxt = d.status_label || '连接异常'; }
+    else { bCls = 'b-warn'; bTxt = d.status_label || '握手中...'; }
+  }
+  badge.className = 'badge ' + bCls;
+  badge.textContent = bTxt;
+
+  document.getElementById('ipVal').textContent = (d.enabled && d.virtual_ip)
+    ? d.virtual_ip
+    : (d.enabled ? (d.net_status === 'ACCESS_DENIED' ? '等待授权分配 IP...' : '握手获取中...') : '— (未连接)');
+
+  document.getElementById('engineDesc').textContent = d.mode === 'local-tun'
+    ? '引擎：本地内核 /dev/net/tun + zerotier-one 原生模式'
+    : '引擎：实车 XPin 零二进制用户态 libzt 云网关穿透模式（无需放开 XPin）';
+
+  document.getElementById('nodeIdVal').textContent = d.node_id || (d.enabled ? '正在生成 10 位节点 ID...' : '启动后自动生成');
+  document.getElementById('curNetVal').textContent = 'NET: ' + (d.network_id || '未设置');
+  document.getElementById('nodeBanner').className = 'node-banner' + (d.net_status === 'ACCESS_DENIED' ? ' warn' : '');
+  document.getElementById('statusMsg').textContent = d.message || '';
+
+  // 4-step live connection progress
+  const s1 = document.getElementById('st1'), s2 = document.getElementById('st2');
+  const s3 = document.getElementById('st3'), s4 = document.getElementById('st4');
+  const hasNode = Boolean(d.enabled && d.node_id);
+  const hasNet = Boolean(d.enabled && d.network_id);
+  const authed = Boolean(d.enabled && d.net_status === 'OK');
+  const ready = Boolean(d.enabled && d.online && d.virtual_ip);
+  s1.className = 'step ' + (hasNode ? 'done' : (d.enabled ? 'act' : ''));
+  s2.className = 'step ' + (hasNet && hasNode ? 'done' : (d.enabled ? 'act' : ''));
+  s3.className = 'step ' + (authed ? 'done' : (d.net_status === 'ACCESS_DENIED' || (hasNode && hasNet) ? 'act' : ''));
+  s4.className = 'step ' + (ready ? 'done' : (authed ? 'act' : ''));
+
+  document.getElementById('toggleBtn').textContent = d.enabled ? '暂停组网' : '启动组网';
+  document.getElementById('tbBtn').textContent = d.show_topbar ? '顶栏：已开启' : '顶栏：已隐藏';
+
+  document.getElementById('sshCmdHint').textContent = ready
+    ? `远程连入命令：ssh root@${d.virtual_ip}  或  ssh -p 2222 root@${d.virtual_ip}`
+    : (d.node_id ? `授权指引：在 my.zerotier.com 打开网络 ${d.network_id || ''}，勾选节点 ${d.node_id} 即可分配 IP` : '');
 
   const inp = document.getElementById('nwidIn');
   if (!editingInput && document.activeElement !== inp && d.network_id) {
@@ -293,33 +456,72 @@ function render(d) {
   document.getElementById('savedList').innerHTML = saved.map(n => `
     <div class="net-chip ${n.id===d.network_id?'active':''}" onclick="quickJoin('${n.id}')">
       <b>${n.name || '未命名'}</b>
-      <span class="mono" style="opacity:0.75">${n.id}</span>
-    </div>`).join('') || '<span class="hint">暂无收藏网络</span>';
+      <span class="mono" style="opacity:0.78">${n.id}</span>
+      <button class="net-del" title="删除" onclick="event.stopPropagation();delNet('${n.id}')">×</button>
+    </div>`).join('') || '<span class="hint">暂无收藏网络，输入 16 位 ID 加入后自动收藏</span>';
 
+  renderPorts(d.forward_ports, d.listening_ports);
   renderStyleStudio(d.style);
 }
 
-async function refresh() { render(await runHelper('status')); }
-async function doToggle() { render(await runHelper('toggle')); }
-async function toggleTopbar() { render(await runHelper('topbar ' + (cur.show_topbar ? 'off' : 'on'))); }
+async function refresh() {
+  if (busyAction) return;
+  render(await runHelper('status'));
+}
+async function doToggle() {
+  busyAction = true;
+  document.getElementById('msgBox').textContent = cur.enabled ? '正在停止并离开当前网络...' : '正在启动 ZeroTier...';
+  const r = await runHelper('toggle');
+  busyAction = false;
+  if (r.ok) { render(r); document.getElementById('msgBox').textContent = r.message || '状态已更新'; }
+}
+async function doReconnect() {
+  busyAction = true;
+  document.getElementById('msgBox').textContent = '正在断开旧连接并强制重新握手...';
+  const r = await runHelper('reconnect');
+  busyAction = false;
+  if (r.ok) { render(r); document.getElementById('msgBox').textContent = r.message || '已触发强制重连'; }
+  else document.getElementById('msgBox').textContent = r.message || '重连失败';
+}
+async function doLeave() {
+  busyAction = true;
+  document.getElementById('msgBox').textContent = '正在退出当前 ZeroTier 网络...';
+  const r = await runHelper('leave');
+  busyAction = false;
+  if (r.ok) { render(r); document.getElementById('msgBox').textContent = '已断开并退出当前网络'; }
+}
+async function toggleTopbar() {
+  render(await runHelper('topbar ' + (cur.show_topbar ? 'off' : 'on')));
+}
+async function delNet(id) {
+  const r = await runHelper('del-net ' + id);
+  if (r.ok) { render(r); document.getElementById('msgBox').textContent = `已从收藏移除 ${id}`; }
+}
 async function quickJoin(id) {
   editingInput = false;
+  busyAction = true;
+  document.getElementById('msgBox').textContent = `正在退出旧网络并切换到 ${id}...`;
   const r = await runHelper('join ' + id);
-  document.getElementById('msgBox').textContent = r.ok ? (`已切换网络 ${r.network_id} -> ${r.virtual_ip}`) : (r.message || '切换失败');
+  busyAction = false;
+  document.getElementById('msgBox').textContent = r.ok ? (r.message || `已切换到 ${r.network_id}`) : (r.message || '切换失败');
   if (r.ok) render(r);
 }
 async function doSaveAndJoin() {
-  const id = document.getElementById('nwidIn').value.trim().toLowerCase();
+  const id = normHex16(document.getElementById('nwidIn').value);
   const name = document.getElementById('netNameIn').value.trim();
   if (!/^[0-9a-f]{16}$/.test(id)) {
     document.getElementById('msgBox').textContent = '请输入完整的 16 位十六进制 Network ID（0-9 / a-f）';
     return;
   }
+  document.getElementById('nwidIn').value = id;
   editingInput = false;
+  busyAction = true;
+  document.getElementById('msgBox').textContent = `正在离开旧网络并加入 ${id}...`;
   const r = name
     ? await runHelper('save-net-b64 ' + toB64({ id, name }))
     : await runHelper('join ' + id);
-  document.getElementById('msgBox').textContent = r.ok ? (`已加入网络 ${r.network_id} -> 虚拟 IP ${r.virtual_ip}`) : (r.message || '加入失败');
+  busyAction = false;
+  document.getElementById('msgBox').textContent = r.ok ? (r.message || `已加入 ${r.network_id}`) : (r.message || '加入失败');
   if (r.ok) {
     document.getElementById('netNameIn').value = '';
     render(r);
