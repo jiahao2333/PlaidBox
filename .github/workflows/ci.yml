@@ -41,6 +41,7 @@ jobs:
           bash -n realcar-appstore/bin/appstore-ctl.sh
           bash -n realcar-appstore/bin/plaidbox-boot-hook.sh
           bash -n realcar-appstore/releases/*/bin/appstore-ctl.sh
+          for s in realcar-appstore/releases/*/bin/*.sh; do bash -n "$s"; done
           bash -n sdk-samples/root.cockpit/service/run
           bash -n sdk-samples/root.cockpit/backend/helper.sh
           bash -n sdk-samples/tesla.toolbox/service/run

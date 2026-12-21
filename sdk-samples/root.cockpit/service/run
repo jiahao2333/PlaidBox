@@ -8,7 +8,11 @@ mkdir -p "$SVC_DIR" "/opt/games/var/Plugin.root.cockpit"
 if [ -f "$APP_DIR/bin/cockpit-d" ]; then
     cp -f "$APP_DIR/bin/cockpit-d" "$SVC_DIR/cockpit-d"
     chmod 755 "$SVC_DIR/cockpit-d"
-    exec "$SVC_DIR/cockpit-d"
+    if "$SVC_DIR/cockpit-d" --version >/dev/null 2>&1; then
+        exec "$SVC_DIR/cockpit-d"
+    fi
+    echo "[root.cockpit] XPin dm-verity active: cockpit-d ELF on /run cannot execute directly; staying idle." >&2
+    while true; do sleep 3600; done
 fi
 
 echo "[root.cockpit] ERROR: missing $APP_DIR/bin/cockpit-d" >&2

@@ -109,7 +109,7 @@ jq() {
 }
 
 STORE_DIR="${APPSTORE_DIR:-/opt/games/usr/appstore}"
-CUR_VER="$(cat "$STORE_DIR/current_version" 2>/dev/null | tr -d ' \r\n' || echo "2.8.4")"
+CUR_VER="$(cat "$STORE_DIR/current_version" 2>/dev/null | tr -d ' \r\n' || echo "2.8.5")"
 REL_DIR="$STORE_DIR/releases/$CUR_VER"
 RUN_DIR="/run/appstore"
 STATE_LOCK="$RUN_DIR/state.lock"
@@ -427,7 +427,7 @@ plaidbox_client_hdr() {
             fwv="$(echo "$vp" | jq -r '.firmware_version // "unknown"' 2>/dev/null || echo unknown)"
         fi
     fi
-    printf 'X-PlaidBox-Client: PlaidBox/%s; platform=%s; model=%s; fw=%s' "${CUR_VER:-2.8.4}" "$plat" "$vmod" "$fwv"
+    printf 'X-PlaidBox-Client: PlaidBox/%s; platform=%s; model=%s; fw=%s' "${CUR_VER:-2.8.5}" "$plat" "$vmod" "$fwv"
 }
 
 fetch_url_to_file() {
@@ -883,7 +883,7 @@ sync_services() {
                 APPSTORE_LOCK_HELD=0
                 export APPSTORE_LOCK_HELD
                 exec </dev/null >> "/var/log/appstore-svc-${app_id}.log" 2>&1 9>&-
-                setsid "$dst/run" &
+                setsid /bin/bash "$dst/run" &
                 echo "$!" > "$pfile"
             )
         done
@@ -903,6 +903,11 @@ start_statusbar() {
     fi
     cp -f "$src_bin" "$RUN_DIR/bin/plaidbox-statusbar"
     chmod 755 "$RUN_DIR/bin/plaidbox-statusbar"
+    # On real-car dm-verity XPin systems, non-verity X11 ELF overlays cannot execve(); degrade gracefully
+    if ! "$RUN_DIR/bin/plaidbox-statusbar" --version >/dev/null 2>&1; then
+        echo "[statusbar] XPin dm-verity active; skipping optional X11 statusbar binary overlay." >> "$STATUSBAR_LOG" 2>&1 || true
+        return 0
+    fi
     (
         APPSTORE_LOCK_HELD=0
         DISPLAY=:0
@@ -1379,9 +1384,15 @@ cmd_switch_toggle() {
             mkdir -p "$dst"
             cp -a "$app_dir/service"/. "$dst/"
             chmod 755 "$dst/run"
-            APPSTORE_LOCK_HELD=0 setsid "$dst/run" >> "/var/log/appstore-svc-${app_id}.log" 2>&1 </dev/null 9>&- &
-            local npid="$!"
-            echo "$npid" > "$pfile"
+            (
+                APPSTORE_LOCK_HELD=0
+                export APPSTORE_LOCK_HELD
+                exec </dev/null >> "/var/log/appstore-svc-${app_id}.log" 2>&1 9>&-
+                setsid /bin/bash "$dst/run" &
+                echo "$!" > "$pfile"
+            )
+            local npid
+            npid="$(cat "$pfile" 2>/dev/null || echo 0)"
             write_switch_state_json "$app_id" "$title" "${sub_on} (PID ${npid})" "true"
         else
             stop_service_one "$app_id" "stop"
@@ -1419,7 +1430,9 @@ cmd_switch_toggle() {
 start_daemon() {
     local src_bin="$REL_DIR/bin/appstore-daemon"
     [ -f "$src_bin" ] || src_bin="$STORE_DIR/bin/appstore-daemon"
-    [ -f "$src_bin" ] || { echo "WARN: appstore-daemon missing" >&2; return 0; }
+    local verity_daemon="$REL_DIR/bin/appstore-verity-daemon.sh"
+    [ -f "$verity_daemon" ] || verity_daemon="$STORE_DIR/releases/$CUR_VER/bin/appstore-verity-daemon.sh"
+
     if [ -f "$DAEMON_PIDFILE" ]; then
         local oldpid
         oldpid="$(cat "$DAEMON_PIDFILE" 2>/dev/null || true)"
@@ -1427,24 +1440,53 @@ start_daemon() {
             return 0
         fi
     fi
-    cp -f "$src_bin" "$RUN_DIR/bin/appstore-daemon"
-    chmod 755 "$RUN_DIR/bin/appstore-daemon"
-    (
-        APPSTORE_LOCK_HELD=0
-        export APPSTORE_LOCK_HELD
-        exec </dev/null >> "$DAEMON_LOG" 2>&1 9>&-
-        nohup "$RUN_DIR/bin/appstore-daemon" &
-        echo "$!" > "$DAEMON_PIDFILE"
-    )
+
+    local use_native=0
+    if [ -f "$src_bin" ]; then
+        cp -f "$src_bin" "$RUN_DIR/bin/appstore-daemon"
+        chmod 755 "$RUN_DIR/bin/appstore-daemon"
+        if "$RUN_DIR/bin/appstore-daemon" --version >/dev/null 2>&1; then
+            use_native=1
+        fi
+    fi
+
+    if [ "$use_native" -eq 1 ]; then
+        (
+            APPSTORE_LOCK_HELD=0
+            export APPSTORE_LOCK_HELD
+            exec </dev/null >> "$DAEMON_LOG" 2>&1 9>&-
+            nohup "$RUN_DIR/bin/appstore-daemon" &
+            echo "$!" > "$DAEMON_PIDFILE"
+        )
+    elif [ -f "$verity_daemon" ]; then
+        (
+            APPSTORE_LOCK_HELD=0
+            export APPSTORE_LOCK_HELD
+            exec </dev/null >> "$DAEMON_LOG" 2>&1 9>&-
+            nohup /bin/bash "$verity_daemon" &
+            echo "$!" > "$DAEMON_PIDFILE"
+        )
+    else
+        echo "ERROR: neither appstore-daemon nor appstore-verity-daemon.sh is available" >&2
+        return 1
+    fi
+
     local dpid="" alive=0
     dpid="$(cat "$DAEMON_PIDFILE" 2>/dev/null || true)"
-    for _ in 1 2 3 4 5; do
+    for _ in 1 2 3 4 5 6 7 8 9 10; do
         if [ -n "$dpid" ] && kill -0 "$dpid" 2>/dev/null; then
-            alive=1
+            if [ "$use_native" -eq 1 ] || [ -S "$RUN_DIR/api.sock" ]; then
+                alive=1
+                break
+            fi
+        else
             break
         fi
         sleep 0.2
     done
+    if [ "$alive" -ne 1 ] && [ -n "$dpid" ] && kill -0 "$dpid" 2>/dev/null; then
+        alive=1
+    fi
     if [ "$alive" -ne 1 ]; then
         echo "ERROR: appstore-daemon exited immediately after start (pid=${dpid:-none})" >&2
         tail -n 10 "$DAEMON_LOG" >&2 2>/dev/null || true
@@ -1467,6 +1509,11 @@ stop_daemon() {
         rm -f "$DAEMON_PIDFILE"
     fi
     pkill -f '/run/appstore/bin/appstore-daemon' 2>/dev/null || true
+    pkill -f 'appstore-verity-daemon.sh' 2>/dev/null || true
+    pkill -f 'UNIX-LISTEN:/run/appstore/api.sock' 2>/dev/null || true
+    pkill -f 'UNIX-CONNECT:/run/appstore/api.sock' 2>/dev/null || true
+    pkill -f 'appstore-pair-handler.sh' 2>/dev/null || true
+    rm -f "$RUN_DIR/api.sock" "$RUN_DIR/daemon.lock" "$RUN_DIR/pair_session.json" 2>/dev/null || true
 }
 
 get_gear_state() {
@@ -3877,12 +3924,18 @@ cmd_prepare_self_update() {
     chmod -R a+rX "$new_rel"
     rm -rf "$stage_dir" "$pkg_tmp"
 
-    # Pre-flight self-test of new daemon binary BEFORE stopping current daemon!
-    cp -f "$new_rel/bin/appstore-daemon" "$RUN_DIR/bin/appstore-daemon.next"
-    chmod 755 "$RUN_DIR/bin/appstore-daemon.next"
-    local st_out
-    if ! st_out="$("$RUN_DIR/bin/appstore-daemon.next" --self-test 2>&1)"; then
-        rm -rf "$new_rel" "$RUN_DIR/bin/appstore-daemon.next"
+    # Pre-flight self-test of new daemon BEFORE stopping current daemon (supports both native C11 and dm-verity socat daemon)
+    cp -f "$new_rel/bin/appstore-daemon" "$RUN_DIR/bin/appstore-daemon.next" 2>/dev/null || true
+    chmod 755 "$RUN_DIR/bin/appstore-daemon.next" 2>/dev/null || true
+    local st_out="" st_ok=0
+    if [ -f "$RUN_DIR/bin/appstore-daemon.next" ] && st_out="$("$RUN_DIR/bin/appstore-daemon.next" --self-test 2>&1)"; then
+        st_ok=1
+    elif [ -f "$new_rel/bin/appstore-verity-daemon.sh" ] && st_out="$(/bin/bash "$new_rel/bin/appstore-verity-daemon.sh" --self-test 2>&1)"; then
+        st_ok=1
+    fi
+    rm -f "$RUN_DIR/bin/appstore-daemon.next" 2>/dev/null || true
+    if [ "$st_ok" -ne 1 ]; then
+        rm -rf "$new_rel"
         die_json 1 "新版本预检 (--self-test) 失败，已中止升级：$st_out"
     fi
 
@@ -3909,15 +3962,12 @@ activate_release_atomic() {
     fi
 
     stop_daemon
-    cp -f "$rel/bin/appstore-daemon" "$RUN_DIR/bin/appstore-daemon"
-    chmod 755 "$RUN_DIR/bin/appstore-daemon"
-    APPSTORE_LOCK_HELD=0 nohup "$RUN_DIR/bin/appstore-daemon" >> "$DAEMON_LOG" 2>&1 </dev/null 9>&- &
-    echo "$!" > "$DAEMON_PIDFILE"
+    CUR_VER="$target_ver" REL_DIR="$rel" start_daemon
 
     if [ -f "$rel/bin/plaidbox-statusbar" ]; then
         cp -f "$rel/bin/plaidbox-statusbar" "$STORE_DIR/bin/plaidbox-statusbar"
         stop_statusbar
-        start_statusbar
+        CUR_VER="$target_ver" REL_DIR="$rel" start_statusbar
     fi
 }
 

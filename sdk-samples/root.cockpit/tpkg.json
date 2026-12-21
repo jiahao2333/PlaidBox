@@ -16,7 +16,7 @@
     "subtitle_off": "后台 PTY 与文件服务已暂停（0 占用）",
     "default_enabled": true
   },
-  "version": "2.0.1",
+  "version": "2.0.2",
   "glyph": "RO",
   "color": "linear-gradient(135deg,#dc2626,#ea580c)",
   "permission_level": "L4",
@@ -35,7 +35,7 @@
     "allowed_domains": [],
     "cgroup_memory_mb": 512
   },
-  "changelog": "v2.0.1 适配实车 Tesla AppArmor (usr.bin.jq) 纯管道鉴权读取，修复实车无法获取 Bridge Token 的权限问题",
+  "changelog": "v2.0.2 适配实车 XPin dm-verity 执行策略防护，未放行非 verity 二进制时优雅降级不循环报错",
   "compatibility": {
     "platforms": [
       "infoz"
