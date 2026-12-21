@@ -514,10 +514,18 @@ sync_cloud_relay() {
         vip=""
         if [ -z "$msg" ]; then msg="服务端尚未升级到支持 libzt 的 v2.8.7 镜像，请等待 Watchtower 自动更新"; fi
     elif [ "$ok_flag" != "true" ]; then
-        net_st="NET_ERROR"
+        case "$msg" in
+            *"Unknown POST route"*)
+                net_st="RELAY_UNAVAILABLE"
+                msg="云网关正在拉取 v2.8.7 镜像 (Watchtower 自动更新中)，更新完成后点强制重连即可"
+                ;;
+            *)
+                net_st="NET_ERROR"
+                if [ -z "$msg" ]; then msg="云网关返回异常"; fi
+                ;;
+        esac
         online="false"
         vip=""
-        if [ -z "$msg" ]; then msg="云网关返回异常"; fi
     elif [ "$en" != "true" ]; then
         net_st="OFFLINE"
         online="false"
