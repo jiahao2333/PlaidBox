@@ -13,10 +13,11 @@
 #   - Official + Custom 3rd-Party Multi-Source Engine (ECDSA P-256 + TOFU + Source-Pinning)
 #   - Atomic A/B Hot Self-Upgrade with pre-flight --self-test & watchdog auto-rollback
 
-set -euo pipefail
+set -Eeuo pipefail
+export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:${PATH:-}"
 
 STORE_DIR="${APPSTORE_DIR:-/opt/games/usr/appstore}"
-CUR_VER="$(cat "$STORE_DIR/current_version" 2>/dev/null | tr -d ' \r\n' || echo "2.8.2")"
+CUR_VER="$(cat "$STORE_DIR/current_version" 2>/dev/null | tr -d ' \r\n' || echo "2.8.3")"
 REL_DIR="$STORE_DIR/releases/$CUR_VER"
 RUN_DIR="/run/appstore"
 STATE_LOCK="$RUN_DIR/state.lock"
@@ -57,6 +58,11 @@ die_json() {
 die() {
     echo "ERROR: $*" >&2
     exit 1
+}
+
+install_popup_step() {
+    [ "${PLAIDBOX_INSTALL_POPUP:-0}" = "1" ] || return 0
+    cmd_popup "$1" "${2:-#94a3b8}" || true
 }
 
 acquire_state_lock() {
@@ -251,9 +257,15 @@ snapshot_stock_once() {
     mkdir -p "$RUN_DIR/stock/web-apps" "$RUN_DIR/stock/sandbox-vars"
 
     if ! is_mounted "$RUN_DIR/stock/web-apps"; then
+        if is_mounted /usr/tesla/UI/assets/web-apps; then
+            umount -l /usr/tesla/UI/assets/web-apps 2>/dev/null || true
+        fi
         mount --bind /usr/tesla/UI/assets/web-apps "$RUN_DIR/stock/web-apps"
     fi
     if ! is_mounted "$RUN_DIR/stock/sandbox-vars"; then
+        if is_mounted /etc/sandbox.d/vars; then
+            umount -l /etc/sandbox.d/vars 2>/dev/null || true
+        fi
         mount --bind /etc/sandbox.d/vars "$RUN_DIR/stock/sandbox-vars"
     fi
 }
@@ -319,7 +331,7 @@ plaidbox_client_hdr() {
             fwv="$(echo "$vp" | jq -r '.firmware_version // "unknown"' 2>/dev/null || echo unknown)"
         fi
     fi
-    printf 'X-PlaidBox-Client: PlaidBox/%s; platform=%s; model=%s; fw=%s' "${CUR_VER:-2.8.2}" "$plat" "$vmod" "$fwv"
+    printf 'X-PlaidBox-Client: PlaidBox/%s; platform=%s; model=%s; fw=%s' "${CUR_VER:-2.8.3}" "$plat" "$vmod" "$fwv"
 }
 
 fetch_url_to_file() {
@@ -569,14 +581,38 @@ EOF
 }
 
 sync_webapps() {
-    rm -rf "$RUN_DIR/merged-webapps"/*
+    mkdir -p "$RUN_DIR/merged-webapps"
     if [ -d "$REL_DIR/webapps/appstore.hub" ]; then
+        chmod -R u+w "$WEBAPPS_DIR/appstore.hub" 2>/dev/null || true
         rm -rf "$WEBAPPS_DIR/appstore.hub"
         cp -a "$REL_DIR/webapps/appstore.hub" "$WEBAPPS_DIR/appstore.hub"
     fi
+
+    # Incremental copy of stock Tesla web-apps (138 MB): copy each stock app dir only once per boot
+    local copied_stock=0
     for d in "$RUN_DIR/stock/web-apps"/*; do
         [ -d "$d" ] || continue
-        cp -a "$d" "$RUN_DIR/merged-webapps/$(basename "$d")"
+        local sbn
+        sbn="$(basename "$d")"
+        if [ ! -d "$RUN_DIR/merged-webapps/$sbn" ]; then
+            if [ "$copied_stock" -eq 0 ]; then
+                install_popup_step "• 正在首次构建原厂应用内存镜像层..." "#94a3b8"
+                copied_stock=1
+            fi
+            cp -a "$d" "$RUN_DIR/merged-webapps/$sbn"
+            chmod -R a+rX "$RUN_DIR/merged-webapps/$sbn" 2>/dev/null || true
+        fi
+    done
+
+    # Remove stale third-party app directories without touching cached stock Tesla web-apps
+    for d in "$RUN_DIR/merged-webapps"/*; do
+        [ -e "$d" ] || continue
+        local mbn
+        mbn="$(basename "$d")"
+        if [ ! -d "$RUN_DIR/stock/web-apps/$mbn" ]; then
+            chmod -R u+w "$d" 2>/dev/null || true
+            rm -rf "$d"
+        fi
     done
 
     for d in "$WEBAPPS_DIR"/*; do
@@ -590,10 +626,12 @@ sync_webapps() {
                 continue
             fi
         fi
+        chmod -R u+w "$RUN_DIR/merged-webapps/$bn" 2>/dev/null || true
         rm -rf "$RUN_DIR/merged-webapps/$bn"
         cp -a "$d" "$RUN_DIR/merged-webapps/$bn"
 
         local dst="$RUN_DIR/merged-webapps/$bn"
+        chmod -R u+w "$dst" 2>/dev/null || true
         if [ -f "$dst/config" ]; then
             sed -i \
                 -e "s|^export CHROMIUM_CONFIG_LOCAL_HTTP_DIRECTORY=.*|export CHROMIUM_CONFIG_LOCAL_HTTP_DIRECTORY=\"/usr/tesla/UI/assets/web-apps/${bn}/http\"|g" \
@@ -629,20 +667,23 @@ sync_webapps() {
                 generate_bridge_js "$bn" "$dst/http/appstore-bridge.js"
             fi
         fi
+        chmod -R u+rwX,go+rX "$dst" 2>/dev/null || true
     done
 
     mirror_repo_icons
-    chmod -R a+rX "$RUN_DIR/merged-webapps"
+    chmod 755 "$RUN_DIR/merged-webapps" 2>/dev/null || true
 
     if ! is_mounted /usr/tesla/UI/assets/web-apps; then
         mount --bind "$RUN_DIR/merged-webapps" /usr/tesla/UI/assets/web-apps
     fi
 
+    chmod -R u+w "$RUN_DIR/sandbox-vars" 2>/dev/null || true
     rm -rf "$RUN_DIR/sandbox-vars"/*
     cp -a "$RUN_DIR/stock/sandbox-vars"/. "$RUN_DIR/sandbox-vars/"
     for vf in "$RUN_DIR/sandbox-vars"/chromium*.vars; do
         [ -f "$vf" ] || continue
         if ! grep -q -- "-b${RUN_DIR}/merged-webapps,/usr/tesla/UI/assets/web-apps" "$vf"; then
+            chmod u+w "$vf" 2>/dev/null || true
             sed -i "s|-b/usr,/usr|-b/usr,/usr -b${RUN_DIR}/merged-webapps,/usr/tesla/UI/assets/web-apps|g" "$vf"
         fi
     done
@@ -742,8 +783,13 @@ sync_services() {
             mkdir -p "$dst"
             cp -a "$svc_src"/. "$dst/"
             chmod 755 "$dst/run"
-            APPSTORE_LOCK_HELD=0 setsid "$dst/run" >> "/var/log/appstore-svc-${app_id}.log" 2>&1 </dev/null 9>&- &
-            echo "$!" > "$pfile"
+            (
+                APPSTORE_LOCK_HELD=0
+                export APPSTORE_LOCK_HELD
+                exec </dev/null >> "/var/log/appstore-svc-${app_id}.log" 2>&1 9>&-
+                setsid "$dst/run" &
+                echo "$!" > "$pfile"
+            )
         done
     done
 }
@@ -761,8 +807,14 @@ start_statusbar() {
     fi
     cp -f "$src_bin" "$RUN_DIR/bin/plaidbox-statusbar"
     chmod 755 "$RUN_DIR/bin/plaidbox-statusbar"
-    APPSTORE_LOCK_HELD=0 DISPLAY=:0 nohup "$RUN_DIR/bin/plaidbox-statusbar" >> "$STATUSBAR_LOG" 2>&1 </dev/null 9>&- &
-    echo "$!" > "$STATUSBAR_PIDFILE"
+    (
+        APPSTORE_LOCK_HELD=0
+        DISPLAY=:0
+        export APPSTORE_LOCK_HELD DISPLAY
+        exec </dev/null >> "$STATUSBAR_LOG" 2>&1 9>&-
+        nohup "$RUN_DIR/bin/plaidbox-statusbar" &
+        echo "$!" > "$STATUSBAR_PIDFILE"
+    )
 }
 
 stop_statusbar() {
@@ -784,10 +836,12 @@ stop_statusbar() {
 
 cleanup_legacy_native_mounts() {
     for slot in mambu cadmium carbonado lime teardrop; do
-        sv down "$slot" "${slot}-input" 2>/dev/null || true
-        is_mounted "/etc/sv/${slot}/run" && umount -l "/etc/sv/${slot}/run" 2>/dev/null || true
-        is_mounted "/etc/sv/${slot}/finish" && umount -l "/etc/sv/${slot}/finish" 2>/dev/null || true
-        is_mounted "/opt/games/mnt/${slot}" && umount -l "/opt/games/mnt/${slot}" 2>/dev/null || true
+        if is_mounted "/etc/sv/${slot}/run" || is_mounted "/etc/sv/${slot}/finish" || is_mounted "/opt/games/mnt/${slot}"; then
+            sv down "$slot" "${slot}-input" 2>/dev/null || true
+            is_mounted "/etc/sv/${slot}/run" && umount -l "/etc/sv/${slot}/run" 2>/dev/null || true
+            is_mounted "/etc/sv/${slot}/finish" && umount -l "/etc/sv/${slot}/finish" 2>/dev/null || true
+            is_mounted "/opt/games/mnt/${slot}" && umount -l "/opt/games/mnt/${slot}" 2>/dev/null || true
+        fi
     done
     is_mounted /usr/tesla/UI/assets/games.json && umount -l /usr/tesla/UI/assets/games.json 2>/dev/null || true
     is_mounted /usr/tesla/UI/assets/day/teslatari/games && umount -l /usr/tesla/UI/assets/day/teslatari/games 2>/dev/null || true
@@ -1279,8 +1333,27 @@ start_daemon() {
     fi
     cp -f "$src_bin" "$RUN_DIR/bin/appstore-daemon"
     chmod 755 "$RUN_DIR/bin/appstore-daemon"
-    APPSTORE_LOCK_HELD=0 nohup "$RUN_DIR/bin/appstore-daemon" >> "$DAEMON_LOG" 2>&1 </dev/null 9>&- &
-    echo "$!" > "$DAEMON_PIDFILE"
+    (
+        APPSTORE_LOCK_HELD=0
+        export APPSTORE_LOCK_HELD
+        exec </dev/null >> "$DAEMON_LOG" 2>&1 9>&-
+        nohup "$RUN_DIR/bin/appstore-daemon" &
+        echo "$!" > "$DAEMON_PIDFILE"
+    )
+    local dpid="" alive=0
+    dpid="$(cat "$DAEMON_PIDFILE" 2>/dev/null || true)"
+    for _ in 1 2 3 4 5; do
+        if [ -n "$dpid" ] && kill -0 "$dpid" 2>/dev/null; then
+            alive=1
+            break
+        fi
+        sleep 0.2
+    done
+    if [ "$alive" -ne 1 ]; then
+        echo "ERROR: appstore-daemon exited immediately after start (pid=${dpid:-none})" >&2
+        tail -n 10 "$DAEMON_LOG" >&2 2>/dev/null || true
+        return 1
+    fi
 }
 
 stop_daemon() {
@@ -1336,19 +1409,32 @@ cmd_lan_ip() {
 
 # --- Subsystem A: Boot Autostart + USB Physical Kill-Switch + 2/2 Bootloop Circuit Breaker ---
 check_usb_safe_mode() {
-    # 1) Check already-mounted USB / media paths (supports PLAIDBOX_SAFE_MODE, .txt, lowercase, etc.)
-    local root hit=""
-    for root in /media /mnt /run/media; do
-        [ -d "$root" ] || continue
-        hit="$(find "$root" -maxdepth 3 \( -iname 'PLAIDBOX_SAFE_MODE' -o -iname 'PLAIDBOX_SAFE_MODE.txt' -o -iname 'PLAIDBOX_SAFE_MODE.*' \) 2>/dev/null | head -n 1 || true)"
-        if [ -n "$hit" ]; then
-            echo "$hit"
-            return 0
-        fi
+    # Fast O(1) root-only check (< 5ms, 100% Dashcam ecryptfs/exfat-fuse safe).
+    # NEVER runs recursive `find` over /mnt or /media!
+    local mode="${1:-normal}"
+    local d fn
+    for d in /media /media/* /mnt/usb /mnt/usb[-_0-9]* /mnt/media/* /run/media/* /run/media/*/*; do
+        [ -d "$d" ] || continue
+        case "$d" in
+            *dashcam*|*ecryptfs*|*crypto*|*TeslaCam*|*lightshow*|*LightShow*|*update*) continue ;;
+        esac
+        for fn in PLAIDBOX_SAFE_MODE PLAIDBOX_SAFE_MODE.txt plaidbox_safe_mode plaidbox_safe_mode.txt; do
+            if timeout 1 test -e "$d/$fn" 2>/dev/null; then
+                echo "$d/$fn"
+                return 0
+            fi
+        done
     done
 
-    # 2) Early-boot fallback: temporarily mount removable USB block partitions read-only to check root flag
-    local bdev devname part partpath probe
+    # 2) Early-boot fallback ONLY (never during interactive enable or when mounterd/FUSE USB is already mounted)
+    if [ "$mode" != "early-boot" ]; then
+        return 1
+    fi
+    if pgrep -x mounterd >/dev/null 2>&1 || grep -qE ' /mnt/(usb|dashcam|crypto)|fuse' /proc/mounts 2>/dev/null; then
+        return 1
+    fi
+
+    local bdev devname partpath probe
     for bdev in /sys/block/sd*; do
         [ -d "$bdev" ] || continue
         [ "$(cat "$bdev/removable" 2>/dev/null || echo 0)" = "1" ] || continue
@@ -1366,12 +1452,18 @@ check_usb_safe_mode() {
             fi
             probe="$RUN_DIR/usb-probe-$$"
             mkdir -p "$probe"
-            if mount -o ro,nosuid,nodev,noexec "$partpath" "$probe" 2>/dev/null; then
-                hit="$(find "$probe" -maxdepth 1 \( -iname 'PLAIDBOX_SAFE_MODE' -o -iname 'PLAIDBOX_SAFE_MODE.txt' -o -iname 'PLAIDBOX_SAFE_MODE.*' \) 2>/dev/null | head -n 1 || true)"
+            if timeout 2 mount -o ro,nosuid,nodev,noexec "$partpath" "$probe" 2>/dev/null; then
+                local hit=""
+                for fn in PLAIDBOX_SAFE_MODE PLAIDBOX_SAFE_MODE.txt plaidbox_safe_mode plaidbox_safe_mode.txt; do
+                    if timeout 1 test -e "$probe/$fn" 2>/dev/null; then
+                        hit="$fn"
+                        break
+                    fi
+                done
                 umount "$probe" 2>/dev/null || umount -l "$probe" 2>/dev/null || true
                 rmdir "$probe" 2>/dev/null || true
                 if [ -n "$hit" ]; then
-                    echo "${partpath}:/$(basename "$hit")"
+                    echo "${partpath}:/${hit}"
                     return 0
                 fi
             else
@@ -1420,7 +1512,7 @@ cmd_boot_enable() {
 
     # 1) USB physical kill-switch has highest priority
     local usb_hit=""
-    if usb_hit="$(check_usb_safe_mode)"; then
+    if usb_hit="$(check_usb_safe_mode early-boot)"; then
         update_autostart_json '. + {safe_mode_tripped:true, usb_safe_mode_detected:true, boot_confirmed:false, last_boot_at:$ts, trip_reason:$r}' \
             --arg ts "$now_ts" \
             --arg r "检测到 U 盘物理安全阀 (${usb_hit})，已跳过开机挂载并保持 100% 原厂系统"
@@ -1464,7 +1556,12 @@ cmd_boot_enable() {
     start_statusbar
 
     # 6) Spawn detached post-boot stability monitor (20s) to clear crash_count once healthy
-    APPSTORE_LOCK_HELD=0 nohup /bin/bash "$STORE_DIR/bin/appstore-ctl.sh" confirm-boot-healthy >> "$BOOT_LOG" 2>&1 </dev/null 9>&- &
+    (
+        APPSTORE_LOCK_HELD=0
+        export APPSTORE_LOCK_HELD
+        exec </dev/null >> "$BOOT_LOG" 2>&1 9>&-
+        nohup /bin/bash "$STORE_DIR/bin/appstore-ctl.sh" confirm-boot-healthy &
+    )
     echo "PlaidBox v${CUR_VER} boot-enabled (attempt ${next_cnt}/${max_cnt}; 20s stability monitor started)."
 }
 
@@ -1511,20 +1608,27 @@ cmd_autostart_set() {
 cmd_enable() {
     ensure_dirs
     acquire_state_lock
-    local force=0
-    if [ "${1:-}" = "--force" ] || [ "${PLAIDBOX_FORCE:-0}" = "1" ]; then
-        force=1
-    fi
+    local force=0 skip_usb=0 arg
+    if [ "${PLAIDBOX_FORCE:-0}" = "1" ]; then force=1; fi
+    if [ "${PLAIDBOX_SKIP_USB_SAFE_CHECK:-0}" = "1" ]; then skip_usb=1; fi
+    for arg in "$@"; do
+        case "$arg" in
+            --force)          force=1 ;;
+            --skip-usb-check) skip_usb=1 ;;
+        esac
+    done
     if [ "$force" -eq 1 ]; then
         update_autostart_json '. + {crash_count:0, safe_mode_tripped:false, usb_safe_mode_detected:false, trip_reason:"", boot_confirmed:true, last_healthy_at:$ts}' \
             --arg ts "$(date -Iseconds)"
     else
-        local usb_hit=""
-        if usb_hit="$(check_usb_safe_mode)"; then
-            update_autostart_json '. + {safe_mode_tripped:true, usb_safe_mode_detected:true, trip_reason:$r}' \
-                --arg r "检测到 U 盘物理安全阀 (${usb_hit})，已跳过挂载。拔出 U 盘或使用 enable --force 恢复。"
-            echo "[PlaidBox SAFE MODE] USB kill-switch active (${usb_hit}); refusing to mount without --force."
-            return 0
+        if [ "$skip_usb" -eq 0 ]; then
+            local usb_hit=""
+            if usb_hit="$(check_usb_safe_mode normal)"; then
+                update_autostart_json '. + {safe_mode_tripped:true, usb_safe_mode_detected:true, trip_reason:$r}' \
+                    --arg r "检测到 U 盘物理安全阀 (${usb_hit})，已跳过挂载。拔出 U 盘或使用 enable --force 恢复。"
+                echo "[PlaidBox SAFE MODE] USB kill-switch active (${usb_hit}); refusing to mount without --force."
+                return 0
+            fi
         fi
         local tripped
         tripped="$(jq -r 'if .safe_mode_tripped == true then "true" else "false" end' "$AUTOSTART_FILE")"
@@ -1535,9 +1639,13 @@ cmd_enable() {
     fi
     cleanup_legacy_native_mounts
     snapshot_stock_once
+    if [ ! -d "$RUN_DIR/merged-webapps/tesla.photobooth" ]; then
+        install_popup_step "• 正在构建原厂与商店零补丁内存层..." "#94a3b8"
+    fi
     sync_webapps
     sync_services
     sync_switches
+    install_popup_step "• 正在启动本地守护进程与顶栏服务..." "#94a3b8"
     start_daemon
     start_statusbar
     echo "PlaidBox v${CUR_VER} enabled (Multi-Surface zero-patch RAM overlays + Control Center + L1-L4 engine active)."
@@ -2030,9 +2138,9 @@ cmd_app_install() {
     local cat_json entry
     cat_json="$(cmd_catalog_json)"
     if [ -n "$source_id" ]; then
-        entry="$(echo "$cat_json" | jq -c --arg id "$app_id" --arg sid "$source_id" '.apps[] | select(.app_id == $id and .source_id == $sid)' | head -n 1)"
+        entry="$(echo "$cat_json" | jq -c --arg id "$app_id" --arg sid "$source_id" '.apps[] | select(.app_id == $id and .source_id == $sid)' | head -n 1 || true)"
     else
-        entry="$(echo "$cat_json" | jq -c --arg id "$app_id" '.apps[] | select(.app_id == $id and .hijack_blocked == false)' | head -n 1)"
+        entry="$(echo "$cat_json" | jq -c --arg id "$app_id" '.apps[] | select(.app_id == $id and .hijack_blocked == false)' | head -n 1 || true)"
     fi
     [ -n "$entry" ] || die_json 1 "目录中未找到应用: $app_id"
 
@@ -2041,7 +2149,7 @@ cmd_app_install() {
     [ "$hijack" != "true" ] || die_json 43 "Source-Pinning 安全拦截：该第三方源试图覆盖官方源或已钉扎来源的应用 (${app_id})"
     if [ -n "$target_ver" ]; then
         local chosen_v
-        chosen_v="$(echo "$entry" | jq -c --arg v "$target_ver" '(.available_versions // [])[] | select(.version == $v)' | head -n 1)"
+        chosen_v="$(echo "$entry" | jq -c --arg v "$target_ver" '(.available_versions // [])[] | select(.version == $v)' | head -n 1 || true)"
         [ -n "$chosen_v" ] || die_json 1 "源内未找到指定版本: ${app_id} v${target_ver}"
         entry="$(jq -nc --argjson e "$entry" --argjson v "$chosen_v" '$e + $v')"
     fi
@@ -2097,7 +2205,7 @@ cmd_app_install() {
     tmpd="$(mktemp -d /run/appstore/unpack.XXXXXX)"
     tar -xzf "$pkg_file" -C "$tmpd"
     local top
-    top="$(find "$tmpd" -mindepth 1 -maxdepth 1 -type d | head -n 1)"
+    top="$(find "$tmpd" -mindepth 1 -maxdepth 1 -type d | head -n 1 || true)"
     if [ -z "$top" ] || [ "$(basename "$top")" != "$app_id" ]; then
         rm -rf "$tmpd"
         die_json 1 "安装包顶层目录名必须为 ${app_id}"
@@ -2352,9 +2460,9 @@ cmd_job_start_install() {
     local cat_json entry
     cat_json="$(cmd_catalog_json)"
     if [ -n "$source_id" ]; then
-        entry="$(echo "$cat_json" | jq -c --arg id "$app_id" --arg sid "$source_id" '.apps[] | select(.app_id == $id and .source_id == $sid)' | head -n 1)"
+        entry="$(echo "$cat_json" | jq -c --arg id "$app_id" --arg sid "$source_id" '.apps[] | select(.app_id == $id and .source_id == $sid)' | head -n 1 || true)"
     else
-        entry="$(echo "$cat_json" | jq -c --arg id "$app_id" '.apps[] | select(.app_id == $id and .hijack_blocked == false)' | head -n 1)"
+        entry="$(echo "$cat_json" | jq -c --arg id "$app_id" '.apps[] | select(.app_id == $id and .hijack_blocked == false)' | head -n 1 || true)"
     fi
     [ -n "$entry" ] || die_json 1 "目录中未找到应用: $app_id"
 
@@ -2363,7 +2471,7 @@ cmd_job_start_install() {
     [ "$hijack" != "true" ] || die_json 43 "Source-Pinning 安全拦截：该第三方源试图覆盖官方源或已钉扎来源的应用 (${app_id})"
     if [ -n "$target_ver" ]; then
         local chosen_v
-        chosen_v="$(echo "$entry" | jq -c --arg v "$target_ver" '(.available_versions // [])[] | select(.version == $v)' | head -n 1)"
+        chosen_v="$(echo "$entry" | jq -c --arg v "$target_ver" '(.available_versions // [])[] | select(.version == $v)' | head -n 1 || true)"
         [ -n "$chosen_v" ] || die_json 1 "源内未找到指定版本: ${app_id} v${target_ver}"
         entry="$(jq -nc --argjson e "$entry" --argjson v "$chosen_v" '$e + $v')"
     fi
@@ -2595,7 +2703,7 @@ cmd_job_worker_install() {
         exit 1
     fi
     local top
-    top="$(find "$tmpd" -mindepth 1 -maxdepth 1 -type d | head -n 1)"
+    top="$(find "$tmpd" -mindepth 1 -maxdepth 1 -type d | head -n 1 || true)"
     if [ -z "$top" ] || [ "$(basename "$top")" != "$app_id" ]; then
         rm -rf "$tmpd" "$spec"
         write_job_json "$jid" "$app_id" "$sid" "$pver" "error" "包结构无效" 96 "$cur_bytes" "$total_sz" 0 true false "安装包顶层目录名必须为 ${app_id}" "$started_at" "$(date +%s)"
@@ -3141,7 +3249,7 @@ audit_and_unpack_tpkg() {
     fi
     local top_cnt top
     top_cnt="$(find "$unpack_dir" -mindepth 1 -maxdepth 1 -type d | wc -l | tr -d ' ')"
-    top="$(find "$unpack_dir" -mindepth 1 -maxdepth 1 -type d | head -n 1)"
+    top="$(find "$unpack_dir" -mindepth 1 -maxdepth 1 -type d | head -n 1 || true)"
     if [ "$top_cnt" -ne 1 ] || [ -z "$top" ] || [ ! -f "$top/tpkg.json" ]; then
         die_json 1 "离线包结构无效：必须包含单一顶层目录 <app_id>/tpkg.json"
     fi
@@ -3453,7 +3561,7 @@ cmd_bridge_dispatch() {
                         local raw
                         raw="$(/usr/local/bin/get-local-dv "$svc" "$k" 2>/dev/null | head -n 1 || true)"
                         if [ -n "$raw" ] && [[ "$raw" != *"<invalid>"* ]]; then
-                            val="$(echo "$raw" | sed -n "s/.*'\([^']*\)'.*/\1/p" | head -n 1)"
+                            val="$(echo "$raw" | sed -n "s/.*'\([^']*\)'.*/\1/p" | head -n 1 || true)"
                             [ -n "$val" ] || val="$raw"
                             break
                         fi
@@ -3927,7 +4035,7 @@ cmd_uninstall_all() {
 }
 
 case "${1:-help}" in
-    enable)                cmd_enable "${2:-}" ;;
+    enable)                shift; cmd_enable "$@" ;;
     boot-enable)           cmd_boot_enable ;;
     confirm-boot-healthy)  cmd_confirm_boot_healthy ;;
     ensure-statusbar)      ensure_dirs; start_statusbar ;;
