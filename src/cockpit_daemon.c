@@ -42,7 +42,7 @@
 #include <unistd.h>
 
 #ifndef COCKPIT_VERSION
-#define COCKPIT_VERSION "2.0.3"
+#define COCKPIT_VERSION "2.0.4"
 #endif
 
 #define COCKPIT_PORT     49520

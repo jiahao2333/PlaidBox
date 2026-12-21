@@ -1,5 +1,5 @@
 #!/bin/bash
-# Root Cockpit Pure dm-verity Stock-Binary Daemon (:49520, v2.0.3)
+# Root Cockpit Pure dm-verity Stock-Binary Daemon (:49520, v2.0.4)
 # Runs 100% through stock Tesla dm-verity binaries (/bin/bash, /usr/bin/socat, /sbin/ip)
 # so Root Cockpit RW File Manager + Persistent Real /dev/pts/* PTY Terminal work natively
 # on unmodified real Tesla cars with XPin enforced.
@@ -8,7 +8,7 @@
 set -Eeuo pipefail
 export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:${PATH:-}"
 
-COCKPIT_VER="2.0.3"
+COCKPIT_VER="2.0.4"
 COCKPIT_PORT=49520
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 HTTP_HANDLER="$SCRIPT_DIR/cockpit-http-handler.sh"

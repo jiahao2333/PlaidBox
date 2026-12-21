@@ -16,7 +16,7 @@
     "subtitle_off": "后台 PTY 与文件服务已暂停（0 占用）",
     "default_enabled": true
   },
-  "version": "2.0.3",
+  "version": "2.0.4",
   "glyph": "RO",
   "color": "linear-gradient(135deg,#dc2626,#ea580c)",
   "permission_level": "L4",
@@ -35,7 +35,7 @@
     "allowed_domains": [],
     "cgroup_memory_mb": 512
   },
-  "changelog": "v2.0.3 新增纯原厂 dm-verity 后端守护 (socat+bash+真PTY)，在实车 XPin 强制模式下完整恢复 :49520 读写文件管理、Sentry 视频流与持久多标签真终端，并兼容 chromium-card 浮窗命名空间",
+  "changelog": "v2.0.4 修复实车 Bash 3.2 下目录列表与持久真终端多命令保活 (OPEN rdwr)，并在 XPin 强制模式下完整恢复 :49520 读写文件管理、Sentry 视频流与持久多标签真终端，兼容 chromium-card 浮窗命名空间",
   "compatibility": {
     "platforms": [
       "infoz"

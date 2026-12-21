@@ -1,5 +1,5 @@
 #!/bin/bash
-# Root Cockpit Per-Request HTTP/1.1 Handler (:49520, v2.0.3, Pure dm-verity Stock Binaries)
+# Root Cockpit Per-Request HTTP/1.1 Handler (:49520, v2.0.4, Pure dm-verity Stock Binaries)
 # Full API parity with cockpit_daemon.c: RW File Manager, HTTP 206 Range streaming,
 # Snippets persistence, and Persistent Multi-Tab Real /dev/pts/* PTY sessions via socat.
 # Bash 3.2.57 compatible, AppArmor usr.bin.jq pure-pipe clean, zero unguarded `[ ] &&`.
@@ -8,7 +8,7 @@ set -uo pipefail
 export LANG=C LC_ALL=C
 export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:${PATH:-}"
 
-COCKPIT_VER="2.0.3"
+COCKPIT_VER="2.0.4"
 INSTALLED_JSON="/opt/games/usr/appstore/state/installed.json"
 CTL_SCRIPT="/opt/games/usr/appstore/bin/appstore-ctl.sh"
 SVC_RUN_DIR="/run/appstore/services/root.cockpit"
@@ -388,7 +388,7 @@ EOF
     (
         exec </dev/null >/dev/null 2>&1 8>&-
         setsid /usr/bin/socat \
-            "PIPE:${pdir}/in.fifo!!OPEN:${pdir}/out.log,creat,append" \
+            "OPEN:${pdir}/in.fifo,rdwr!!OPEN:${pdir}/out.log,creat,append" \
             "EXEC:/bin/bash --rcfile ${pdir}/bashrc -i,pty,setsid,ctty,stderr" &
         echo "$!" > "$pdir/socat.pid"
     )
@@ -398,6 +398,30 @@ EOF
         sleep 0.08
     done
     echo "$next_id"
+}
+
+emit_dir_entries_tsv() {
+    local dir_p="$1"
+    local item bn st_out mstr moct sz mt fdesc ftype tgt kind
+    for item in "$dir_p"/* "$dir_p"/.*; do
+        [ -e "$item" ] || [ -L "$item" ] || continue
+        bn="$(basename "$item")"
+        if [ "$bn" = "." ] || [ "$bn" = ".." ]; then continue; fi
+        st_out="$(stat -c '%A|%a|%s|%Y|%F' "$item" 2>/dev/null || true)"
+        [ -n "$st_out" ] || continue
+        IFS='|' read -r mstr moct sz mt fdesc <<< "$st_out"
+        ftype="file"; tgt=""
+        case "$fdesc" in
+            *directory*) ftype="dir" ;;
+            *symbolic*)
+                ftype="link"
+                tgt="$(readlink "$item" 2>/dev/null || true)"
+                if [ -d "$item" ]; then ftype="dir"; fi
+                ;;
+        esac
+        kind="$(classify_kind "$bn" "$ftype" "$mstr")"
+        printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$bn" "$ftype" "$kind" "$sz" "$mstr" "$moct" "$mt" "$tgt"
+    done
 }
 
 # ---------- Route Dispatch ----------
@@ -455,40 +479,20 @@ case "${method} ${route}" in
         free_k="$(df -Pk "$clean_p" 2>/dev/null | awk 'NR==2 {print $4}' || echo 0)"
         free_b=$(( ${free_k:-0} * 1024 ))
 
-        # Fast single-pass TSV listing via find + stat -> jq array
-        entries_json="$(
-            for item in "$clean_p"/* "$clean_p"/.*; do
-                [ -e "$item" ] || [ -L "$item" ] || continue
-                bn="$(basename "$item")"
-                if [ "$bn" = "." ] || [ "$bn" = ".." ]; then continue; fi
-                st_out="$(stat -c '%A|%a|%s|%Y|%F' "$item" 2>/dev/null || true)"
-                [ -n "$st_out" ] || continue
-                IFS='|' read -r mstr moct sz mt fdesc <<< "$st_out"
-                ftype="file"; tgt=""
-                case "$fdesc" in
-                    *directory*) ftype="dir" ;;
-                    *symbolic*)
-                        ftype="link"
-                        tgt="$(readlink "$item" 2>/dev/null || true)"
-                        if [ -d "$item" ]; then ftype="dir"; fi
-                        ;;
-                esac
-                kind="$(classify_kind "$bn" "$ftype" "$mstr")"
-                printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$bn" "$ftype" "$kind" "$sz" "$mstr" "$moct" "$mt" "$tgt"
-            done | jq -R -s '
-                split("\n") | map(select(length > 0)) | map(
-                    split("\t") | {
-                        name: .[0],
-                        type: .[1],
-                        kind: .[2],
-                        size: ((.[3] | tonumber?) // 0),
-                        mode_str: .[4],
-                        mode_oct: ("0000" + .[5])[-4:],
-                        mtime: ((.[6] | tonumber?) // 0)
-                    } + (if (.[7] // "") != "" then {target: .[7]} else {} end)
-                ) | sort_by([ (if .type == "dir" then 0 else 1 end), (.name | ascii_downcase) ])
-            '
-        )"
+        # Fast single-pass TSV listing via helper function -> jq array (Bash 3.2 safe: no case inside $())
+        entries_json="$(emit_dir_entries_tsv "$clean_p" | jq -R -s '
+            split("\n") | map(select(length > 0)) | map(
+                split("\t") | {
+                    name: .[0],
+                    type: .[1],
+                    kind: .[2],
+                    size: ((.[3] | tonumber?) // 0),
+                    mode_str: .[4],
+                    mode_oct: ("0000" + .[5])[-4:],
+                    mtime: ((.[6] | tonumber?) // 0)
+                } + (if (.[7] // "") != "" then {target: .[7]} else {} end)
+            ) | sort_by([ (if .type == "dir" then 0 else 1 end), (.name | ascii_downcase) ])
+        ')"
         resp="$(jq -nc --arg p "$clean_p" --argjson rw "$eff_rw" --argjson frw "$fs_rw" --argjson fb "$free_b" --argjson ents "${entries_json:-[]}" \
             '{ok:true, path:$p, rw:$rw, fs_rw:$frw, free_bytes:$fb, entries:$ents}')"
         send_json 200 "OK" "$resp"
