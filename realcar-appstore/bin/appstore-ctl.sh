@@ -5,7 +5,7 @@ set -Eeuo pipefail
 export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:${PATH:-}"
 STORE_DIR="${APPSTORE_DIR:-/opt/games/usr/appstore}"
 CUR_VER="$(cat "$STORE_DIR/current_version" 2>/dev/null | tr -d ' \r\n' || true)"
-[ -n "$CUR_VER" ] || CUR_VER="2.8.3"
+[ -n "$CUR_VER" ] || CUR_VER="2.8.4"
 TARGET="$STORE_DIR/releases/$CUR_VER/bin/appstore-ctl.sh"
 if [ ! -f "$TARGET" ]; then
     # Fallback to newest available release if current_version is missing

@@ -17,7 +17,7 @@
     "subtitle_off": "已暂停组网",
     "default_enabled": true
   },
-  "version": "1.2.2",
+  "version": "1.2.3",
   "glyph": "ZT",
   "color": "linear-gradient(135deg,#f59e0b,#ea580c)",
   "permission_level": "L4",
@@ -56,5 +56,5 @@
       "landscape"
     ]
   },
-  "changelog": "v1.2.2 支持自动探测并从 U 盘导入实车静态 zerotier-one 二进制，并与「特斯拉工程工具箱」SSH 异地直连无缝联动"
+  "changelog": "v1.2.3 适配实车 Tesla AppArmor (usr.bin.jq) 纯管道模式与 0 字节配置自愈；保留自动导入 U 盘静态 zerotier-one 与工具箱联动"
 }

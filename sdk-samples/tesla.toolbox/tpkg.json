@@ -17,7 +17,7 @@
     "subtitle_off": "车主 SSH 服务已停止",
     "default_enabled": true
   },
-  "version": "1.0.0",
+  "version": "1.0.1",
   "min_store_version": "2.8.0",
   "glyph": "TB",
   "color": "linear-gradient(135deg,#e11d48,#2563eb)",
@@ -58,5 +58,5 @@
       "portrait"
     ]
   },
-  "changelog": "v1.0.0 首发：实车独立 SSH 穿透与防休眠中心、Service Mode/Plus/Developer/防限速工厂模式切换台、免滚轮软重载与原生截屏、实时 DataValue 总线探针。"
+  "changelog": "v1.0.1 适配实车 Tesla AppArmor (usr.bin.jq / ldvs) 纯管道约束并增加 0 字节配置自愈；含独立 SSH 穿透、服务/开发者/防限速工厂模式、3秒软重载与实时 DataValue 总线探针。"
 }

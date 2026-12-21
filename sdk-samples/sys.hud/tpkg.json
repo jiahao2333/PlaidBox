@@ -9,7 +9,7 @@
   "surfaces": [
     "statusbar"
   ],
-  "version": "1.2.0",
+  "version": "1.2.1",
   "glyph": "顶栏",
   "color": "linear-gradient(135deg,#2563eb,#06b6d4)",
   "permission_level": "L4",
@@ -49,5 +49,5 @@
       "portrait"
     ]
   },
-  "changelog": "v1.2.0 新增实车 AMD/Intel APU 核心温度采集（无传感器台架自动展示内存占用）与更清晰的顶栏气泡详情"
+  "changelog": "v1.2.1 适配实车 Tesla AppArmor (usr.bin.jq) 纯管道模式与 0 字节配置自愈，确保实车顶栏算力与温度微胶囊稳定刷新"
 }

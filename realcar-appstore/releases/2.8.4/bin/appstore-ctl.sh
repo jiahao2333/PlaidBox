@@ -16,8 +16,100 @@
 set -Eeuo pipefail
 export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:${PATH:-}"
 
+# Pure-pipe jq wrapper for Tesla OS AppArmor (`usr.bin.jq` allows only anonymous
+# pipefs stdin/stdout and zero direct regular-file open() or inherited file fds).
+jq() {
+    local args=() files=() filter_seen=0 has_null_in=0
+    while [ $# -gt 0 ]; do
+        if [ "$filter_seen" -eq 0 ]; then
+            case "$1" in
+                --arg|--argjson)
+                    args+=("$1" "${2:-}" "${3:-}")
+                    shift 3 || break
+                    ;;
+                --indent)
+                    args+=("$1" "${2:-}")
+                    shift 2 || break
+                    ;;
+                --null-input)
+                    has_null_in=1
+                    args+=("$1")
+                    shift
+                    ;;
+                --)
+                    shift
+                    if [ $# -gt 0 ]; then
+                        args+=("$1")
+                        filter_seen=1
+                        shift
+                    fi
+                    while [ $# -gt 0 ]; do
+                        files+=("$1")
+                        shift
+                    done
+                    break
+                    ;;
+                -?*)
+                    case "$1" in *n*) has_null_in=1 ;; esac
+                    args+=("$1")
+                    shift
+                    ;;
+                *)
+                    args+=("$1")
+                    filter_seen=1
+                    shift
+                    ;;
+            esac
+        else
+            files+=("$1")
+            shift
+        fi
+    done
+
+    local rc=0
+    if [ "${#files[@]}" -gt 0 ]; then
+        local f
+        for f in "${files[@]}"; do
+            if [ ! -r "$f" ]; then
+                echo "jq: error: Could not open file $f: No such file or unreadable" >&2
+                return 2
+            fi
+        done
+        if [ "${#files[@]}" -eq 1 ]; then
+            if /bin/cat -- "${files[0]}" | /usr/bin/jq "${args[@]}" 9>&- | /bin/cat; then
+                rc=0
+            else
+                rc="${PIPESTATUS[1]:-1}"
+                [ "$rc" -ne 0 ] || rc=1
+            fi
+        else
+            if { for f in "${files[@]}"; do /bin/cat -- "$f"; printf '\n'; done; } | /usr/bin/jq "${args[@]}" 9>&- | /bin/cat; then
+                rc=0
+            else
+                rc="${PIPESTATUS[1]:-1}"
+                [ "$rc" -ne 0 ] || rc=1
+            fi
+        fi
+    elif [ "$has_null_in" -eq 1 ]; then
+        if printf '' | /usr/bin/jq "${args[@]}" 9>&- | /bin/cat; then
+            rc=0
+        else
+            rc="${PIPESTATUS[1]:-1}"
+            [ "$rc" -ne 0 ] || rc=1
+        fi
+    else
+        if /bin/cat | /usr/bin/jq "${args[@]}" 9>&- | /bin/cat; then
+            rc=0
+        else
+            rc="${PIPESTATUS[1]:-1}"
+            [ "$rc" -ne 0 ] || rc=1
+        fi
+    fi
+    return "$rc"
+}
+
 STORE_DIR="${APPSTORE_DIR:-/opt/games/usr/appstore}"
-CUR_VER="$(cat "$STORE_DIR/current_version" 2>/dev/null | tr -d ' \r\n' || echo "2.8.3")"
+CUR_VER="$(cat "$STORE_DIR/current_version" 2>/dev/null | tr -d ' \r\n' || echo "2.8.4")"
 REL_DIR="$STORE_DIR/releases/$CUR_VER"
 RUN_DIR="/run/appstore"
 STATE_LOCK="$RUN_DIR/state.lock"
@@ -140,15 +232,19 @@ ensure_dirs() {
     [ ! -f "$STATE_DIR/slots.json" ] || rm -f "$STATE_DIR/slots.json" 2>/dev/null || true
     find "$STORE_DIR" -maxdepth 3 -name '._*' -type f -delete 2>/dev/null || true
 
-    [ -f "$INSTALLED_FILE" ] || printf '{}\n' > "$INSTALLED_FILE"
-    [ -f "$LAST_UPD_FILE" ] || printf '{"ok":true,"action":"none","rolled_back":false}\n' > "$LAST_UPD_FILE"
-    if [ ! -f "$UI_PREFS_FILE" ]; then
+    if [ ! -s "$INSTALLED_FILE" ] || ! jq -e 'type == "object"' "$INSTALLED_FILE" >/dev/null 2>&1; then
+        printf '{}\n' > "$INSTALLED_FILE"
+    fi
+    if [ ! -s "$LAST_UPD_FILE" ] || ! jq -e 'type == "object"' "$LAST_UPD_FILE" >/dev/null 2>&1; then
+        printf '{"ok":true,"action":"none","rolled_back":false}\n' > "$LAST_UPD_FILE"
+    fi
+    if [ ! -s "$UI_PREFS_FILE" ] || ! jq -e 'type == "object"' "$UI_PREFS_FILE" >/dev/null 2>&1; then
         printf '{"theme_mode":"auto","privacy_hide_all_capsules":false,"hidden_capsules":[]}\n' > "$UI_PREFS_FILE"
     fi
-    if [ ! -f "$RUN_UI_PREFS" ] || [ "$UI_PREFS_FILE" -nt "$RUN_UI_PREFS" ]; then
+    if [ ! -s "$RUN_UI_PREFS" ] || [ "$UI_PREFS_FILE" -nt "$RUN_UI_PREFS" ]; then
         cp -f "$UI_PREFS_FILE" "${RUN_UI_PREFS}.tmp.$$" 2>/dev/null && chmod 644 "${RUN_UI_PREFS}.tmp.$$" && mv -f "${RUN_UI_PREFS}.tmp.$$" "$RUN_UI_PREFS" || true
     fi
-    if [ ! -f "$AUTOSTART_FILE" ]; then
+    if [ ! -s "$AUTOSTART_FILE" ] || ! jq -e 'type == "object"' "$AUTOSTART_FILE" >/dev/null 2>&1; then
         cat > "$AUTOSTART_FILE" <<'EOF'
 {
   "enabled": true,
@@ -164,7 +260,7 @@ ensure_dirs() {
 EOF
     fi
 
-    if [ ! -f "$SOURCES_FILE" ]; then
+    if [ ! -s "$SOURCES_FILE" ] || ! jq -e '.sources | type == "array"' "$SOURCES_FILE" >/dev/null 2>&1; then
         local off_fp gfp
         off_fp="$(official_pubkey_fp)"
         gfp="28e890da5e3eb89378f4ffbab82417b76862b8ac0a7f6454344731c91c52e74b"
@@ -227,7 +323,7 @@ EOF
     fi
 
     # Seed builtin official cache on first boot so offline UI has immediate catalog
-    if [ ! -f "$CACHE_DIR/repos/official/index.json" ] && [ -f "$REL_DIR/builtin/official-index.json" ]; then
+    if [ ! -s "$CACHE_DIR/repos/official/index.json" ] && [ -f "$REL_DIR/builtin/official-index.json" ]; then
         mkdir -p "$CACHE_DIR/repos/official" "$CACHE_DIR/icons/official"
         cp -f "$REL_DIR/builtin/official-index.json" "$CACHE_DIR/repos/official/index.json"
         if [ -d "$REL_DIR/builtin/icons" ]; then
@@ -240,7 +336,7 @@ EOF
     fi
 
     # Seed bundled geek-community local mirror cache on first boot for real-car offline use
-    if [ ! -f "$CACHE_DIR/repos/geek-community/index.json" ] && [ -f "$STORE_DIR/local-repos/geek-community/index.json" ]; then
+    if [ ! -s "$CACHE_DIR/repos/geek-community/index.json" ] && [ -f "$STORE_DIR/local-repos/geek-community/index.json" ]; then
         mkdir -p "$CACHE_DIR/repos/geek-community" "$CACHE_DIR/icons/geek-community"
         cp -f "$STORE_DIR/local-repos/geek-community/index.json" "$CACHE_DIR/repos/geek-community/index.json"
         if [ -d "$STORE_DIR/local-repos/geek-community/icons" ]; then
@@ -331,7 +427,7 @@ plaidbox_client_hdr() {
             fwv="$(echo "$vp" | jq -r '.firmware_version // "unknown"' 2>/dev/null || echo unknown)"
         fi
     fi
-    printf 'X-PlaidBox-Client: PlaidBox/%s; platform=%s; model=%s; fw=%s' "${CUR_VER:-2.8.3}" "$plat" "$vmod" "$fwv"
+    printf 'X-PlaidBox-Client: PlaidBox/%s; platform=%s; model=%s; fw=%s' "${CUR_VER:-2.8.4}" "$plat" "$vmod" "$fwv"
 }
 
 fetch_url_to_file() {
@@ -856,7 +952,7 @@ detect_vehicle_profile() {
     if [ -f "$MOCK_PROFILE_FILE" ]; then
         jq '. + {is_mock: true}' "$MOCK_PROFILE_FILE" 2>/dev/null && return 0
     fi
-    if [ -f "$DETECTED_PROFILE_FILE" ]; then
+    if [ -s "$DETECTED_PROFILE_FILE" ] && jq -e 'type == "object"' "$DETECTED_PROFILE_FILE" >/dev/null 2>&1; then
         cat "$DETECTED_PROFILE_FILE"
         return 0
     fi
