@@ -1,12 +1,12 @@
 #!/bin/bash
-# PlaidBox Per-Request HTTP/1.1 API Handler (v2.8.5, Pure dm-verity Stock Binaries)
+# PlaidBox Per-Request HTTP/1.1 API Handler (v2.8.6, Pure dm-verity Stock Binaries)
 # Invoked by socat UNIX-LISTEN:/run/appstore/api.sock in the HOST network & mount namespace.
 # Full API parity with appstore_daemon.c (/api/v2/* + legacy /api/*).
 
 set -uo pipefail
 export LANG=C LC_ALL=C
 export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:${PATH:-}"
-export APPSTORE_DAEMON_VERSION="2.8.5"
+export APPSTORE_DAEMON_VERSION="2.8.6"
 
 STORE_DIR="${APPSTORE_DIR:-/opt/games/usr/appstore}"
 CTL_SCRIPT="$STORE_DIR/bin/appstore-ctl.sh"
@@ -94,7 +94,7 @@ send_ctl_resp() {
         send_http_file "$code" "$text" "application/json" "$raw_file"
     else
         local ok_bool="false"
-        [ "$rc" -eq 0 ] && ok_bool="true"
+        if [ "$rc" -eq 0 ]; then ok_bool="true"; fi
         local raw_msg
         raw_msg="$(head -c 3500 "$raw_file" 2>/dev/null || true)"
         local wrapped
@@ -124,12 +124,12 @@ IFS=$' \t\r\n' read -r method raw_path proto || exit 0
 clen=0
 while IFS= read -r line; do
     line="${line%$'\r'}"
-    [ -z "$line" ] && break
+    if [ -z "$line" ]; then break; fi
     case "$line" in
         [Cc][Oo][Nn][Tt][Ee][Nn][Tt]-[Ll][Ee][Nn][Gg][Tt][Hh]:*)
             v="${line#*:}"
             v="$(printf '%s' "$v" | tr -dc '0-9')"
-            [ -n "$v" ] && clen="$v"
+            if [ -n "$v" ]; then clen="$v"; fi
             ;;
     esac
 done
@@ -298,6 +298,7 @@ if [ "$method" = "POST" ]; then
         /api/v2/apps/rollback)             subcmd="app-rollback" ;;
         /api/v2/apps/remove|/api/remove)   subcmd="app-remove" ;;
         /api/v2/jobs/install)              subcmd="job-start-install" ;;
+        /api/v2/jobs/cancel)               subcmd="job-cancel" ;;
         /api/v2/jobs/update-all)           subcmd="job-update-all" ;;
         /api/v2/autostart/set)             subcmd="autostart-set" ;;
         /api/v2/statusbar/action)          subcmd="statusbar-action" ;;

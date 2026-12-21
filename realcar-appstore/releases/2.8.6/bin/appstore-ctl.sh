@@ -109,7 +109,7 @@ jq() {
 }
 
 STORE_DIR="${APPSTORE_DIR:-/opt/games/usr/appstore}"
-CUR_VER="$(cat "$STORE_DIR/current_version" 2>/dev/null | tr -d ' \r\n' || echo "2.8.5")"
+CUR_VER="$(cat "$STORE_DIR/current_version" 2>/dev/null | tr -d ' \r\n' || echo "2.8.6")"
 REL_DIR="$STORE_DIR/releases/$CUR_VER"
 RUN_DIR="/run/appstore"
 STATE_LOCK="$RUN_DIR/state.lock"
@@ -158,7 +158,7 @@ install_popup_step() {
 }
 
 acquire_state_lock() {
-    [ "${APPSTORE_LOCK_HELD:-0}" = "1" ] && return 0
+    if [ "${APPSTORE_LOCK_HELD:-0}" = "1" ]; then return 0; fi
     mkdir -p "$RUN_DIR"
     exec 9>"$STATE_LOCK"
     flock -x -w 30 9 || die_json 1 "状态互斥锁等待超时 ($STATE_LOCK)"
@@ -192,7 +192,7 @@ is_mounted() {
 semver_gt() {
     # Returns 0 if $1 > $2 using strict SemVer (1.3.0 > 1.3.0-beta > 1.2.0)
     local a="${1#v}" b="${2#v}"
-    [ "$a" = "$b" ] && return 1
+    if [ "$a" = "$b" ]; then return 1; fi
     jq -nre --arg a "$a" --arg b "$b" '
         def vp: (tostring | ltrimstr("v") | ltrimstr("V") | split("-") as $sp |
                  ($sp[0] | split(".") | map(tonumber? // 0)) as $nums |
@@ -219,6 +219,12 @@ official_pubkey_fp() {
 }
 
 ensure_dirs() {
+    local mode="${1:-full}"
+    if [ "$mode" = "fast" ] && [ -f "$RUN_DIR/.dirs_ready" ] && \
+       [ -s "$INSTALLED_FILE" ] && [ -s "$SOURCES_FILE" ] && [ -s "$AUTOSTART_FILE" ] && \
+       [ -s "$UI_PREFS_FILE" ] && [ -s "$LAST_UPD_FILE" ]; then
+        return 0
+    fi
     mkdir -p "$STORE_DIR" "$STATE_DIR" "$CACHE_DIR/repos" "$CACHE_DIR/icons" "$CACHE_DIR/pkgs" \
              "$KEYS_DIR" "$WEBAPPS_DIR" "$SERVICES_DIR" "$ROLLBACK_DIR" "$STORE_DIR/staging" \
              "$RUN_DIR" "$RUN_DIR/bin" "$RUN_DIR/stock" "$RUN_DIR/merged-webapps" \
@@ -268,7 +274,7 @@ EOF
         if [ -f "$geek_idx" ]; then
             local local_gfp
             local_gfp="$(jq -r '.repo.pubkey_sha256 // ""' "$geek_idx" 2>/dev/null || true)"
-            [ -n "$local_gfp" ] && gfp="$local_gfp"
+            if [ -n "$local_gfp" ]; then gfp="$local_gfp"; fi
         fi
         jq -n --arg fp "$off_fp" --arg gfp "$gfp" --arg off_url "https://plaidbox.lolis.in/official-v2/index.json" --arg geek_url "https://plaidbox.lolis.in/geek-community-v2/index.json" '{
             schema: "tesla-appstore-sources/v2",
@@ -347,6 +353,7 @@ EOF
             .sources |= map(if .id == "geek-community" then . + {last_sync:$ts, last_status:"ok (离线内置验签源)", sync_mode:"local-fallback"} else . end)
         ' "$SOURCES_FILE" > "$tmp" && mv -f "$tmp" "$SOURCES_FILE"
     fi
+    touch "$RUN_DIR/.dirs_ready" 2>/dev/null || true
 }
 
 snapshot_stock_once() {
@@ -427,18 +434,20 @@ plaidbox_client_hdr() {
             fwv="$(echo "$vp" | jq -r '.firmware_version // "unknown"' 2>/dev/null || echo unknown)"
         fi
     fi
-    printf 'X-PlaidBox-Client: PlaidBox/%s; platform=%s; model=%s; fw=%s' "${CUR_VER:-2.8.5}" "$plat" "$vmod" "$fwv"
+    printf 'X-PlaidBox-Client: PlaidBox/%s; platform=%s; model=%s; fw=%s' "${CUR_VER:-2.8.6}" "$plat" "$vmod" "$fwv"
 }
 
 fetch_url_to_file() {
-    local url="$1" dst="$2" max_sz="${3:-5242880}"
+    local url="$1" dst="$2" max_sz="${3:-5242880}" hdr_override="${4:-}"
     if [[ "$url" == file://* ]]; then
         local fp="${url#file://}"
         [ -f "$fp" ] || return 1
         cp -f "$fp" "$dst"
         return 0
     fi
-    curl -fsSL --connect-timeout 4 --max-time 20 --max-filesize "$max_sz" -H "$(plaidbox_client_hdr)" -o "$dst" "$url" 2>/dev/null
+    local chdr="$hdr_override"
+    if [ -z "$chdr" ]; then chdr="$(plaidbox_client_hdr)"; fi
+    curl -fsSL --connect-timeout 6 --max-time 15 --retry 1 --retry-delay 1 --max-filesize "$max_sz" -H "$chdr" -o "$dst" "$url" 2>/dev/null
 }
 
 sync_one_source() {
@@ -454,6 +463,9 @@ sync_one_source() {
     enabled="$(echo "$src_json" | jq -r '.enabled')"
     [ "$enabled" = "true" ] || return 0
 
+    local client_hdr
+    client_hdr="$(plaidbox_client_hdr)"
+
     local tmpd
     tmpd="$(mktemp -d /run/appstore/sync.XXXXXX)"
     local idx_tmp="$tmpd/index.json"
@@ -462,17 +474,25 @@ sync_one_source() {
     local sync_mode="remote"
     local got_idx=0
 
-    if [ "$url" != "builtin://official" ] && fetch_url_to_file "$url" "$idx_tmp" 5242880; then
+    if [ "$url" != "builtin://official" ] && fetch_url_to_file "$url" "$idx_tmp" 5242880 "$client_hdr"; then
         got_idx=1
-        fetch_url_to_file "${url}.sig" "$sig_tmp" 4096 || true
+        fetch_url_to_file "${url}.sig" "$sig_tmp" 4096 "$client_hdr" || true
+    elif [ -s "$CACHE_DIR/repos/$sid/index.json" ]; then
+        # Preserve existing valid cached repo index on transient network timeout (never downgrade to stale builtin!)
+        rm -rf "$tmpd"
+        local tmp="${SOURCES_FILE}.tmp.$$"
+        jq --arg id "$sid" --arg ts "$(date -Iseconds)" '
+            .sources |= map(if .id == $id then . + {last_sync:$ts, last_status:"ok (使用已缓存源 · 远端暂不可达)"} else . end)
+        ' "$SOURCES_FILE" > "$tmp" && mv -f "$tmp" "$SOURCES_FILE"
+        return 0
     elif [ "$sid" = "official" ] && [ -f "$REL_DIR/builtin/official-index.json" ]; then
         cp -f "$REL_DIR/builtin/official-index.json" "$idx_tmp"
-        [ -f "$REL_DIR/builtin/official-index.json.sig" ] && cp -f "$REL_DIR/builtin/official-index.json.sig" "$sig_tmp"
+        if [ -f "$REL_DIR/builtin/official-index.json.sig" ]; then cp -f "$REL_DIR/builtin/official-index.json.sig" "$sig_tmp"; fi
         sync_mode="builtin-offline"
         got_idx=1
     elif [ -f "$STORE_DIR/local-repos/$sid/index.json" ]; then
         cp -f "$STORE_DIR/local-repos/$sid/index.json" "$idx_tmp"
-        [ -f "$STORE_DIR/local-repos/$sid/index.json.sig" ] && cp -f "$STORE_DIR/local-repos/$sid/index.json.sig" "$sig_tmp"
+        if [ -f "$STORE_DIR/local-repos/$sid/index.json.sig" ]; then cp -f "$STORE_DIR/local-repos/$sid/index.json.sig" "$sig_tmp"; fi
         sync_mode="local-fallback"
         got_idx=1
     fi
@@ -564,9 +584,9 @@ sync_one_source() {
     mkdir -p "$CACHE_DIR/repos/$sid" "$CACHE_DIR/icons/$sid"
     cp -f "$idx_tmp" "$CACHE_DIR/repos/$sid/index.json"
 
-    # Cache sanitized icons
+    # Cache sanitized icons (deduplicated per app_id; skip if valid icon already cached)
     local icon_rows
-    icon_rows="$(jq -r '.packages[] | "\(.app_id)|\(.icon_url // "")"' "$idx_tmp")"
+    icon_rows="$(jq -r '.packages | unique_by(.app_id)[] | "\(.app_id)|\(.icon_url // "")"' "$idx_tmp")"
     while IFS='|' read -r aid iurl; do
         [ -n "$aid" ] || continue
         valid_id "$aid" || continue
@@ -574,9 +594,9 @@ sync_one_source() {
             cp -f "$REL_DIR/builtin/icons/${aid}.png" "$CACHE_DIR/icons/$sid/${aid}.png"
         elif [ "$sync_mode" = "local-fallback" ] && [ -f "$STORE_DIR/local-repos/$sid/icons/${aid}.png" ]; then
             cp -f "$STORE_DIR/local-repos/$sid/icons/${aid}.png" "$CACHE_DIR/icons/$sid/${aid}.png"
-        elif [ -n "$iurl" ]; then
+        elif [ -n "$iurl" ] && ! is_valid_icon_file "$CACHE_DIR/icons/$sid/${aid}.png"; then
             local itmp="$tmpd/icon_${aid}"
-            if fetch_url_to_file "$iurl" "$itmp" 262144 && is_valid_icon_file "$itmp"; then
+            if fetch_url_to_file "$iurl" "$itmp" 262144 "$client_hdr" && is_valid_icon_file "$itmp"; then
                 cp -f "$itmp" "$CACHE_DIR/icons/$sid/${aid}.png"
             fi
         fi
@@ -610,9 +630,9 @@ sync_ui_prefs_to_run() {
 
 get_ui_theme_json() {
     local prefs='{"theme_mode":"auto","privacy_hide_all_capsules":false,"hidden_capsules":[]}'
-    [ -f "$UI_PREFS_FILE" ] && prefs="$(cat "$UI_PREFS_FILE" 2>/dev/null || echo "$prefs")"
+    if [ -f "$UI_PREFS_FILE" ]; then prefs="$(cat "$UI_PREFS_FILE" 2>/dev/null || echo "$prefs")"; fi
     local vtheme='{"vehicle_theme":"day","is_day":true,"luma":223,"bg_hex":"#dfe0df","source":"default"}'
-    [ -f "$RUN_UI_THEME" ] && vtheme="$(cat "$RUN_UI_THEME" 2>/dev/null || echo "$vtheme")"
+    if [ -f "$RUN_UI_THEME" ]; then vtheme="$(cat "$RUN_UI_THEME" 2>/dev/null || echo "$vtheme")"; fi
     jq -nc --argjson p "$prefs" --argjson v "$vtheme" '
         ($p.theme_mode // "auto") as $mode |
         ($v.vehicle_theme // (if ($v.is_day == false) then "night" else "day" end)) as $vt |
@@ -858,7 +878,7 @@ sync_services() {
         for app_dir in "$root_dir"/*; do
             [ -d "$app_dir" ] || continue
             app_id="$(basename "$app_dir")"
-            [ "$app_id" = "appstore.hub" ] && continue
+            if [ "$app_id" = "appstore.hub" ]; then continue; fi
             svc_src="$app_dir/service"
             [ -f "$svc_src/run" ] || continue
             perm_level="$(jq -r --arg id "$app_id" '.[$id].permission_level // "L1"' "$INSTALLED_FILE")"
@@ -892,8 +912,8 @@ sync_services() {
 
 start_statusbar() {
     local src_bin="$REL_DIR/bin/plaidbox-statusbar"
-    [ -f "$src_bin" ] || src_bin="$STORE_DIR/bin/plaidbox-statusbar"
-    [ -f "$src_bin" ] || return 0
+    local verity_sb="$REL_DIR/bin/plaidbox-verity-statusbar.sh"
+    if [ ! -f "$src_bin" ]; then src_bin="$STORE_DIR/bin/plaidbox-statusbar"; fi
     if [ -f "$STATUSBAR_PIDFILE" ]; then
         local oldpid
         oldpid="$(cat "$STATUSBAR_PIDFILE" 2>/dev/null || true)"
@@ -901,21 +921,35 @@ start_statusbar() {
             return 0
         fi
     fi
-    cp -f "$src_bin" "$RUN_DIR/bin/plaidbox-statusbar"
-    chmod 755 "$RUN_DIR/bin/plaidbox-statusbar"
-    # On real-car dm-verity XPin systems, non-verity X11 ELF overlays cannot execve(); degrade gracefully
-    if ! "$RUN_DIR/bin/plaidbox-statusbar" --version >/dev/null 2>&1; then
-        echo "[statusbar] XPin dm-verity active; skipping optional X11 statusbar binary overlay." >> "$STATUSBAR_LOG" 2>&1 || true
-        return 0
+    local use_native=0
+    if [ -f "$src_bin" ]; then
+        cp -f "$src_bin" "$RUN_DIR/bin/plaidbox-statusbar"
+        chmod 755 "$RUN_DIR/bin/plaidbox-statusbar"
+        if "$RUN_DIR/bin/plaidbox-statusbar" --version >/dev/null 2>&1; then
+            use_native=1
+        fi
     fi
-    (
-        APPSTORE_LOCK_HELD=0
-        DISPLAY=:0
-        export APPSTORE_LOCK_HELD DISPLAY
-        exec </dev/null >> "$STATUSBAR_LOG" 2>&1 9>&-
-        nohup "$RUN_DIR/bin/plaidbox-statusbar" &
-        echo "$!" > "$STATUSBAR_PIDFILE"
-    )
+    if [ "$use_native" -eq 1 ]; then
+        (
+            APPSTORE_LOCK_HELD=0
+            DISPLAY=:0
+            export APPSTORE_LOCK_HELD DISPLAY
+            exec </dev/null >> "$STATUSBAR_LOG" 2>&1 9>&-
+            nohup "$RUN_DIR/bin/plaidbox-statusbar" &
+            echo "$!" > "$STATUSBAR_PIDFILE"
+        )
+    elif [ -f "$verity_sb" ]; then
+        (
+            APPSTORE_LOCK_HELD=0
+            DISPLAY=:0
+            export APPSTORE_LOCK_HELD DISPLAY
+            exec </dev/null >> "$STATUSBAR_LOG" 2>&1 9>&-
+            nohup /bin/bash "$verity_sb" &
+            echo "$!" > "$STATUSBAR_PIDFILE"
+        )
+    else
+        echo "[statusbar] XPin dm-verity active and no verity statusbar script found; skipping." >> "$STATUSBAR_LOG" 2>&1 || true
+    fi
 }
 
 stop_statusbar() {
@@ -933,6 +967,10 @@ stop_statusbar() {
         rm -f "$STATUSBAR_PIDFILE"
     fi
     pkill -f '/run/appstore/bin/plaidbox-statusbar' 2>/dev/null || true
+    pkill -f 'plaidbox-verity-statusbar.sh' 2>/dev/null || true
+    pkill -f 'feh.*--title TeslaTest' 2>/dev/null || true
+    pkill -f 'evtest /dev/input/' 2>/dev/null || true
+    rm -f "$RUN_DIR/statusbar.lock" "$RUN_DIR/sb_pill.png" "$RUN_DIR/sb_pop.png" "$RUN_DIR/sb_touch.fifo" 2>/dev/null || true
 }
 
 cleanup_legacy_native_mounts() {
@@ -953,11 +991,11 @@ cleanup_legacy_native_mounts() {
 }
 
 detect_vehicle_profile() {
-    ensure_dirs
+    ensure_dirs fast
     if [ -f "$MOCK_PROFILE_FILE" ]; then
         jq '. + {is_mock: true}' "$MOCK_PROFILE_FILE" 2>/dev/null && return 0
     fi
-    if [ -s "$DETECTED_PROFILE_FILE" ] && jq -e 'type == "object"' "$DETECTED_PROFILE_FILE" >/dev/null 2>&1; then
+    if [ -s "$DETECTED_PROFILE_FILE" ] && jq -e 'type == "object" and .profile_schema == 2' "$DETECTED_PROFILE_FILE" >/dev/null 2>&1; then
         cat "$DETECTED_PROFILE_FILE"
         return 0
     fi
@@ -981,24 +1019,66 @@ detect_vehicle_profile() {
 
     fw_raw="$(cat /etc/product-release 2>/dev/null | tr -d '\r\n' || true)"
     fw_ver="$(printf '%s' "$fw_raw" | grep -oE '[0-9]{4}\.[0-9]+(\.[0-9]+)*' | head -n 1 || true)"
-    [ -n "$fw_ver" ] || fw_ver="2025.45.0"
+    if [ -z "$fw_ver" ]; then fw_ver="2025.45.0"; fi
 
     glibc_ver="$(strings /lib/libc.so.6 /lib/x86_64-linux-gnu/libc.so.6 2>/dev/null | grep -E '^GLIBC_[0-9]+\.[0-9]+$' | sed 's/GLIBC_//' | sort -V | tail -n 1 || true)"
-    [ -n "$glibc_ver" ] || glibc_ver="2.34"
+    if [ -z "$glibc_ver" ]; then glibc_ver="2.34"; fi
 
     chrom_maj="$(timeout 2 /usr/lib/tesla-chromium/tesla-chromium --version 2>/dev/null | grep -oE '[0-9]+' | head -n 1 || true)"
-    [[ "$chrom_maj" =~ ^[0-9]+$ ]] || chrom_maj=136
+    if ! [[ "$chrom_maj" =~ ^[0-9]+$ ]]; then chrom_maj=136; fi
 
+    # Multi-source authoritative vehicle model detection (VAPI_carType -> /var/etc/modeltype -> VIN 4th char -> /var/etc/chassistype)
+    vmodel=""
+    local dv_car="" modeltype_raw="" vin_raw=""
+    if [ -x /usr/local/bin/get-local-dv ]; then
+        dv_car="$(timeout 1 /usr/local/bin/get-local-dv VehicleService VAPI_carType 2>/dev/null | sed -n "s/.*'\([^']*\)'.*/\1/p" | head -n 1 | tr '[:upper:]' '[:lower:]' || true)"
+        case "$dv_car" in
+            *modely*|*model_y*|*my*)   vmodel="y" ;;
+            *model3*|*model_3*|*m3*)   vmodel="3" ;;
+            *models*|*model_s*|*ms*)   vmodel="s" ;;
+            *modelx*|*model_x*|*mx*)   vmodel="x" ;;
+            *cyber*|*ct*)              vmodel="ct" ;;
+        esac
+    fi
+    if [ -z "$vmodel" ] && [ -f /var/etc/modeltype ]; then
+        modeltype_raw="$(cat /var/etc/modeltype 2>/dev/null | tr -d ' \r\n' | tr '[:upper:]' '[:lower:]' || true)"
+        case "$modeltype_raw" in
+            *modely*|*model_y*|my*|y)  vmodel="y" ;;
+            *model3*|*model_3*|m3*|3)  vmodel="3" ;;
+            *models*|*model_s*|ms*|s)  vmodel="s" ;;
+            *modelx*|*model_x*|mx*|x)  vmodel="x" ;;
+            *cyber*|ct*)               vmodel="ct" ;;
+        esac
+    fi
+    if [ -z "$vmodel" ] && [ -f /var/etc/vin ]; then
+        vin_raw="$(cat /var/etc/vin 2>/dev/null | tr -dc 'A-Za-z0-9' | tr '[:lower:]' '[:upper:]' || true)"
+        if [ "${#vin_raw}" -eq 17 ]; then
+            case "$vin_raw" in
+                UNKNOWN*) ;;
+                *)
+                    case "${vin_raw:3:1}" in
+                        Y)   vmodel="y" ;;
+                        3)   vmodel="3" ;;
+                        S)   vmodel="s" ;;
+                        X)   vmodel="x" ;;
+                        C|T) vmodel="ct" ;;
+                    esac
+                    ;;
+            esac
+        fi
+    fi
     chassis="$(cat /var/etc/chassistype 2>/dev/null | tr -d ' \r\n' | tr '[:upper:]' '[:lower:]' || true)"
-    [ -n "$chassis" ] || chassis="m3"
-    case "$chassis" in
-        m3*|3*) vmodel="3" ;;
-        my*|y*) vmodel="y" ;;
-        ms*|s*) vmodel="s" ;;
-        mx*|x*) vmodel="x" ;;
-        ct*|cyber*) vmodel="ct" ;;
-        *) vmodel="3" ;;
-    esac
+    if [ -z "$vmodel" ]; then
+        case "$chassis" in
+            *modely*|*my*|y*|*suv*) vmodel="y" ;;
+            *cyber*|*truck*|ct*)    vmodel="ct" ;;
+            *models*|ms*|s*)        vmodel="s" ;;
+            *modelx*|mx*|x*)        vmodel="x" ;;
+            *model3*|m3*|3*)        vmodel="3" ;;
+            *)                      vmodel="3" ;;
+        esac
+    fi
+    if [ -z "$chassis" ]; then chassis="m${vmodel}"; fi
 
     orient="landscape"
     if [ "$platform" = "ice" ] && { [ "$vmodel" = "s" ] || [ "$vmodel" = "x" ]; }; then
@@ -1009,12 +1089,12 @@ detect_vehicle_profile() {
     if [ -x /usr/local/bin/get-local-dv ]; then
         local cc
         cc="$(timeout 1 /usr/local/bin/get-local-dv VehicleService VAPI_countryCode 2>/dev/null | sed -n "s/.*'\([^']*\)'.*/\1/p" | head -n 1 || true)"
-        [ -n "$cc" ] && [ "$cc" != "<invalid>" ] && region="$cc"
+        if [ -n "$cc" ] && [ "$cc" != "<invalid>" ]; then region="$cc"; fi
     fi
 
     local p_label="AMD Ryzen (infoz)"
-    [ "$platform" = "ice" ] && p_label="Intel Atom (ice)"
-    [ "$platform" = "mcu" ] && p_label="Tegra (mcu)"
+    if [ "$platform" = "ice" ]; then p_label="Intel Atom (ice)"; fi
+    if [ "$platform" = "mcu" ]; then p_label="Tegra (mcu)"; fi
 
     jq -n \
         --arg plat "$platform" --arg plbl "$p_label" --arg cv "$cpu_vendor" --arg cm "$cpu_model" \
@@ -1022,6 +1102,7 @@ detect_vehicle_profile() {
         --arg gl "$glibc_ver" --argjson ch "$chrom_maj" \
         --arg vm "$vmodel" --arg chs "$chassis" --arg ori "$orient" --arg reg "$region" \
         '{
+            profile_schema: 2,
             platform: $plat, platform_label: $plbl, cpu_vendor: $cv, cpu_model: $cm,
             cpu_isa_level: $isa, firmware_version: $fw, firmware_raw: $fwr,
             glibc_version: $gl, chromium_major: $ch,
@@ -1053,7 +1134,7 @@ cmd_mock_profile_set() {
     gl="$(jq -r '.glibc_version // "2.31"' "$req")"
     isa="$(jq -r '.cpu_isa_level // "x86-64-v2"' "$req")"
     plbl="Intel Atom (ice · 模拟)"
-    [ "$plat" = "infoz" ] && plbl="AMD Ryzen (infoz · 模拟)"
+    if [ "$plat" = "infoz" ]; then plbl="AMD Ryzen (infoz · 模拟)"; fi
 
     jq -n \
         --arg plat "$plat" --arg plbl "$plbl" --arg fw "$fw" --arg vm "$vm" \
@@ -1073,12 +1154,12 @@ cmd_mock_profile_set() {
 }
 
 cmd_statusbar_json() {
-    ensure_dirs
+    ensure_dirs fast
     local spid srun="false"
     spid="$(cat "$STATUSBAR_PIDFILE" 2>/dev/null || true)"
     if [ -n "$spid" ] && kill -0 "$spid" 2>/dev/null; then srun="true"; fi
     local prefs='{"theme_mode":"auto","privacy_hide_all_capsules":false,"hidden_capsules":[]}'
-    [ -f "$UI_PREFS_FILE" ] && prefs="$(cat "$UI_PREFS_FILE" 2>/dev/null || echo "$prefs")"
+    if [ -f "$UI_PREFS_FILE" ]; then prefs="$(cat "$UI_PREFS_FILE" 2>/dev/null || echo "$prefs")"; fi
     local hide_all hidden_list
     hide_all="$(echo "$prefs" | jq -r 'if .privacy_hide_all_capsules == true then "true" else "false" end')"
     hidden_list="$(echo "$prefs" | jq -c '.hidden_capsules // []')"
@@ -1159,7 +1240,7 @@ cmd_capsule_visibility() {
         local sb_json
         sb_json="$(cmd_statusbar_json)"
         local msg="已恢复全部顶栏胶囊显示"
-        [ "$hide_all_val" = "true" ] && msg="已开启隐私模式：隐藏全部顶栏状态胶囊"
+        if [ "$hide_all_val" = "true" ]; then msg="已开启隐私模式：隐藏全部顶栏状态胶囊"; fi
         echo "$sb_json" | jq --arg msg "$msg" '. + {message:$msg}'
         return 0
     fi
@@ -1309,7 +1390,7 @@ sync_switches() {
 }
 
 cmd_switches_json() {
-    ensure_dirs
+    ensure_dirs fast
     local sws='[]'
     for f in "$SWITCHES_DIR"/*.json; do
         [ -f "$f" ] || continue
@@ -1403,7 +1484,7 @@ cmd_switch_toggle() {
     fi
 
     local sw_obj='{}'
-    [ -f "$SWITCHES_DIR/${app_id}.json" ] && sw_obj="$(cat "$SWITCHES_DIR/${app_id}.json")"
+    if [ -f "$SWITCHES_DIR/${app_id}.json" ]; then sw_obj="$(cat "$SWITCHES_DIR/${app_id}.json")"; fi
     local en_bool new_en
     en_bool="$(echo "$sw_obj" | jq -r 'if .enabled == true then "true" else "false" end' 2>/dev/null || echo "true")"
     new_en="$( [ "$en_bool" = "true" ] && echo "开启" || echo "关闭" )"
@@ -1513,10 +1594,21 @@ stop_daemon() {
     pkill -f 'UNIX-LISTEN:/run/appstore/api.sock' 2>/dev/null || true
     pkill -f 'UNIX-CONNECT:/run/appstore/api.sock' 2>/dev/null || true
     pkill -f 'appstore-pair-handler.sh' 2>/dev/null || true
+    rm -rf "$RUN_DIR/netns" 2>/dev/null || true
     rm -f "$RUN_DIR/api.sock" "$RUN_DIR/daemon.lock" "$RUN_DIR/pair_session.json" 2>/dev/null || true
 }
 
 get_gear_state() {
+    local cache_f="$RUN_DIR/gear.cache"
+    if [ "${1:-}" != "--nocache" ] && [ -s "$cache_f" ]; then
+        local now_s mtime_s
+        now_s="$(date +%s)"
+        mtime_s="$(stat -c '%Y' "$cache_f" 2>/dev/null || echo 0)"
+        if [ $((now_s - mtime_s)) -le 2 ]; then
+            cat "$cache_f"
+            return 0
+        fi
+    fi
     local gear=""
     if [ -x /usr/local/bin/get-local-dv ]; then
         gear="$(timeout 1 /usr/local/bin/get-local-dv VehicleService VAPI_gear 2>/dev/null | sed -n "s/.*'\([^']*\)'.*/\1/p" | head -n 1 || true)"
@@ -1524,7 +1616,8 @@ get_gear_state() {
             gear="$(timeout 1 /usr/local/bin/get-local-dv CenterDisplay GUI_shiftState 2>/dev/null | sed -n "s/.*'\([^']*\)'.*/\1/p" | head -n 1 || true)"
         fi
     fi
-    [ -n "$gear" ] || gear="P"
+    if [ -z "$gear" ]; then gear="P"; fi
+    printf '%s\n' "$gear" > "${cache_f}.tmp.$$" 2>/dev/null && mv -f "${cache_f}.tmp.$$" "$cache_f" 2>/dev/null || true
     echo "$gear"
 }
 
@@ -1584,7 +1677,7 @@ check_usb_safe_mode() {
         devname="$(basename "$bdev")"
         local parts=()
         for p in /dev/"${devname}"[0-9]*; do
-            [ -b "$p" ] && parts+=("$p")
+            if [ -b "$p" ]; then parts+=("$p"); fi
         done
         if [ "${#parts[@]}" -eq 0 ] && [ -b "/dev/$devname" ]; then
             parts+=("/dev/$devname")
@@ -1823,7 +1916,7 @@ cmd_disable() {
 }
 
 cmd_sources_json() {
-    ensure_dirs
+    ensure_dirs fast
     local out='[]'
     while IFS= read -r src; do
         local sid count=0
@@ -1958,7 +2051,7 @@ cmd_sync_sources() {
 }
 
 cmd_catalog_json() {
-    ensure_dirs
+    ensure_dirs fast
     local vprof
     vprof="$(detect_vehicle_profile)"
     local official_ids='[]'
@@ -2340,8 +2433,16 @@ cmd_app_install() {
     local got_sha
     got_sha="$(sha256sum "$pkg_file" | awk '{print $1}')"
     if [ -n "$exp_sha" ] && [ "$got_sha" != "$exp_sha" ]; then
-        rm -f "$pkg_file"
-        die_json 43 "安装包 SHA-256 校验失败 (疑似被篡改)"
+        # Auto-heal stale local repo cache: resync signed source once before declaring tamper
+        if sync_one_source "$sid" >/dev/null 2>&1 && [ -s "$CACHE_DIR/repos/$sid/index.json" ]; then
+            local fresh_sha
+            fresh_sha="$(jq -r --arg id "$app_id" --arg v "$pver" '.packages[] | select(.app_id == $id and .version == $v) | .sha256 // ""' "$CACHE_DIR/repos/$sid/index.json" 2>/dev/null | head -n 1 || true)"
+            if [ -n "$fresh_sha" ]; then exp_sha="$fresh_sha"; fi
+        fi
+        if [ "$got_sha" != "$exp_sha" ]; then
+            rm -f "$pkg_file"
+            die_json 43 "安装包 SHA-256 校验失败（已重新同步软件源核验仍不匹配，疑似被篡改）"
+        fi
     fi
 
     local tmpd
@@ -2396,7 +2497,7 @@ cmd_app_remove() {
         wipe_data="$(jq -r 'if .wipe_data == true then "true" else "false" end' "$req")"
     else
         app_id="$req"
-        [ "$opt2" = "--wipe-data" ] && wipe_data="true"
+        if [ "$opt2" = "--wipe-data" ]; then wipe_data="true"; fi
     fi
     valid_id "$app_id" || die_json 1 "无效 app_id"
     [ "$app_id" != "appstore.hub" ] || die_json 1 "不可卸载商店主程序，请使用 appstore-ctl.sh disable"
@@ -2561,18 +2662,53 @@ write_job_json() {
 }
 
 cmd_jobs_json() {
-    ensure_dirs
+    ensure_dirs fast
     local now_ep
     now_ep="$(date +%s)"
     local jobs='[]'
     for jf in "$JOBS_DIR"/*.json; do
         [ -f "$jf" ] || continue
-        local is_done fin_ep
+        local jid_base is_done fin_ep
+        jid_base="$(basename "$jf" .json)"
         is_done="$(jq -r 'if .done == true then "true" else "false" end' "$jf" 2>/dev/null || echo "false")"
         fin_ep="$(jq -r '.finished_epoch // 0' "$jf" 2>/dev/null || echo 0)"
         if [ "$is_done" = "true" ] && [ "$fin_ep" -gt 0 ] && [ $((now_ep - fin_ep)) -gt 120 ]; then
-            rm -f "$jf"
+            rm -f "$jf" "$JOBS_DIR/${jid_base}.pid" "$JOBS_DIR/${jid_base}.req" 2>/dev/null || true
             continue
+        fi
+        # Auto-reap orphaned/crashed workers so jobs can NEVER get stuck at done:false forever
+        if [ "$is_done" != "true" ]; then
+            local pfile="$JOBS_DIR/${jid_base}.pid"
+            local is_dead=0
+            if [ -f "$pfile" ]; then
+                local wpid
+                wpid="$(cat "$pfile" 2>/dev/null | tr -dc '0-9' || true)"
+                if [ -z "$wpid" ] || ! kill -0 "$wpid" 2>/dev/null; then
+                    is_dead=1
+                fi
+            else
+                local mtime_s
+                mtime_s="$(stat -c '%Y' "$jf" 2>/dev/null || echo "$now_ep")"
+                if [ $((now_ep - mtime_s)) -gt 15 ]; then
+                    is_dead=1
+                fi
+            fi
+            if [ "$is_dead" -eq 1 ]; then
+                local tmp_reap="${jf}.reap.$$"
+                if jq --argjson fin "$now_ep" --arg upd "$(date -Iseconds)" '
+                    . + {
+                        phase: "error", phase_label: "已重置",
+                        done: true, ok: false, speed_bps: 0, speed_human: "0 B/s",
+                        message: "检测到残留的未完成下载任务，已自动重置，请重新点击安装",
+                        updated_at: $upd, finished_epoch: $fin
+                    }
+                ' "$jf" > "$tmp_reap" 2>/dev/null; then
+                    mv -f "$tmp_reap" "$jf"
+                else
+                    rm -f "$tmp_reap" "$jf" 2>/dev/null || true
+                fi
+                rm -f "$pfile" "$JOBS_DIR/${jid_base}.req" "$CACHE_DIR/pkgs/.${jid_base}.part" 2>/dev/null || true
+            fi
         fi
         local item
         item="$(cat "$jf" 2>/dev/null || true)"
@@ -2581,6 +2717,52 @@ cmd_jobs_json() {
     done
     jobs="$(echo "$jobs" | jq 'sort_by(.started_at) | reverse')"
     jq -n --argjson jobs "$jobs" '{ok:true, jobs:$jobs}'
+}
+
+cmd_job_cancel() {
+    ensure_dirs fast
+    local req="${1:-}"
+    local jid="" app_id=""
+    if [ -n "$req" ] && [ -f "$req" ]; then
+        jid="$(jq -r '.job_id // ""' "$req" 2>/dev/null || true)"
+        app_id="$(jq -r '.app_id // ""' "$req" 2>/dev/null || true)"
+    fi
+    local now_ep
+    now_ep="$(date +%s)"
+    local cancelled=0
+    local jf
+    for jf in "$JOBS_DIR"/*.json; do
+        [ -f "$jf" ] || continue
+        local bjid jaid
+        bjid="$(basename "$jf" .json)"
+        jaid="$(jq -r '.app_id // ""' "$jf" 2>/dev/null || true)"
+        if [ -n "$jid" ] && [ "$bjid" != "$jid" ]; then continue; fi
+        if [ -z "$jid" ] && [ -n "$app_id" ] && [ "$jaid" != "$app_id" ]; then continue; fi
+        local pfile="$JOBS_DIR/${bjid}.pid"
+        if [ -f "$pfile" ]; then
+            local wpid
+            wpid="$(cat "$pfile" 2>/dev/null | tr -dc '0-9' || true)"
+            if [ -n "$wpid" ] && kill -0 "$wpid" 2>/dev/null; then
+                pkill -TERM -P "$wpid" 2>/dev/null || true
+                kill -TERM "$wpid" 2>/dev/null || true
+                sleep 0.1
+                pkill -KILL -P "$wpid" 2>/dev/null || true
+                kill -KILL "$wpid" 2>/dev/null || true
+            fi
+            rm -f "$pfile" 2>/dev/null || true
+        fi
+        rm -f "$JOBS_DIR/${bjid}.req" "$CACHE_DIR/pkgs/.${bjid}.part" 2>/dev/null || true
+        local tmp_c="${jf}.cancel.$$"
+        if jq --argjson fin "$now_ep" --arg upd "$(date -Iseconds)" '
+            . + {phase:"error", phase_label:"已取消", done:true, ok:false, speed_bps:0, speed_human:"0 B/s", message:"已取消下载任务，可随时重试", updated_at:$upd, finished_epoch:$fin}
+        ' "$jf" > "$tmp_c" 2>/dev/null; then
+            mv -f "$tmp_c" "$jf"
+        else
+            rm -f "$tmp_c" "$jf" 2>/dev/null || true
+        fi
+        cancelled=$((cancelled + 1))
+    done
+    jq -n --argjson c "$cancelled" '{ok:true, cancelled:$c, message:"已取消下载任务，可重新点击安装"}'
 }
 
 cmd_job_start_install() {
@@ -2705,8 +2887,11 @@ cmd_job_worker_install() {
     ensure_dirs
     local jid="${1:-}"
     local spec="$JOBS_DIR/${jid}.req"
+    local pfile="$JOBS_DIR/${jid}.pid"
     [ -f "$spec" ] || exit 1
+    echo "$$" > "$pfile"
 
+    local JOB_TERMINAL_WRITTEN=0
     local entry perm_override rate_limit started_at
     entry="$(jq -c '.entry' "$spec")"
     perm_override="$(jq -r '.perm_override // ""' "$spec")"
@@ -2723,6 +2908,16 @@ cmd_job_worker_install() {
     strust="$(echo "$entry" | jq -r '.trust_level // "unverified"')"
     total_sz="$(echo "$entry" | jq -r '.size_bytes // 0')"
 
+    local part_file="$CACHE_DIR/pkgs/.${jid}.part"
+    job_worker_cleanup_trap() {
+        set +e
+        if [ "$JOB_TERMINAL_WRITTEN" -ne 1 ]; then
+            write_job_json "$jid" "$app_id" "$sid" "$pver" "error" "下载中断" 0 0 "${total_sz:-0}" 0 true false "后台下载异常中断，请点击重试" "$started_at" "$(date +%s)" 2>/dev/null || true
+        fi
+        rm -f "$pfile" "$spec" "$part_file" 2>/dev/null || true
+    }
+    trap job_worker_cleanup_trap EXIT
+
     if [ -z "$perm_override" ] && [ "$strust" = "unverified" ]; then
         perm_override="L1"
     fi
@@ -2737,7 +2932,6 @@ cmd_job_worker_install() {
     fi
 
     local pkg_file="$CACHE_DIR/pkgs/${app_id}-${pver}.tpkg.tar.gz"
-    local part_file="$CACHE_DIR/pkgs/.${jid}.part"
     local pkg_bn
     pkg_bn="$(basename "$purl")"
     local builtin_pkg="$REL_DIR/builtin/pkgs/${pkg_bn}"
@@ -2757,13 +2951,15 @@ cmd_job_worker_install() {
         local fp="${purl#file://}"
         if [ -f "$fp" ]; then
             cp -f "$fp" "$part_file"
-            cur_bytes="$(wc -c < "$part_file" 2>/dev/null || echo 0)"
-            [ "${total_sz:-0}" -gt 0 ] || total_sz="$cur_bytes"
+            cur_bytes="$(wc -c < "$part_file" 2>/dev/null | tr -d ' \r\n' || echo 0)"
+            if [ "${total_sz:-0}" -le 0 ]; then total_sz="$cur_bytes"; fi
             write_job_json "$jid" "$app_id" "$sid" "$pver" "downloading" "本地镜像读取完成" 88 "$cur_bytes" "$total_sz" "$cur_bytes" false null "本地包读取完成" "$started_at" 0
             dl_ok=1
         fi
     else
-        local curl_args=(-fsSL --connect-timeout 5 --max-time 600 --max-filesize 268435456 -H "$(plaidbox_client_hdr)" -o "$part_file")
+        local chdr
+        chdr="$(plaidbox_client_hdr)"
+        local curl_args=(-fsSL --connect-timeout 10 --max-time 600 --retry 1 --max-filesize 268435456 -H "$chdr" -o "$part_file")
         if [ -n "$rate_limit" ]; then
             curl_args+=(--limit-rate "$rate_limit")
         fi
@@ -2771,10 +2967,13 @@ cmd_job_worker_install() {
         local cpid=$!
         local tick=0
         while kill -0 "$cpid" 2>/dev/null; do
-            sleep 0.2
+            sleep 0.25
             tick=$((tick + 1))
             cur_bytes=0
-            [ -f "$part_file" ] && cur_bytes="$(wc -c < "$part_file" 2>/dev/null || echo 0)"
+            if [ -f "$part_file" ]; then
+                cur_bytes="$(wc -c < "$part_file" 2>/dev/null | tr -d ' \r\n' || echo 0)"
+                if [ -z "$cur_bytes" ]; then cur_bytes=0; fi
+            fi
             cur_ms="$(now_uptime_ms)"
             dt_ms=$((cur_ms - prev_ms))
             dbytes=$((cur_bytes - prev_bytes))
@@ -2784,15 +2983,15 @@ cmd_job_worker_install() {
                 prev_bytes="$cur_bytes"
             elif [ "$cur_bytes" -gt 0 ]; then
                 local tot_ms=$((cur_ms - start_ms))
-                [ "$tot_ms" -gt 0 ] && spd=$((cur_bytes * 1000 / tot_ms))
+                if [ "$tot_ms" -gt 0 ]; then spd=$((cur_bytes * 1000 / tot_ms)); fi
             fi
             if [ "${total_sz:-0}" -gt 0 ]; then
                 pct=$((2 + (cur_bytes * 86 / total_sz)))
-                [ "$pct" -lt 2 ] && pct=2
-                [ "$pct" -gt 88 ] && pct=88
+                if [ "$pct" -lt 2 ]; then pct=2; fi
+                if [ "$pct" -gt 88 ]; then pct=88; fi
             else
                 pct=$((10 + tick * 3))
-                [ "$pct" -gt 82 ] && pct=82
+                if [ "$pct" -gt 82 ]; then pct=82; fi
             fi
             write_job_json "$jid" "$app_id" "$sid" "$pver" "downloading" "正在下载" "$pct" "$cur_bytes" "${total_sz:-0}" "$spd" false null "正在下载安装包..." "$started_at" 0
         done
@@ -2806,34 +3005,44 @@ cmd_job_worker_install() {
         if [ -f "$local_repo_pkg" ]; then
             cp -f "$local_repo_pkg" "$part_file"
             dl_ok=1
-            write_job_json "$jid" "$app_id" "$sid" "$pver" "downloading" "切换离线镜像包" 88 "$(wc -c < "$part_file" 2>/dev/null || echo 0)" "${total_sz:-0}" 0 false null "网络不可达，已切换本地验签镜像包" "$started_at" 0
+            write_job_json "$jid" "$app_id" "$sid" "$pver" "downloading" "切换离线镜像包" 88 "$(wc -c < "$part_file" 2>/dev/null | tr -d ' \r\n' || echo 0)" "${total_sz:-0}" 0 false null "网络不可达，已切换本地验签镜像包" "$started_at" 0
         elif [ -f "$builtin_pkg" ] && [ "$sid" = "official" ]; then
             cp -f "$builtin_pkg" "$part_file"
             dl_ok=1
-            write_job_json "$jid" "$app_id" "$sid" "$pver" "downloading" "切换离线内置包" 88 "$(wc -c < "$part_file" 2>/dev/null || echo 0)" "${total_sz:-0}" 0 false null "网络不可达，已切换官方内置离线包" "$started_at" 0
+            write_job_json "$jid" "$app_id" "$sid" "$pver" "downloading" "切换离线内置包" 88 "$(wc -c < "$part_file" 2>/dev/null | tr -d ' \r\n' || echo 0)" "${total_sz:-0}" 0 false null "网络不可达，已切换官方内置离线包" "$started_at" 0
         else
             rm -f "$spec"
+            JOB_TERMINAL_WRITTEN=1
             write_job_json "$jid" "$app_id" "$sid" "$pver" "error" "下载失败" 0 0 "${total_sz:-0}" 0 true false "下载安装包失败: $purl" "$started_at" "$(date +%s)"
             exit 1
         fi
     fi
 
     mv -f "$part_file" "$pkg_file"
-    cur_bytes="$(wc -c < "$pkg_file" 2>/dev/null || echo 0)"
-    [ "${total_sz:-0}" -gt 0 ] || total_sz="$cur_bytes"
+    cur_bytes="$(wc -c < "$pkg_file" 2>/dev/null | tr -d ' \r\n' || echo 0)"
+    if [ "${total_sz:-0}" -le 0 ]; then total_sz="$cur_bytes"; fi
     local end_ms tot_ms
     end_ms="$(now_uptime_ms)"
     tot_ms=$((end_ms - start_ms))
-    [ "$tot_ms" -gt 0 ] && spd=$((cur_bytes * 1000 / tot_ms))
+    if [ "$tot_ms" -gt 0 ]; then spd=$((cur_bytes * 1000 / tot_ms)); fi
 
     write_job_json "$jid" "$app_id" "$sid" "$pver" "verifying" "SHA-256 校验中" 92 "$cur_bytes" "$total_sz" "$spd" false null "正在校验 SHA-256 签名完整性..." "$started_at" 0
 
     local got_sha
     got_sha="$(sha256sum "$pkg_file" | awk '{print $1}')"
     if [ -n "$exp_sha" ] && [ "$got_sha" != "$exp_sha" ]; then
-        rm -f "$pkg_file" "$spec"
-        write_job_json "$jid" "$app_id" "$sid" "$pver" "error" "校验失败" 92 "$cur_bytes" "$total_sz" 0 true false "安装包 SHA-256 校验失败 (疑似被篡改)" "$started_at" "$(date +%s)"
-        exit 1
+        # Auto-heal stale local index cache: resync signed source once before declaring tamper
+        if sync_one_source "$sid" >/dev/null 2>&1 && [ -s "$CACHE_DIR/repos/$sid/index.json" ]; then
+            local fresh_sha
+            fresh_sha="$(jq -r --arg id "$app_id" --arg v "$pver" '.packages[] | select(.app_id == $id and .version == $v) | .sha256 // ""' "$CACHE_DIR/repos/$sid/index.json" 2>/dev/null | head -n 1 || true)"
+            if [ -n "$fresh_sha" ]; then exp_sha="$fresh_sha"; fi
+        fi
+        if [ "$got_sha" != "$exp_sha" ]; then
+            rm -f "$pkg_file" "$spec"
+            JOB_TERMINAL_WRITTEN=1
+            write_job_json "$jid" "$app_id" "$sid" "$pver" "error" "校验失败" 92 "$cur_bytes" "$total_sz" 0 true false "安装包 SHA-256 校验失败（已重新同步软件源核验仍不匹配，疑似被篡改）" "$started_at" "$(date +%s)"
+            exit 1
+        fi
     fi
 
     write_job_json "$jid" "$app_id" "$sid" "$pver" "installing" "解压并挂载应用" 96 "$cur_bytes" "$total_sz" "$spd" false null "正在解压并挂载应用到车机..." "$started_at" 0
@@ -2842,6 +3051,7 @@ cmd_job_worker_install() {
     tmpd="$(mktemp -d /run/appstore/unpack.XXXXXX)"
     if ! tar -xzf "$pkg_file" -C "$tmpd" 2>/dev/null; then
         rm -rf "$tmpd" "$spec"
+        JOB_TERMINAL_WRITTEN=1
         write_job_json "$jid" "$app_id" "$sid" "$pver" "error" "解压失败" 96 "$cur_bytes" "$total_sz" 0 true false "安装包 tar.gz 解压失败" "$started_at" "$(date +%s)"
         exit 1
     fi
@@ -2849,6 +3059,7 @@ cmd_job_worker_install() {
     top="$(find "$tmpd" -mindepth 1 -maxdepth 1 -type d | head -n 1 || true)"
     if [ -z "$top" ] || [ "$(basename "$top")" != "$app_id" ]; then
         rm -rf "$tmpd" "$spec"
+        JOB_TERMINAL_WRITTEN=1
         write_job_json "$jid" "$app_id" "$sid" "$pver" "error" "包结构无效" 96 "$cur_bytes" "$total_sz" 0 true false "安装包顶层目录名必须为 ${app_id}" "$started_at" "$(date +%s)"
         exit 1
     fi
@@ -2857,6 +3068,7 @@ cmd_job_worker_install() {
     inst_out="$(install_extracted_pkg "$top" "$app_id" "$sid" "$pub_fp" "$perm_override" 2>&1)" || inst_rc=$?
     rm -rf "$tmpd" "$spec"
 
+    JOB_TERMINAL_WRITTEN=1
     if [ "$inst_rc" -eq 0 ]; then
         auto_trim_pkg_cache "$app_id"
         local ok_msg
@@ -2865,7 +3077,7 @@ cmd_job_worker_install() {
     else
         local err_msg
         err_msg="$(echo "$inst_out" | jq -r '.message // empty' 2>/dev/null || echo "$inst_out")"
-        [ -n "$err_msg" ] || err_msg="安装过程返回错误 (rc=$inst_rc)"
+        if [ -z "$err_msg" ]; then err_msg="安装过程返回错误 (rc=$inst_rc)"; fi
         write_job_json "$jid" "$app_id" "$sid" "$pver" "error" "安装失败" 96 "$cur_bytes" "$total_sz" 0 true false "$err_msg" "$started_at" "$(date +%s)"
     fi
 }
@@ -2889,12 +3101,12 @@ list_app_data_dirs() {
 
 is_stock_webapp_id() {
     local id="$1"
-    [ "$id" = "appstore.hub" ] && return 0
+    if [ "$id" = "appstore.hub" ]; then return 0; fi
     if [ -d "$RUN_DIR/stock/web-apps" ]; then
-        [ -d "$RUN_DIR/stock/web-apps/$id" ] && return 0
+        if [ -d "$RUN_DIR/stock/web-apps/$id" ]; then return 0; fi
         return 1
     fi
-    [ -d "/usr/tesla/UI/assets/web-apps/$id" ] && return 0
+    if [ -d "/usr/tesla/UI/assets/web-apps/$id" ]; then return 0; fi
     return 1
 }
 
@@ -2919,7 +3131,7 @@ auto_trim_pkg_cache() {
             [ -f "$f" ] || continue
             rm -f "$f" 2>/dev/null || true
             cur_kb="$(du -sk "$CACHE_DIR/pkgs" 2>/dev/null | awk '{print $1}' || echo 0)"
-            [ "${cur_kb:-0}" -le 16384 ] && break
+            if [ "${cur_kb:-0}" -le 16384 ]; then break; fi
         done < <(ls -1tr "$CACHE_DIR/pkgs"/*.tpkg.tar.gz 2>/dev/null || true)
     fi
 }
@@ -2930,7 +3142,7 @@ app_has_companion_service() {
 }
 
 cmd_storage_json() {
-    ensure_dirs
+    ensure_dirs fast
     local df_line total_mb=0 used_mb=0 free_mb=0 used_pct=0
     df_line="$(df -Pm /opt/games/usr 2>/dev/null | awk 'NR==2 {print $2, $3, $4, $5}' || true)"
     if [ -n "$df_line" ]; then
@@ -2943,8 +3155,8 @@ cmd_storage_json() {
     [[ "$used_pct" =~ ^[0-9]+$ ]] || used_pct=0
 
     local pkg_cache_kb=0 staging_kb=0
-    [ -d "$CACHE_DIR/pkgs" ] && pkg_cache_kb="$(du -sk "$CACHE_DIR/pkgs" 2>/dev/null | awk '{print $1}' || echo 0)"
-    [ -d "$STORE_DIR/staging" ] && staging_kb="$(du -sk "$STORE_DIR/staging" 2>/dev/null | awk '{print $1}' || echo 0)"
+    if [ -d "$CACHE_DIR/pkgs" ]; then pkg_cache_kb="$(du -sk "$CACHE_DIR/pkgs" 2>/dev/null | awk '{print $1}' || echo 0)"; fi
+    if [ -d "$STORE_DIR/staging" ]; then staging_kb="$(du -sk "$STORE_DIR/staging" 2>/dev/null | awk '{print $1}' || echo 0)"; fi
     local cache_total_kb=$(( ${pkg_cache_kb:-0} + ${staging_kb:-0} ))
 
     local prev_ver
@@ -2955,8 +3167,8 @@ cmd_storage_json() {
             [ -d "$rd" ] || continue
             local rver
             rver="$(basename "$rd")"
-            [ "$rver" = "$CUR_VER" ] && continue
-            [ -n "$prev_ver" ] && [ "$rver" = "$prev_ver" ] && continue
+            if [ "$rver" = "$CUR_VER" ]; then continue; fi
+            if [ -n "$prev_ver" ] && [ "$rver" = "$prev_ver" ]; then continue; fi
             local rkb
             rkb="$(du -sk "$rd" 2>/dev/null | awk '{print $1}' || echo 0)"
             old_rel_kb=$((old_rel_kb + ${rkb:-0}))
@@ -3061,8 +3273,8 @@ cmd_storage_gc() {
             [ -d "$rd" ] || continue
             local rver
             rver="$(basename "$rd")"
-            [ "$rver" = "$CUR_VER" ] && continue
-            [ -n "$prev_ver" ] && [ "$rver" = "$prev_ver" ] && continue
+            if [ "$rver" = "$CUR_VER" ]; then continue; fi
+            if [ -n "$prev_ver" ] && [ "$rver" = "$prev_ver" ]; then continue; fi
             local rkb
             rkb="$(du -sk "$rd" 2>/dev/null | awk '{print $1}' || echo 0)"
             rm -rf "$rd" 2>/dev/null || true
@@ -3142,8 +3354,8 @@ cmd_app_logs() {
     lines="$(jq -r '.lines // 120' "$req" 2>/dev/null || echo 120)"
     valid_id "$app_id" || die_json 1 "无效 app_id: $app_id"
     [[ "$lines" =~ ^[0-9]+$ ]] || lines=120
-    [ "$lines" -lt 20 ] && lines=20
-    [ "$lines" -gt 400 ] && lines=400
+    if [ "$lines" -lt 20 ]; then lines=20; fi
+    if [ "$lines" -gt 400 ]; then lines=400; fi
 
     local rec ptype perm_lv
     rec="$(jq -c --arg id "$app_id" '.[$id] // {}' "$INSTALLED_FILE")"
@@ -4040,10 +4252,13 @@ cmd_reload_ui() {
 }
 
 cmd_status_json() {
-    ensure_dirs
+    ensure_dirs fast
     local gear park_ok cpu_model is_real_car free_mb daemon_pid daemon_up prev_ver lan_ip
     gear="$(get_gear_state)"
-    if cmd_check_park >/dev/null 2>&1; then park_ok="true"; else park_ok="false"; fi
+    case "$gear" in
+        P|Park|PARK|"<invalid>"|"") park_ok="true" ;;
+        *) park_ok="false" ;;
+    esac
     cpu_model="$(awk -F: '/model name/ {gsub(/^[ \t]+/, "", $2); print $2; exit}' /proc/cpuinfo 2>/dev/null || echo 'x86_64')"
     if [ -d /sys/class/backlight/amdgpu_bl0 ] || echo "$cpu_model" | grep -qi "Ryzen"; then
         is_real_car="true"
@@ -4199,6 +4414,7 @@ case "${1:-help}" in
     vehicle-profile)       detect_vehicle_profile ;;
     jobs-json)             cmd_jobs_json ;;
     job-start-install)     cmd_job_start_install "${2:-}" ;;
+    job-cancel)            cmd_job_cancel "${2:-}" ;;
     job-update-all)        cmd_job_update_all ;;
     job-worker-install)    cmd_job_worker_install "${2:-}" ;;
     app-logs)              cmd_app_logs "${2:-}" ;;

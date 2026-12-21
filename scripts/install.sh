@@ -1,5 +1,5 @@
 #!/bin/bash
-# PlaidBox Tesla INFOZ / MCU2 Unified Zero-Patch Installer & Post-Reboot Reactivator (v2.8.5)
+# PlaidBox Tesla INFOZ / MCU2 Unified Zero-Patch Installer & Post-Reboot Reactivator (v2.8.6)
 # Same single command handles:
 #   - Not installed yet      -> Full signed online install
 #   - Installed & rebooted   -> Instant zero-download reactivation (~3s)
@@ -221,7 +221,7 @@ trap 'plaidbox_on_err $LINENO' ERR
 main() {
     local BASE_URL="${PLAIDBOX_SERVER_URL:-https://plaidbox.lolis.in}"
     local STORE_DIR="${APPSTORE_DIR:-/opt/games/usr/appstore}"
-    local TARGET_VER="2.8.5"
+    local TARGET_VER="2.8.6"
     local NO_RELOAD=0
     local FORCE_RELOAD=0
     local FORCE_REINSTALL=0
@@ -249,7 +249,7 @@ main() {
     done
 
     echo "============================================================"
-    echo "  PlaidBox 车机零补丁应用商店 · 安装/重激活二合一 (v2.8.5)"
+    echo "  PlaidBox 车机零补丁应用商店 · 安装/重激活二合一 (v2.8.6)"
     echo "  Server: $BASE_URL | Popup: $PLAIDBOX_POPUP_ACTIVE"
     echo "============================================================"
 
@@ -326,8 +326,8 @@ main() {
             run_ctl_enable "$ENABLE_ARG"
             tesla_popup_send "[2/3] ✓ 内存挂载、守护进程、顶栏服务与已装应用已恢复" "#34d399"
 
-            echo "==> 同步远端官方源与极客源..."
-            /bin/bash "$STORE_DIR/bin/appstore-ctl.sh" sync-sources >/dev/null 2>&1 || true
+            echo "==> 后台异步同步远端官方源与极客源（不阻塞桌面刷新）..."
+            ( exec </dev/null >/var/log/appstore-sync.log 2>&1; nohup /bin/bash "$STORE_DIR/bin/appstore-ctl.sh" sync-sources & ) || true
 
             local RELOADED=0
             local OLD_QTCAR_PID=""
@@ -388,9 +388,9 @@ main() {
     # ============================================================
     # MODE C: Fresh Install or Version Upgrade
     # ============================================================
-    local MODE_TITLE="全新在线安装 PlaidBox (v2.8.5)"
+    local MODE_TITLE="全新在线安装 PlaidBox (v2.8.6)"
     if [ "$HAS_INSTALL" -eq 1 ]; then
-        MODE_TITLE="在线平滑升级 PlaidBox (v$LOCAL_VER → v2.8.5)"
+        MODE_TITLE="在线平滑升级 PlaidBox (v$LOCAL_VER → v2.8.6)"
     fi
     echo "==> [$MODE_TITLE]"
     tesla_popup_send "$MODE_TITLE" "#60a5fa"
@@ -417,14 +417,14 @@ MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEASa/OVDEZJuKYEFm+2A810yCRafu
 -----END PUBLIC KEY-----
 __PLAIDBOX_PUB_EOF__
 
-    local BUNDLE_URL="$BASE_URL/official-v2/installer/plaidbox-infoz-cn-v2.8.5.tar.gz"
-    local SIG_URL="$BASE_URL/official-v2/installer/plaidbox-infoz-cn-v2.8.5.tar.gz.sig"
+    local BUNDLE_URL="$BASE_URL/official-v2/installer/plaidbox-infoz-cn-v2.8.6.tar.gz"
+    local SIG_URL="$BASE_URL/official-v2/installer/plaidbox-infoz-cn-v2.8.6.tar.gz.sig"
     local BUNDLE_TGZ="$TMP_DIR/bundle.tar.gz"
     local SIG_B64="$TMP_DIR/bundle.tar.gz.sig"
     local SIG_BIN="$TMP_DIR/bundle.sig"
 
     echo "==> [1/5] 下载官方签名安装包..."
-    tesla_popup_send "[1/5] 正在从官方服务器拉取签名安装包 (v2.8.5)..." "#e2e8f0"
+    tesla_popup_send "[1/5] 正在从官方服务器拉取签名安装包 (v2.8.6)..." "#e2e8f0"
     curl -fSL --connect-timeout 15 --retry 2 -o "$BUNDLE_TGZ" "$BUNDLE_URL"
     curl -fsSL --connect-timeout 15 --retry 2 -o "$SIG_B64" "$SIG_URL"
     local KB_SIZE
@@ -487,15 +487,15 @@ __PLAIDBOX_PUB_EOF__
     chmod 755 "$STORE_DIR/releases/"*/bin/* 2>/dev/null || true
 
     local INST_VER
-    INST_VER="$(cat "$STORE_DIR/current_version" 2>/dev/null | tr -d ' \r\n' || echo 'v2.8.5')"
+    INST_VER="$(cat "$STORE_DIR/current_version" 2>/dev/null | tr -d ' \r\n' || echo 'v2.8.6')"
     tesla_popup_send "[3/5] ✓ 持久化组件部署完成 (v$INST_VER)" "#34d399"
 
     echo "==> [4/5] 激活零补丁内存挂载与守护进程 (v$INST_VER)..."
     run_ctl_enable "$ENABLE_ARG"
     tesla_popup_send "[4/5] ✓ 零补丁内存挂载与后台守护进程已启动" "#34d399"
 
-    echo "==> [5/5] 同步远端官方源与极客源..."
-    /bin/bash "$STORE_DIR/bin/appstore-ctl.sh" sync-sources >/dev/null 2>&1 || true
+    echo "==> [5/5] 后台异步同步远端官方源与极客源（不阻塞桌面刷新）..."
+    ( exec </dev/null >/var/log/appstore-sync.log 2>&1; nohup /bin/bash "$STORE_DIR/bin/appstore-ctl.sh" sync-sources & ) || true
 
     local RELOADED=0
     local OLD_QTCAR_PID=""

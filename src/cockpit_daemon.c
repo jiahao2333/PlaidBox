@@ -42,12 +42,14 @@
 #include <unistd.h>
 
 #ifndef COCKPIT_VERSION
-#define COCKPIT_VERSION "2.0.0"
+#define COCKPIT_VERSION "2.0.3"
 #endif
 
 #define COCKPIT_PORT     49520
-#define NETNS_INET       "/var/run/netns/chromium"
-#define NETNS_NOINET     "/var/run/netns/chromium-nointernet"
+#define NETNS_INET        "/var/run/netns/chromium"
+#define NETNS_NOINET      "/var/run/netns/chromium-nointernet"
+#define NETNS_CARD_INET   "/var/run/netns/chromium-card"
+#define NETNS_CARD_NOINET "/var/run/netns/chromium-card-nointernet"
 #define INSTALLED_JSON   "/opt/games/usr/appstore/state/installed.json"
 #define CTL_SCRIPT       "/opt/games/usr/appstore/bin/appstore-ctl.sh"
 #define SVC_RUN_DIR      "/run/appstore/services/root.cockpit"
@@ -1963,7 +1965,7 @@ int main(int argc, char **argv) {
 
     for (int i = 0; i < MAX_PTYS; i++) g_ptys[i].master_fd = -1;
 
-    int lfds[3] = { -1, -1, -1 };
+    int lfds[5] = { -1, -1, -1, -1, -1 };
     int lcnt = 0;
     int hfd = create_loopback_listener(COCKPIT_PORT);
     if (hfd >= 0) lfds[lcnt++] = hfd;
@@ -1971,6 +1973,10 @@ int main(int argc, char **argv) {
     if (cfd1 >= 0) lfds[lcnt++] = cfd1;
     int cfd2 = create_listener_in_netns(NETNS_NOINET, COCKPIT_PORT);
     if (cfd2 >= 0) lfds[lcnt++] = cfd2;
+    int cfd3 = create_listener_in_netns(NETNS_CARD_INET, COCKPIT_PORT);
+    if (cfd3 >= 0) lfds[lcnt++] = cfd3;
+    int cfd4 = create_listener_in_netns(NETNS_CARD_NOINET, COCKPIT_PORT);
+    if (cfd4 >= 0) lfds[lcnt++] = cfd4;
 
     if (lcnt == 0) {
         fprintf(stderr, "[cockpit-d] FATAL: failed to bind 127.0.0.1:%d in any netns\n", COCKPIT_PORT);
@@ -1985,8 +1991,8 @@ int main(int argc, char **argv) {
     fflush(stderr);
 
     while (g_running) {
-        struct pollfd pfds[3 + MAX_PTYS];
-        int pty_map[3 + MAX_PTYS];
+        struct pollfd pfds[5 + MAX_PTYS];
+        int pty_map[5 + MAX_PTYS];
         int nfds = 0;
 
         for (int i = 0; i < lcnt; i++) {

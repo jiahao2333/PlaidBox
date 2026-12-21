@@ -16,7 +16,7 @@
     "subtitle_off": "后台 PTY 与文件服务已暂停（0 占用）",
     "default_enabled": true
   },
-  "version": "2.0.2",
+  "version": "2.0.3",
   "glyph": "RO",
   "color": "linear-gradient(135deg,#dc2626,#ea580c)",
   "permission_level": "L4",
@@ -35,7 +35,7 @@
     "allowed_domains": [],
     "cgroup_memory_mb": 512
   },
-  "changelog": "v2.0.2 适配实车 XPin dm-verity 执行策略防护，未放行非 verity 二进制时优雅降级不循环报错",
+  "changelog": "v2.0.3 新增纯原厂 dm-verity 后端守护 (socat+bash+真PTY)，在实车 XPin 强制模式下完整恢复 :49520 读写文件管理、Sentry 视频流与持久多标签真终端，并兼容 chromium-card 浮窗命名空间",
   "compatibility": {
     "platforms": [
       "infoz"

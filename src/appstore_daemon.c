@@ -41,7 +41,7 @@
 #include <unistd.h>
 
 #ifndef APPSTORE_VERSION
-#define APPSTORE_VERSION "2.8.5"
+#define APPSTORE_VERSION "2.8.6"
 #endif
 
 #define APPSTORE_PORT 49509
@@ -49,6 +49,8 @@
 #define CTL_SCRIPT "/opt/games/usr/appstore/bin/appstore-ctl.sh"
 #define NETNS_NOINET "/var/run/netns/chromium-nointernet"
 #define NETNS_INET "/var/run/netns/chromium"
+#define NETNS_CARD_NOINET "/var/run/netns/chromium-card-nointernet"
+#define NETNS_CARD_INET "/var/run/netns/chromium-card"
 #define PAIR_UPLOAD_PATH "/run/appstore/pair-upload.tpkg.tar.gz"
 #define MAX_REQ_BYTES 131072
 #define MAX_OUT_BYTES 524288
@@ -892,6 +894,7 @@ static void handle_api_client(int cfd) {
                 strcmp(route, "/api/v2/apps/remove") == 0 ||
                 strcmp(route, "/api/v2/apps/rollback") == 0 ||
                 strcmp(route, "/api/v2/jobs/install") == 0 ||
+                strcmp(route, "/api/v2/jobs/cancel") == 0 ||
                 strcmp(route, "/api/v2/jobs/update-all") == 0 ||
                 strcmp(route, "/api/v2/autostart/set") == 0 ||
                 strcmp(route, "/api/v2/statusbar/action") == 0 ||
@@ -915,6 +918,7 @@ static void handle_api_client(int cfd) {
         else if (strcmp(route, "/api/v2/apps/set-permission") == 0) subcmd = "app-set-permission";
         else if (strcmp(route, "/api/v2/apps/rollback") == 0) subcmd = "app-rollback";
         else if (strcmp(route, "/api/v2/jobs/install") == 0) subcmd = "job-start-install";
+        else if (strcmp(route, "/api/v2/jobs/cancel") == 0) subcmd = "job-cancel";
         else if (strcmp(route, "/api/v2/jobs/update-all") == 0) subcmd = "job-update-all";
         else if (strcmp(route, "/api/v2/autostart/set") == 0) subcmd = "autostart-set";
         else if (strcmp(route, "/api/v2/statusbar/action") == 0) subcmd = "statusbar-action";
@@ -1067,20 +1071,22 @@ int main(int argc, char **argv) {
         return 1;
     }
 
-    NetnsWatcher watchers[2] = {
+    NetnsWatcher watchers[4] = {
         { NETNS_NOINET, -1, 0, 0 },
-        { NETNS_INET, -1, 0, 0 }
+        { NETNS_INET, -1, 0, 0 },
+        { NETNS_CARD_NOINET, -1, 0, 0 },
+        { NETNS_CARD_INET, -1, 0, 0 }
     };
 
-    fprintf(stderr, "[appstore-daemon v%s] listening on host 127.0.0.1:%d (watching %s & %s)\n",
-            APPSTORE_VERSION, APPSTORE_PORT, NETNS_NOINET, NETNS_INET);
+    fprintf(stderr, "[appstore-daemon v%s] listening on host 127.0.0.1:%d (watching chromium & chromium-card netns)\n",
+            APPSTORE_VERSION, APPSTORE_PORT);
     fflush(stderr);
 
     time_t last_wd = 0, sb_next_retry = 0;
     int sb_streak = 0;
 
     while (g_running) {
-        for (int i = 0; i < 2; i++) refresh_netns_watcher(&watchers[i]);
+        for (int i = 0; i < 4; i++) refresh_netns_watcher(&watchers[i]);
 
         time_t now = time(NULL);
         if (g_pair_fd >= 0 && now >= g_pair_expiry) {
@@ -1115,8 +1121,8 @@ int main(int argc, char **argv) {
             }
         }
 
-        struct pollfd pfds[4];
-        int kinds[4]; /* 0 = api, 1 = pair */
+        struct pollfd pfds[6];
+        int kinds[6]; /* 0 = api, 1 = pair */
         int nfds = 0;
 
         pfds[nfds].fd = host_fd;
@@ -1124,7 +1130,7 @@ int main(int argc, char **argv) {
         pfds[nfds].revents = 0;
         kinds[nfds++] = 0;
 
-        for (int i = 0; i < 2; i++) {
+        for (int i = 0; i < 4; i++) {
             if (watchers[i].fd >= 0) {
                 pfds[nfds].fd = watchers[i].fd;
                 pfds[nfds].events = POLLIN;
@@ -1155,7 +1161,7 @@ int main(int argc, char **argv) {
     }
 
     close_pair_session();
-    for (int i = 0; i < 2; i++) {
+    for (int i = 0; i < 4; i++) {
         if (watchers[i].fd >= 0) close(watchers[i].fd);
     }
     close(host_fd);

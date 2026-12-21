@@ -44,6 +44,7 @@ jobs:
           for s in realcar-appstore/releases/*/bin/*.sh; do bash -n "$s"; done
           bash -n sdk-samples/root.cockpit/service/run
           bash -n sdk-samples/root.cockpit/backend/helper.sh
+          for s in sdk-samples/root.cockpit/bin/*.sh; do bash -n "$s"; done
           bash -n sdk-samples/tesla.toolbox/service/run
           bash -n sdk-samples/tesla.toolbox/backend/helper.sh
           bash -n sdk-samples/sys.hud/service/run

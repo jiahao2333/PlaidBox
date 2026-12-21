@@ -1,5 +1,5 @@
 #!/bin/bash
-# PlaidBox LAN-Drop Pairing Handler on :49510 (v2.8.5, Pure dm-verity Stock Binaries)
+# PlaidBox LAN-Drop Pairing Handler on :49510 (v2.8.6, Pure dm-verity Stock Binaries)
 # Invoked by socat TCP-LISTEN:49510,bind=0.0.0.0,reuseaddr,fork when pairing session is active.
 
 set -uo pipefail
@@ -65,7 +65,7 @@ send_http_file() {
     [ -n "$blen" ] || blen=0
     printf 'HTTP/1.1 %s %s\r\nContent-Type: %s\r\nContent-Length: %s\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type, X-Filename, X-Client-SHA256\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n' \
         "$code" "$text" "$ctype" "$blen"
-    [ "$blen" -gt 0 ] && /bin/cat "$bfile"
+    if [ "$blen" -gt 0 ]; then /bin/cat "$bfile"; fi
 }
 
 send_http_json() {
@@ -79,19 +79,19 @@ IFS=$' \t\r\n' read -r method raw_path proto || exit 0
 clen=0 xfname="upload.tpkg.tar.gz" xsha=""
 while IFS= read -r line; do
     line="${line%$'\r'}"
-    [ -z "$line" ] && break
+    if [ -z "$line" ]; then break; fi
     case "$line" in
         [Cc][Oo][Nn][Tt][Ee][Nn][Tt]-[Ll][Ee][Nn][Gg][Tt][Hh]:*)
             v="$(printf '%s' "${line#*:}" | tr -dc '0-9')"
-            [ -n "$v" ] && clen="$v"
+            if [ -n "$v" ]; then clen="$v"; fi
             ;;
         [Xx]-[Ff][Ii][Ll][Ee][Nn][Aa][Mm][Ee]:*)
             v="$(printf '%s' "${line#*:}" | sed 's/^[ \t]*//' | tr -c 'A-Za-z0-9._-' '_')"
-            [ -n "$v" ] && xfname="${v:0:120}"
+            if [ -n "$v" ]; then xfname="${v:0:120}"; fi
             ;;
         [Xx]-[Cc][Ll][Ii][Ee][Nn][Tt]-[Ss][Hh][Aa]256:*)
             v="$(printf '%s' "${line#*:}" | tr '[:upper:]' '[:lower:]' | tr -dc '0-9a-f')"
-            [ "${#v}" -eq 64 ] && xsha="$v"
+            if [ "${#v}" -eq 64 ]; then xsha="$v"; fi
             ;;
     esac
 done
@@ -167,8 +167,9 @@ if [ "$method" = "POST" ] && [ "$route" = "/pair/submit-source" ]; then
     rc=0
     /bin/bash "$CTL_SCRIPT" pair-stage-source "$TMP_REQ" "$peer_ip" "$xsha" >"$TMP_OUT" 2>&1 || rc=$?
     code="200"; text="OK"
-    [ "$rc" -eq 43 ] && { code="403"; text="Forbidden"; }
-    [ "$rc" -ne 0 ] && [ "$rc" -ne 43 ] && { code="400"; text="Bad Request"; }
+    if [ "$rc" -eq 43 ]; then code="403"; text="Forbidden"
+    elif [ "$rc" -ne 0 ]; then code="400"; text="Bad Request"
+    fi
     send_http_file "$code" "$text" "application/json" "$TMP_OUT"
     exit 0
 fi
@@ -190,8 +191,9 @@ if [ "$method" = "POST" ] && [ "$route" = "/pair/upload-pkg" ]; then
     rc=0
     /bin/bash "$CTL_SCRIPT" pair-stage-pkg "$PAIR_UPLOAD_PATH" "$xfname" "$peer_ip" "$xsha" >"$TMP_OUT" 2>&1 || rc=$?
     code="200"; text="OK"
-    [ "$rc" -eq 43 ] && { code="403"; text="Forbidden"; }
-    [ "$rc" -ne 0 ] && [ "$rc" -ne 43 ] && { code="400"; text="Bad Request"; }
+    if [ "$rc" -eq 43 ]; then code="403"; text="Forbidden"
+    elif [ "$rc" -ne 0 ]; then code="400"; text="Bad Request"
+    fi
     send_http_file "$code" "$text" "application/json" "$TMP_OUT"
     exit 0
 fi

@@ -58,8 +58,13 @@ case "${1:-}" in
             fi
         fi
         killall cockpit-d 2>/dev/null || true
-        rm -f "$SVC_DIR/cockpit.lock" "$SVC_DIR/heartbeat.json" "$SVC_DIR/cockpit-d"
-        echo "[root.cockpit] cleaned up cockpit-d and PTY sessions (${1})"
+        pkill -f 'cockpit-verity-daemon.sh' 2>/dev/null || true
+        pkill -f 'UNIX-LISTEN:/run/appstore/services/root.cockpit/cockpit.sock' 2>/dev/null || true
+        pkill -f 'UNIX-CONNECT:/run/appstore/services/root.cockpit/cockpit.sock' 2>/dev/null || true
+        pkill -f '/run/appstore/services/root.cockpit/ptys/' 2>/dev/null || true
+        rm -rf "$SVC_DIR/netns" "$SVC_DIR/ptys" 2>/dev/null || true
+        rm -f "$SVC_DIR/cockpit.lock" "$SVC_DIR/heartbeat.json" "$SVC_DIR/cockpit-d" "$SVC_DIR/cockpit.sock"
+        echo "[root.cockpit] cleaned up cockpit-d/verity-daemon and PTY sessions (${1})"
         ;;
     diagnostic-ping)
         echo "[helper] root.cockpit v2.0.0 uid=$(id -u) host=$(hostname) time=$(date -Iseconds)"
