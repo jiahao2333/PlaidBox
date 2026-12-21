@@ -14,6 +14,7 @@ server/runtime-*/
 dist/*.tar.gz
 dist/*.sha256
 sdk-samples/zerotier.one/bin/
+sdk-samples/tailscale.vpn/bin/
 repos/
 build-*/
 extracted/

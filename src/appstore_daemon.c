@@ -41,7 +41,7 @@
 #include <unistd.h>
 
 #ifndef APPSTORE_VERSION
-#define APPSTORE_VERSION "2.8.8"
+#define APPSTORE_VERSION "2.8.9"
 #endif
 
 #define APPSTORE_PORT 49509
@@ -852,6 +852,10 @@ static void handle_api_client(int cfd) {
         } else {
             send_http(cfd, 500, "Internal Server Error", "application/json", "{\"ok\":false,\"message\":\"tmpfile error\"}");
         }
+    } else if (strcmp(method, "GET") == 0 && strcmp(route, "/api/v2/bootstrap") == 0) {
+        char *argv[] = { "bash", CTL_SCRIPT, "bootstrap-json", NULL };
+        int rc = run_ctl(argv, out, MAX_OUT_BYTES);
+        send_ctl_json_resp(cfd, rc, out);
     } else if (strcmp(method, "GET") == 0 && (strcmp(route, "/api/v2/status") == 0 || strcmp(route, "/api/status") == 0)) {
         char *argv[] = { "bash", CTL_SCRIPT, "status-json", NULL };
         int rc = run_ctl(argv, out, MAX_OUT_BYTES);

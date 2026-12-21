@@ -556,7 +556,7 @@
     <header class="topbar">
       <div class="top-left">
         <span class="top-title">PlaidBox 应用商店</span>
-        <span class="ver-chip mono" id="verChip">v2.8.8</span>
+        <span class="ver-chip mono" id="verChip">v2.8.9</span>
         <span class="status-pill"><span class="dot" id="daemonDot"></span><span id="daemonTxt">连接中...</span></span>
         <span class="status-pill mono" id="profilePill" onclick="switchTab('dev')" style="cursor:pointer;" title="点击进入兼容模拟台与硬件画像">探测车机画像...</span>
       </div>
@@ -781,7 +781,7 @@ function updateHeaderFromStatus(st) {
     state.status = st;
     if (st.vehicle_profile) state.vehicleProfile = st.vehicle_profile;
     if (st.autostart) state.autostart = st.autostart;
-    document.getElementById('verChip').textContent = 'v' + (st.version || '2.8.8');
+    document.getElementById('verChip').textContent = 'v' + (st.version || '2.8.9');
     document.getElementById('daemonDot').className = 'dot ok';
     document.getElementById('daemonTxt').textContent = ':49509 · ' + (st.active_mounts ? st.active_mounts.length : 0) + ' 挂载';
     const vp = state.vehicleProfile;
@@ -812,7 +812,7 @@ function updateHeaderFromStatus(st) {
     return true;
   }
   state._failStreak = (state._failStreak || 0) + 1;
-  const knownVer = (state.status && state.status.version) || '2.8.8';
+  const knownVer = (state.status && state.status.version) || '2.8.9';
   document.getElementById('verChip').textContent = 'v' + knownVer;
   if (state._failStreak >= 2 || !state.wasOnline) {
     document.getElementById('daemonDot').className = 'dot err';
@@ -844,8 +844,39 @@ function surfaceBadge(surfs) {
   return '<span class="mini-pill">仅 Dock 应用</span>';
 }
 
+function applyBootstrapData(b) {
+  if (!b || !b.ok) return false;
+  if (Array.isArray(b.sources)) state.sources = b.sources;
+  const cat = b.catalog;
+  if (cat && cat.ok) {
+    state.apps = cat.apps || [];
+    state.hero = cat.hero || null;
+    state.installed = cat.installed || {};
+    if (!state.vehicleProfile && cat.vehicle_profile) state.vehicleProfile = cat.vehicle_profile;
+  }
+  if (Array.isArray(b.switches)) state.switches = b.switches;
+  if (b.statusbar && b.statusbar.ok) state.statusbar = b.statusbar;
+  if (b.storage && b.storage.ok) state.storage = b.storage;
+  ingestJobs(b.jobs || [], false);
+
+  updateHeaderFromStatus(b.status || { ok: false });
+  render();
+  resetHeroAutoplay();
+  if (state.drawerApp && document.getElementById('drawerBg').classList.contains('open')) {
+    const updated = state.apps.find(x => x.app_id === state.drawerApp.app_id && x.source_id === state.drawerApp.source_id);
+    if (updated) state.drawerApp = updated;
+    renderDrawer();
+  }
+  return true;
+}
+
 async function refreshAll() {
   try {
+    const boot = await apiFetch('/api/v2/bootstrap').catch(() => null);
+    if (boot && boot.ok && boot.catalog) {
+      applyBootstrapData(boot);
+      return;
+    }
     const [st, srcs, cat, jobsRes, swRes, sbRes, stgRes] = await Promise.all([
       apiFetch('/api/v2/status').catch(() => ({ ok: false })),
       apiFetch('/api/v2/sources').catch(() => ({ ok: false, sources: [] })),
@@ -855,26 +886,16 @@ async function refreshAll() {
       apiFetch('/api/v2/statusbar').catch(() => ({ ok: false, items: [] })),
       apiFetch('/api/v2/storage').catch(() => null)
     ]);
-    if (srcs && srcs.ok) state.sources = srcs.sources || [];
-    if (cat && cat.ok) {
-      state.apps = cat.apps || [];
-      state.hero = cat.hero || null;
-      state.installed = cat.installed || {};
-      if (!state.vehicleProfile && cat.vehicle_profile) state.vehicleProfile = cat.vehicle_profile;
-    }
-    if (swRes && swRes.ok) state.switches = swRes.switches || [];
-    if (sbRes && sbRes.ok) state.statusbar = sbRes;
-    if (stgRes && stgRes.ok) state.storage = stgRes;
-    ingestJobs((jobsRes && jobsRes.jobs) || [], false);
-
-    updateHeaderFromStatus(st);
-    render();
-    resetHeroAutoplay();
-    if (state.drawerApp && document.getElementById('drawerBg').classList.contains('open')) {
-      const updated = state.apps.find(x => x.app_id === state.drawerApp.app_id && x.source_id === state.drawerApp.source_id);
-      if (updated) state.drawerApp = updated;
-      renderDrawer();
-    }
+    applyBootstrapData({
+      ok: true,
+      status: st,
+      sources: (srcs && srcs.ok) ? (srcs.sources || []) : state.sources,
+      catalog: cat,
+      jobs: (jobsRes && jobsRes.jobs) || [],
+      switches: (swRes && swRes.ok) ? (swRes.switches || []) : state.switches,
+      statusbar: sbRes,
+      storage: stgRes
+    });
   } catch (e) {
     state._failStreak = (state._failStreak || 0) + 1;
     document.getElementById('daemonDot').className = 'dot err';
@@ -1935,10 +1956,14 @@ async function doRemove() {
 }
 
 async function syncAllSources() {
-  toast('正在通过宿主机代理同步并验签全部已启用软件源...');
+  toast('正在并发极速同步并验签全部已启用软件源...');
   const res = await apiFetch('/api/v2/sources/sync', { method: 'POST', headers: {'Content-Type':'application/json'}, body: '{}' });
   toast(res.message || '同步完成', 4000);
-  await refreshAll();
+  if (res && res.bootstrap && res.bootstrap.ok) {
+    applyBootstrapData(res.bootstrap);
+  } else {
+    await refreshAll();
+  }
 }
 
 async function reloadCarUI() {

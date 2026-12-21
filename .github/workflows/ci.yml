@@ -37,6 +37,7 @@ jobs:
         run: |
           python3 -m py_compile sdk/tesla_app_sdk.py scripts/build_release.py
           bash -n src/build_binaries.sh
+          bash -n scripts/build_tailscale_bin.sh
           bash -n scripts/install.sh
           bash -n realcar-appstore/bin/appstore-ctl.sh
           bash -n realcar-appstore/bin/plaidbox-boot-hook.sh
@@ -50,6 +51,8 @@ jobs:
           bash -n sdk-samples/sys.hud/backend/helper.sh
           bash -n sdk-samples/zerotier.one/service/run
           bash -n sdk-samples/zerotier.one/backend/helper.sh
+          bash -n sdk-samples/tailscale.vpn/service/run
+          bash -n sdk-samples/tailscale.vpn/backend/helper.sh
           python3 - <<'PY'
           import re, subprocess, tempfile, os
           for p in (
@@ -57,6 +60,7 @@ jobs:
               "sdk-samples/root.cockpit/http/index.html",
               "sdk-samples/tesla.toolbox/http/index.html",
               "sdk-samples/zerotier.one/http/index.html",
+              "sdk-samples/tailscale.vpn/http/index.html",
           ):
               txt = open(p, encoding="utf-8").read()
               for sc in re.findall(r"<script(?![^>]*src=)[^>]*>(.*?)</script>", txt, flags=re.S):
@@ -99,6 +103,18 @@ jobs:
               print(f"BINARY_AUDIT_PASS [{name}]: max_glibc=GLIBC_{max_v[0]}.{max_v[1]}, bad_isa=0")
           PY
 
+      - name: Set up Go 1.24 for Combined Multicall Tailscale Build
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.24'
+          cache: false
+
+      - name: Cache Combined Static Tailscale Binary (v1.82.5, x86-64-v1)
+        uses: actions/cache@v4
+        with:
+          path: /tmp/ts-ci-bin/tailscaled
+          key: tailscale-multicall-v1.82.5-amd64-v1
+
       - name: Smoke Test Developer SDK Pack & Static Signed Repo Build
         run: |
           TMP=$(mktemp -d)
@@ -107,12 +123,16 @@ jobs:
           install -D -m 755 "$TMP/zt-root/usr/sbin/zerotier-one" sdk-samples/zerotier.one/bin/zerotier-one
           strip --strip-unneeded sdk-samples/zerotier.one/bin/zerotier-one || true
           sdk-samples/zerotier.one/bin/zerotier-one -v
+          bash scripts/build_tailscale_bin.sh /tmp/ts-ci-bin/tailscaled
+          install -D -m 755 /tmp/ts-ci-bin/tailscaled sdk-samples/tailscale.vpn/bin/tailscaled
+          sdk-samples/tailscale.vpn/bin/tailscaled --version | head -n 2
           python3 sdk/tesla_app_sdk.py keygen -o "$TMP/keys" --name ci
           python3 sdk/tesla_app_sdk.py pack sdk-samples/root.cockpit -o "$TMP/pkgs" --sign-key "$TMP/keys/ci.key"
           python3 sdk/tesla_app_sdk.py pack sdk-samples/tesla.toolbox -o "$TMP/pkgs" --sign-key "$TMP/keys/ci.key"
           python3 sdk/tesla_app_sdk.py pack sdk-samples/sys.hud -o "$TMP/pkgs" --sign-key "$TMP/keys/ci.key"
           python3 sdk/tesla_app_sdk.py pack sdk-samples/zerotier.one -o "$TMP/pkgs" --sign-key "$TMP/keys/ci.key"
-          rm -rf sdk-samples/zerotier.one/bin
+          python3 sdk/tesla_app_sdk.py pack sdk-samples/tailscale.vpn -o "$TMP/pkgs" --sign-key "$TMP/keys/ci.key"
+          rm -rf sdk-samples/zerotier.one/bin sdk-samples/tailscale.vpn/bin
           python3 sdk/tesla_app_sdk.py repo-build "$TMP/pkgs" -o "$TMP/repo" \
             --repo-id ci-test --repo-name "CI Test Repo" --base-url "https://example.invalid/repo" \
             --sign-key "$TMP/keys/ci.key"

@@ -109,7 +109,7 @@ jq() {
 }
 
 STORE_DIR="${APPSTORE_DIR:-/opt/games/usr/appstore}"
-CUR_VER="$(cat "$STORE_DIR/current_version" 2>/dev/null | tr -d ' \r\n' || echo "2.8.8")"
+CUR_VER="$(cat "$STORE_DIR/current_version" 2>/dev/null | tr -d ' \r\n' || echo "2.8.9")"
 REL_DIR="$STORE_DIR/releases/$CUR_VER"
 RUN_DIR="/run/appstore"
 STATE_LOCK="$RUN_DIR/state.lock"
@@ -406,17 +406,31 @@ is_valid_icon_file() {
 mirror_repo_icons() {
     local dst="$RUN_DIR/merged-webapps/appstore.hub/http/repo-cache"
     mkdir -p "$dst"
-    rm -rf "$dst"/*
+    local d sid f bn
+    # Prune only removed source directories
+    for d in "$dst"/*; do
+        [ -d "$d" ] || continue
+        sid="$(basename "$d")"
+        if [ ! -d "$CACHE_DIR/icons/$sid" ]; then
+            rm -rf "$d" 2>/dev/null || true
+        fi
+    done
+    # Incremental copy: only copy missing or newer icon files
     if [ -d "$CACHE_DIR/icons" ]; then
-        for sd in "$CACHE_DIR/icons"/*; do
-            [ -d "$sd" ] || continue
-            local sid
-            sid="$(basename "$sd")"
+        for d in "$CACHE_DIR/icons"/*; do
+            [ -d "$d" ] || continue
+            sid="$(basename "$d")"
             mkdir -p "$dst/$sid"
-            cp -f "$sd"/* "$dst/$sid/" 2>/dev/null || true
+            for f in "$d"/*; do
+                [ -f "$f" ] || continue
+                bn="$(basename "$f")"
+                if [ ! -f "$dst/$sid/$bn" ] || [ "$f" -nt "$dst/$sid/$bn" ]; then
+                    cp -f "$f" "$dst/$sid/$bn" 2>/dev/null || true
+                    chmod 644 "$dst/$sid/$bn" 2>/dev/null || true
+                fi
+            done
         done
     fi
-    chmod -R a+rX "$dst" 2>/dev/null || true
 }
 
 plaidbox_client_hdr() {
@@ -434,7 +448,7 @@ plaidbox_client_hdr() {
             fwv="$(echo "$vp" | jq -r '.firmware_version // "unknown"' 2>/dev/null || echo unknown)"
         fi
     fi
-    printf 'X-PlaidBox-Client: PlaidBox/%s; platform=%s; model=%s; fw=%s' "${CUR_VER:-2.8.8}" "$plat" "$vmod" "$fwv"
+    printf 'X-PlaidBox-Client: PlaidBox/%s; platform=%s; model=%s; fw=%s' "${CUR_VER:-2.8.9}" "$plat" "$vmod" "$fwv"
 }
 
 fetch_url_to_file() {
@@ -450,8 +464,30 @@ fetch_url_to_file() {
     curl -fsSL --connect-timeout 6 --max-time 15 --retry 1 --retry-delay 1 --max-filesize "$max_sz" -H "$chdr" -o "$dst" "$url" 2>/dev/null
 }
 
+emit_source_patch() {
+    local patch_out="$1" sid="$2" ok_b="$3" ts="$4" st="$5" tr="${6:-}" fp="${7:-}" sm="${8:-}" rn="${9:-}"
+    if [ -n "$patch_out" ]; then
+        jq -n --arg id "$sid" --argjson ok "$ok_b" --arg ts "$ts" --arg st "$st" \
+              --arg tr "$tr" --arg fp "$fp" --arg sm "$sm" --arg rn "$rn" \
+            '{id:$id, ok:$ok, last_sync:$ts, last_status:$st, trust_level:$tr, pinned_pubkey_sha256:$fp, sync_mode:$sm, name_remote:$rn}' > "$patch_out"
+    else
+        local tmp="${SOURCES_FILE}.tmp.$$"
+        jq --arg id "$sid" --arg ts "$ts" --arg st "$st" --arg tr "$tr" --arg fp "$fp" --arg sm "$sm" --arg rn "$rn" '
+            .sources |= map(if .id == $id then . + {
+                last_sync: $ts,
+                last_status: $st
+            } + (if $tr != "" then {trust_level:$tr} else {} end)
+              + (if $fp != "" then {pinned_pubkey_sha256:$fp} else {} end)
+              + (if $sm != "" then {sync_mode:$sm} else {} end)
+              + (if (.name == "" or .name == .id) and ($rn != "") then {name:$rn} else {} end)
+            else . end)
+        ' "$SOURCES_FILE" > "$tmp" && mv -f "$tmp" "$SOURCES_FILE"
+    fi
+}
+
 sync_one_source() {
     local sid="$1"
+    local patch_out="${2:-}"
     local src_json
     src_json="$(jq -c --arg id "$sid" '.sources[] | select(.id == $id)' "$SOURCES_FILE")"
     [ -n "$src_json" ] || return 1
@@ -471,47 +507,98 @@ sync_one_source() {
     local idx_tmp="$tmpd/index.json"
     local sig_tmp="$tmpd/index.json.sig"
     local pub_tmp="$tmpd/pub.pem"
+    local hdr_tmp="$tmpd/hdr.txt"
+    local cached_idx="$CACHE_DIR/repos/$sid/index.json"
+    local cached_etag="$CACHE_DIR/repos/$sid/index.etag"
     local sync_mode="remote"
     local got_idx=0
+    local now_ts
+    now_ts="$(date -Iseconds)"
 
-    if [ "$url" != "builtin://official" ] && fetch_url_to_file "$url" "$idx_tmp" 5242880 "$client_hdr"; then
-        got_idx=1
-        fetch_url_to_file "${url}.sig" "$sig_tmp" 4096 "$client_hdr" || true
-    elif [ -s "$CACHE_DIR/repos/$sid/index.json" ]; then
-        # Preserve existing valid cached repo index on transient network timeout (never downgrade to stale builtin!)
-        rm -rf "$tmpd"
-        local tmp="${SOURCES_FILE}.tmp.$$"
-        jq --arg id "$sid" --arg ts "$(date -Iseconds)" '
-            .sources |= map(if .id == $id then . + {last_sync:$ts, last_status:"ok (使用已缓存源 · 远端暂不可达)"} else . end)
-        ' "$SOURCES_FILE" > "$tmp" && mv -f "$tmp" "$SOURCES_FILE"
-        return 0
-    elif [ "$sid" = "official" ] && [ -f "$REL_DIR/builtin/official-index.json" ]; then
-        cp -f "$REL_DIR/builtin/official-index.json" "$idx_tmp"
-        if [ -f "$REL_DIR/builtin/official-index.json.sig" ]; then cp -f "$REL_DIR/builtin/official-index.json.sig" "$sig_tmp"; fi
-        sync_mode="builtin-offline"
-        got_idx=1
-    elif [ -f "$STORE_DIR/local-repos/$sid/index.json" ]; then
-        cp -f "$STORE_DIR/local-repos/$sid/index.json" "$idx_tmp"
-        if [ -f "$STORE_DIR/local-repos/$sid/index.json.sig" ]; then cp -f "$STORE_DIR/local-repos/$sid/index.json.sig" "$sig_tmp"; fi
-        sync_mode="local-fallback"
-        got_idx=1
+    # Fast path: Conditional HTTP 304 Not Modified via ETag when cached index & etag exist
+    if [[ "$url" == http://* || "$url" == https://* ]] && [ -s "$cached_idx" ] && [ -s "$cached_etag" ]; then
+        local cur_etag hcode
+        cur_etag="$(cat "$cached_etag" 2>/dev/null | tr -d '\r\n' || true)"
+        if [ -n "$cur_etag" ]; then
+            hcode="$(curl -sSL --connect-timeout 5 --max-time 12 --max-filesize 5242880 \
+                -H "$client_hdr" -H "If-None-Match: $cur_etag" \
+                -D "$hdr_tmp" -w '%{http_code}' -o "$idx_tmp" "$url" 2>/dev/null || echo 000)"
+            if [ "$hcode" = "304" ]; then
+                # Check if any icon is missing; only fetch missing icons
+                local miss_rows aid iurl
+                miss_rows="$(jq -r '.packages | unique_by(.app_id)[] | "\(.app_id)|\(.icon_url // "")"' "$cached_idx" 2>/dev/null || true)"
+                mkdir -p "$CACHE_DIR/icons/$sid"
+                while IFS='|' read -r aid iurl; do
+                    [ -n "$aid" ] && [ -n "$iurl" ] || continue
+                    valid_id "$aid" || continue
+                    if ! is_valid_icon_file "$CACHE_DIR/icons/$sid/${aid}.png"; then
+                        local itmp="$tmpd/icon_${aid}"
+                        if fetch_url_to_file "$iurl" "$itmp" 262144 "$client_hdr" && is_valid_icon_file "$itmp"; then
+                            cp -f "$itmp" "$CACHE_DIR/icons/$sid/${aid}.png"
+                        fi
+                    fi
+                done <<< "$miss_rows"
+                rm -rf "$tmpd"
+                local st304="ok (未签名源 · 304 极速同步)"
+                if [ "$sid" = "official" ] || [ "$trust" = "official" ]; then
+                    st304="ok (官方 ECDSA 已验签 · 304 极速同步)"
+                elif [ "$trust" = "signed" ]; then
+                    st304="ok (TOFU 公钥已验签 · 304 极速同步)"
+                fi
+                emit_source_patch "$patch_out" "$sid" "true" "$now_ts" "$st304" "" "" "remote" ""
+                if [ -z "$patch_out" ]; then mirror_repo_icons; fi
+                return 0
+            elif [ "$hcode" = "200" ] && [ -s "$idx_tmp" ]; then
+                got_idx=1
+                fetch_url_to_file "${url}.sig" "$sig_tmp" 4096 "$client_hdr" || true
+            fi
+        fi
+    fi
+
+    # Cold/fallback fetch: reuse a single TLS/HTTP2 connection for index.json + index.json.sig
+    if [ "$got_idx" -ne 1 ]; then
+        if [[ "$url" == http://* || "$url" == https://* ]]; then
+            local c_rc=0
+            curl -fsSL --connect-timeout 5 --max-time 15 --retry 1 --retry-delay 1 --max-filesize 5242880 \
+                -H "$client_hdr" -D "$hdr_tmp" -o "$idx_tmp" "$url" \
+                --next -sSL --connect-timeout 5 --max-time 10 --max-filesize 4096 \
+                -H "$client_hdr" -o "$sig_tmp" "${url}.sig" 2>/dev/null || c_rc=$?
+            if [ -s "$idx_tmp" ] && jq -e '.schema == "tesla-appstore-index/v2"' "$idx_tmp" >/dev/null 2>&1; then
+                got_idx=1
+            fi
+        elif [ "$url" != "builtin://official" ] && fetch_url_to_file "$url" "$idx_tmp" 5242880 "$client_hdr"; then
+            got_idx=1
+            fetch_url_to_file "${url}.sig" "$sig_tmp" 4096 "$client_hdr" || true
+        fi
+    fi
+
+    if [ "$got_idx" -ne 1 ]; then
+        if [ -s "$cached_idx" ]; then
+            rm -rf "$tmpd"
+            emit_source_patch "$patch_out" "$sid" "true" "$now_ts" "ok (使用已缓存源 · 远端暂不可达)" "" "" "" ""
+            return 0
+        elif [ "$sid" = "official" ] && [ -f "$REL_DIR/builtin/official-index.json" ]; then
+            cp -f "$REL_DIR/builtin/official-index.json" "$idx_tmp"
+            if [ -f "$REL_DIR/builtin/official-index.json.sig" ]; then cp -f "$REL_DIR/builtin/official-index.json.sig" "$sig_tmp"; fi
+            sync_mode="builtin-offline"
+            got_idx=1
+        elif [ -f "$STORE_DIR/local-repos/$sid/index.json" ]; then
+            cp -f "$STORE_DIR/local-repos/$sid/index.json" "$idx_tmp"
+            if [ -f "$STORE_DIR/local-repos/$sid/index.json.sig" ]; then cp -f "$STORE_DIR/local-repos/$sid/index.json.sig" "$sig_tmp"; fi
+            sync_mode="local-fallback"
+            got_idx=1
+        fi
     fi
 
     if [ "$got_idx" -ne 1 ]; then
         rm -rf "$tmpd"
-        local tmp="${SOURCES_FILE}.tmp.$$"
-        jq --arg id "$sid" --arg ts "$(date -Iseconds)" '
-            .sources |= map(if .id == $id then . + {last_sync:$ts, last_status:"error: 网络不可达或地址无效"} else . end)
-        ' "$SOURCES_FILE" > "$tmp" && mv -f "$tmp" "$SOURCES_FILE"
+        emit_source_patch "$patch_out" "$sid" "false" "$now_ts" "error: 网络不可达或地址无效" "" "" "" ""
         return 1
     fi
 
     if ! jq -e '.schema == "tesla-appstore-index/v2" and (.packages | type == "array")' "$idx_tmp" >/dev/null 2>&1; then
         rm -rf "$tmpd"
-        local tmp="${SOURCES_FILE}.tmp.$$"
-        jq --arg id "$sid" --arg ts "$(date -Iseconds)" '
-            .sources |= map(if .id == $id then . + {last_sync:$ts, last_status:"error: index.json 格式不符合 v2 规范"} else . end)
-        ' "$SOURCES_FILE" > "$tmp" && mv -f "$tmp" "$SOURCES_FILE"
+        emit_source_patch "$patch_out" "$sid" "false" "$now_ts" "error: index.json 格式不符合 v2 规范" "" "" "" ""
         return 1
     fi
 
@@ -524,10 +611,7 @@ sync_one_source() {
     if [ "$sid" = "official" ] || [ "$trust" = "official" ]; then
         if [ ! -f "$sig_tmp" ] || ! verify_ecdsa_sig "$KEYS_DIR/official.pub" "$idx_tmp" "$sig_tmp"; then
             rm -rf "$tmpd"
-            local tmp="${SOURCES_FILE}.tmp.$$"
-            jq --arg id "$sid" --arg ts "$(date -Iseconds)" '
-                .sources |= map(if .id == $id then . + {last_sync:$ts, last_status:"REJECTED: 官方源 ECDSA 签名校验失败"} else . end)
-            ' "$SOURCES_FILE" > "$tmp" && mv -f "$tmp" "$SOURCES_FILE"
+            emit_source_patch "$patch_out" "$sid" "false" "$now_ts" "REJECTED: 官方源 ECDSA 签名校验失败" "" "" "" ""
             return 1
         fi
         new_trust="official"
@@ -550,18 +634,12 @@ sync_one_source() {
             fi
             if [ -n "$pinned" ] && [ "$pinned" != "$fp" ]; then
                 rm -rf "$tmpd"
-                local tmp="${SOURCES_FILE}.tmp.$$"
-                jq --arg id "$sid" --arg ts "$(date -Iseconds)" '
-                    .sources |= map(if .id == $id then . + {last_sync:$ts, last_status:"REJECTED: 公钥指纹变更告警(疑似劫持)"} else . end)
-                ' "$SOURCES_FILE" > "$tmp" && mv -f "$tmp" "$SOURCES_FILE"
+                emit_source_patch "$patch_out" "$sid" "false" "$now_ts" "REJECTED: 公钥指纹变更告警(疑似劫持)" "" "" "" ""
                 return 1
             fi
             if ! verify_ecdsa_sig "$pub_tmp" "$idx_tmp" "$sig_tmp"; then
                 rm -rf "$tmpd"
-                local tmp="${SOURCES_FILE}.tmp.$$"
-                jq --arg id "$sid" --arg ts "$(date -Iseconds)" '
-                    .sources |= map(if .id == $id then . + {last_sync:$ts, last_status:"REJECTED: 第三方源 ECDSA 签名无效"} else . end)
-                ' "$SOURCES_FILE" > "$tmp" && mv -f "$tmp" "$SOURCES_FILE"
+                emit_source_patch "$patch_out" "$sid" "false" "$now_ts" "REJECTED: 第三方源 ECDSA 签名无效" "" "" "" ""
                 return 1
             fi
             new_trust="signed"
@@ -570,10 +648,7 @@ sync_one_source() {
         else
             if [ -n "$pinned" ]; then
                 rm -rf "$tmpd"
-                local tmp="${SOURCES_FILE}.tmp.$$"
-                jq --arg id "$sid" --arg ts "$(date -Iseconds)" '
-                    .sources |= map(if .id == $id then . + {last_sync:$ts, last_status:"REJECTED: 已钉扎签名源降级为无签名"} else . end)
-                ' "$SOURCES_FILE" > "$tmp" && mv -f "$tmp" "$SOURCES_FILE"
+                emit_source_patch "$patch_out" "$sid" "false" "$now_ts" "REJECTED: 已钉扎签名源降级为无签名" "" "" "" ""
                 return 1
             fi
             new_trust="unverified"
@@ -582,10 +657,20 @@ sync_one_source() {
     fi
 
     mkdir -p "$CACHE_DIR/repos/$sid" "$CACHE_DIR/icons/$sid"
-    cp -f "$idx_tmp" "$CACHE_DIR/repos/$sid/index.json"
+    cp -f "$idx_tmp" "$cached_idx"
+    if [ -s "$sig_tmp" ]; then cp -f "$sig_tmp" "$CACHE_DIR/repos/$sid/index.json.sig"; fi
+    if [ "$sync_mode" = "remote" ] && [ -s "$hdr_tmp" ]; then
+        local new_etag
+        new_etag="$(awk 'tolower($1)=="etag:" {sub(/^[^:]+:[ \t]*/,""); sub(/[\r\n]+$/,""); print; exit}' "$hdr_tmp" 2>/dev/null || true)"
+        if [ -n "$new_etag" ]; then
+            printf '%s\n' "$new_etag" > "$cached_etag"
+        fi
+    else
+        rm -f "$cached_etag"
+    fi
 
-    # Cache sanitized icons (deduplicated per app_id; skip if valid icon already cached)
-    local icon_rows
+    # Cache sanitized icons (deduplicated per app_id; fetch missing remote icons in parallel)
+    local icon_rows ipids=()
     icon_rows="$(jq -r '.packages | unique_by(.app_id)[] | "\(.app_id)|\(.icon_url // "")"' "$idx_tmp")"
     while IFS='|' read -r aid iurl; do
         [ -n "$aid" ] || continue
@@ -595,29 +680,29 @@ sync_one_source() {
         elif [ "$sync_mode" = "local-fallback" ] && [ -f "$STORE_DIR/local-repos/$sid/icons/${aid}.png" ]; then
             cp -f "$STORE_DIR/local-repos/$sid/icons/${aid}.png" "$CACHE_DIR/icons/$sid/${aid}.png"
         elif [ -n "$iurl" ] && ! is_valid_icon_file "$CACHE_DIR/icons/$sid/${aid}.png"; then
-            local itmp="$tmpd/icon_${aid}"
-            if fetch_url_to_file "$iurl" "$itmp" 262144 "$client_hdr" && is_valid_icon_file "$itmp"; then
-                cp -f "$itmp" "$CACHE_DIR/icons/$sid/${aid}.png"
+            (
+                local itmp="$tmpd/icon_${aid}"
+                if fetch_url_to_file "$iurl" "$itmp" 262144 "$client_hdr" && is_valid_icon_file "$itmp"; then
+                    cp -f "$itmp" "$CACHE_DIR/icons/$sid/${aid}.png"
+                fi
+            ) &
+            ipids+=("$!")
+            if [ "${#ipids[@]}" -ge 4 ]; then
+                wait "${ipids[0]}" 2>/dev/null || true
+                ipids=("${ipids[@]:1}")
             fi
         fi
     done <<< "$icon_rows"
+    local p
+    if [ "${#ipids[@]}" -gt 0 ]; then
+        for p in "${ipids[@]}"; do
+            [ -n "$p" ] && wait "$p" 2>/dev/null || true
+        done
+    fi
 
     rm -rf "$tmpd"
-
-    local tmp="${SOURCES_FILE}.tmp.$$"
-    jq --arg id "$sid" --arg ts "$(date -Iseconds)" --arg tr "$new_trust" \
-       --arg fp "$new_pinned" --arg st "$status_msg" --arg sm "$sync_mode" --arg rn "$repo_name_remote" '
-        .sources |= map(if .id == $id then . + {
-            name: (if (.name == "" or .name == .id) and ($rn != "") then $rn else .name end),
-            trust_level: $tr,
-            pinned_pubkey_sha256: $fp,
-            last_sync: $ts,
-            last_status: $st,
-            sync_mode: $sm
-        } else . end)
-    ' "$SOURCES_FILE" > "$tmp" && mv -f "$tmp" "$SOURCES_FILE"
-
-    mirror_repo_icons
+    emit_source_patch "$patch_out" "$sid" "true" "$now_ts" "$status_msg" "$new_trust" "$new_pinned" "$sync_mode" "$repo_name_remote"
+    if [ -z "$patch_out" ]; then mirror_repo_icons; fi
     return 0
 }
 
@@ -1999,33 +2084,87 @@ cmd_source_remove() {
 }
 
 cmd_sync_sources() {
-    ensure_dirs
+    ensure_dirs fast
     acquire_state_lock
     local req="${1:-}"
     local target_id=""
     if [ -n "$req" ] && [ -f "$req" ]; then
         target_id="$(jq -r '.id // ""' "$req" 2>/dev/null || true)"
     fi
-    local ok_cnt=0 fail_cnt=0
+
+    local pdir
+    pdir="$(mktemp -d /run/appstore/syncbatch.XXXXXX)"
+    local pids=() sids=() sid
     while IFS= read -r sid; do
         [ -n "$sid" ] || continue
         if [ -n "$target_id" ] && [ "$sid" != "$target_id" ]; then
             continue
         fi
-        if sync_one_source "$sid"; then
-            ok_cnt=$((ok_cnt + 1))
-        else
-            fail_cnt=$((fail_cnt + 1))
-        fi
+        sids+=("$sid")
+        sync_one_source "$sid" "$pdir/${sid}.json" &
+        pids+=("$!")
     done < <(jq -r '.sources[] | select(.enabled == true) | .id' "$SOURCES_FILE")
-    local srcs
-    srcs="$(cmd_sources_json | jq '.sources')"
-    jq -n --argjson okc "$ok_cnt" --argjson fc "$fail_cnt" --argjson srcs "$srcs" \
-        '{ok:true, synced:$okc, failed:$fc, sources:$srcs, message:("已同步 " + ($okc|tostring) + " 个软件源" + (if $fc > 0 then ("，" + ($fc|tostring) + " 个失败") else "" end))}'
+
+    local ok_cnt=0 fail_cnt=0 pid
+    if [ "${#pids[@]}" -gt 0 ]; then
+        for pid in "${pids[@]}"; do
+            [ -n "$pid" ] || continue
+            if wait "$pid"; then
+                ok_cnt=$((ok_cnt + 1))
+            else
+                fail_cnt=$((fail_cnt + 1))
+            fi
+        done
+    fi
+
+    # Merge all per-source status patches into sources.json in ONE atomic jq write
+    local patches_arr='[]' pf
+    for pf in "$pdir"/*.json; do
+        [ -s "$pf" ] || continue
+        patches_arr="$(jq -nc --argjson a "$patches_arr" --argjson b "$(cat "$pf")" '$a + [$b]')"
+    done
+    rm -rf "$pdir"
+
+    if [ "$patches_arr" != "[]" ]; then
+        local stmp="${SOURCES_FILE}.tmp.$$"
+        jq --argjson ps "$patches_arr" '
+            ($ps | map({key:.id, value:.}) | from_entries) as $pm |
+            .sources |= map(
+                if ($pm[.id] // null) != null then
+                    ($pm[.id]) as $u |
+                    . + {
+                        last_sync: $u.last_sync,
+                        last_status: $u.last_status
+                    }
+                    + (if ($u.trust_level // "") != "" then {trust_level:$u.trust_level} else {} end)
+                    + (if ($u.pinned_pubkey_sha256 // "") != "" then {pinned_pubkey_sha256:$u.pinned_pubkey_sha256} else {} end)
+                    + (if ($u.sync_mode // "") != "" then {sync_mode:$u.sync_mode} else {} end)
+                    + (if (.name == "" or .name == .id) and (($u.name_remote // "") != "") then {name:$u.name_remote} else {} end)
+                else . end
+            )
+        ' "$SOURCES_FILE" > "$stmp" && mv -f "$stmp" "$SOURCES_FILE"
+    fi
+
+    mirror_repo_icons
+
+    local boot
+    boot="$(cmd_bootstrap_json)"
+    jq -n --argjson okc "$ok_cnt" --argjson fc "$fail_cnt" --argjson boot "$boot" \
+        '{ok:true, synced:$okc, failed:$fc, sources:($boot.sources // []), bootstrap:$boot, message:("已并发同步 " + ($okc|tostring) + " 个软件源" + (if $fc > 0 then ("，" + ($fc|tostring) + " 个失败") else "" end))}'
 }
 
 cmd_catalog_json() {
     ensure_dirs fast
+    # Fast mtime+size RAM cache: avoids recomputing SemVer/compat when sources & installed are unchanged
+    local ckey
+    ckey="${CUR_VER}|$(stat -c '%n=%Y:%s' "$INSTALLED_FILE" "$MOCK_PROFILE_FILE" "$DETECTED_PROFILE_FILE" "$CACHE_DIR"/repos/*/index.json 2>/dev/null | tr '\n' ';')|$(jq -c '[.sources[] | {id,enabled,priority,trust_level,pinned_pubkey_sha256,name}]' "$SOURCES_FILE" 2>/dev/null || true)"
+    if [ -s "$RUN_DIR/catalog.cache.json" ] && [ -f "$RUN_DIR/catalog.cache.key" ]; then
+        if [ "$(cat "$RUN_DIR/catalog.cache.key" 2>/dev/null || true)" = "$ckey" ]; then
+            cat "$RUN_DIR/catalog.cache.json"
+            return 0
+        fi
+    fi
+
     local vprof
     vprof="$(detect_vehicle_profile)"
     local official_ids='[]'
@@ -2165,8 +2304,51 @@ cmd_catalog_json() {
         all_pkgs="$(jq -n --argjson a "$all_pkgs" --argjson b "$enriched" '$a + $b')"
     done < <(jq -c '.sources | sort_by(-.priority)[] | select(.enabled == true)' "$SOURCES_FILE")
 
-    jq -n --argjson apps "$all_pkgs" --argjson installed "$(cat "$INSTALLED_FILE")" --argjson vp "$vprof" --argjson hero "$official_hero" \
-        '{ok:true, vehicle_profile:$vp, hero:$hero, apps:$apps, installed:$installed}'
+    local out_cat
+    out_cat="$(jq -n --argjson apps "$all_pkgs" --argjson installed "$(cat "$INSTALLED_FILE")" --argjson vp "$vprof" --argjson hero "$official_hero" \
+        '{ok:true, vehicle_profile:$vp, hero:$hero, apps:$apps, installed:$installed}')"
+    printf '%s\n' "$out_cat" > "$RUN_DIR/catalog.cache.json.tmp.$$" && mv -f "$RUN_DIR/catalog.cache.json.tmp.$$" "$RUN_DIR/catalog.cache.json"
+    printf '%s' "$ckey" > "$RUN_DIR/catalog.cache.key.tmp.$$" && mv -f "$RUN_DIR/catalog.cache.key.tmp.$$" "$RUN_DIR/catalog.cache.key"
+    printf '%s\n' "$out_cat"
+}
+
+cmd_bootstrap_json() {
+    ensure_dirs fast
+    local bdir
+    bdir="$(mktemp -d /run/appstore/boot.XXXXXX)"
+    cmd_status_json > "$bdir/st.json" &
+    local p1=$!
+    cmd_sources_json > "$bdir/srcs.json" &
+    local p2=$!
+    cmd_catalog_json > "$bdir/cat.json" &
+    local p3=$!
+    cmd_jobs_json > "$bdir/jobs.json" &
+    local p4=$!
+    cmd_switches_json > "$bdir/sw.json" &
+    local p5=$!
+    cmd_statusbar_json > "$bdir/sb.json" &
+    local p6=$!
+    cmd_storage_json > "$bdir/stg.json" &
+    local p7=$!
+    wait "$p1" "$p2" "$p3" "$p4" "$p5" "$p6" "$p7" 2>/dev/null || true
+    local st srcs catj jobs sw sb stg
+    st="$(cat "$bdir/st.json" 2>/dev/null || echo '{"ok":false}')"
+    srcs="$(cat "$bdir/srcs.json" 2>/dev/null || echo '{"ok":false,"sources":[]}')"
+    catj="$(cat "$bdir/cat.json" 2>/dev/null || echo '{"ok":false,"apps":[],"installed":{}}')"
+    jobs="$(cat "$bdir/jobs.json" 2>/dev/null || echo '{"ok":false,"jobs":[]}')"
+    sw="$(cat "$bdir/sw.json" 2>/dev/null || echo '{"ok":false,"switches":[]}')"
+    sb="$(cat "$bdir/sb.json" 2>/dev/null || echo '{"ok":false,"items":[]}')"
+    stg="$(cat "$bdir/stg.json" 2>/dev/null || echo 'null')"
+    rm -rf "$bdir"
+    jq -n \
+        --argjson st "$st" \
+        --argjson srcs "$srcs" \
+        --argjson cat "$catj" \
+        --argjson jobs "$jobs" \
+        --argjson sw "$sw" \
+        --argjson sb "$sb" \
+        --argjson stg "$stg" \
+        '{ok:true, status:$st, sources:($srcs.sources // []), catalog:$cat, jobs:($jobs.jobs // []), switches:($sw.switches // []), statusbar:$sb, storage:$stg}'
 }
 
 install_extracted_pkg() {
@@ -4505,6 +4687,7 @@ case "${1:-help}" in
     sync)                  cmd_sync ;;
     disable)               cmd_disable ;;
     lan-ip)                cmd_lan_ip ;;
+    bootstrap-json)        cmd_bootstrap_json ;;
     status-json)           cmd_status_json ;;
     catalog-json)          cmd_catalog_json ;;
     sources-json)          cmd_sources_json ;;

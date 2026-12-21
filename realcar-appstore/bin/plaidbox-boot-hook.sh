@@ -1,5 +1,5 @@
 #!/bin/bash
-# PlaidBox v2.8.8 Zero-Patch Real-Car Boot Autostart & Offline Reactivation Hook
+# PlaidBox v2.8.9 Zero-Patch Real-Car Boot Autostart & Offline Reactivation Hook
 # Safe to invoke from /etc/rc.local, cron @reboot, SSH shortcut, or custom boot script.
 # Always goes through USB PLAIDBOX_SAFE_MODE + 2/2 Bootloop Circuit Breaker first.
 # Optional flag: --popup (display progress via Tesla native DisplayMessagePopup)
@@ -25,7 +25,7 @@ done
     fi
     /bin/bash "$STORE_DIR/bin/appstore-ctl.sh" boot-enable
     if [ "$POPUP" -eq 1 ]; then
-        CUR_VER="$(cat "$STORE_DIR/current_version" 2>/dev/null | tr -d ' \r\n' || echo "2.8.8")"
+        CUR_VER="$(cat "$STORE_DIR/current_version" 2>/dev/null | tr -d ' \r\n' || echo "2.8.9")"
         /bin/bash "$STORE_DIR/bin/appstore-ctl.sh" popup "✓ PlaidBox v${CUR_VER} 后台服务与内存挂载已恢复就绪" "#34d399" || true
     fi
 } >> "$LOG" 2>&1 || true

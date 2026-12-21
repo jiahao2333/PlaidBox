@@ -38,7 +38,7 @@
 #include <unistd.h>
 
 #ifndef APPSTORE_VERSION
-#define APPSTORE_VERSION "2.8.8"
+#define APPSTORE_VERSION "2.8.9"
 #endif
 
 #define STATUS_DIR     "/run/appstore/statusbar"
