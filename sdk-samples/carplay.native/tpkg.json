@@ -1,0 +1,59 @@
+{
+  "schema": "tesla-tpkg/v2",
+  "app_id": "carplay.native",
+  "name": "PlaidBox 原生 CarPlay",
+  "launcher_title_ascii": "CarPlay",
+  "summary": "纯软件离线 MFi 零盒子 Apple CarPlay：支持手套箱 USB 数据线直连（免盒子/免热点）、无线蓝牙/热点同网投屏与局域网桥接；原厂无边框全屏 60fps WebCodecs 硬解（防 D 挡卡顿）、双指缩放地图、随大灯自动深浅色、原车蓝牙音频直通。",
+  "category": "tools",
+  "type": "webapp",
+  "surfaces": [
+    "dock",
+    "statusbar",
+    "switch"
+  ],
+  "switch_meta": {
+    "title": "PlaidBox 原生 CarPlay 引擎",
+    "subtitle_on": "纯软件离线 MFi 有线/无线 CarPlay 引擎运行中 (:49530)",
+    "subtitle_off": "CarPlay 后台引擎已暂停（0 占用）",
+    "default_enabled": true
+  },
+  "version": "1.0.0",
+  "glyph": "CP",
+  "color": "linear-gradient(135deg,#10b981,#059669)",
+  "permission_level": "L4",
+  "permissions": [
+    "net.internet",
+    "vehicle.bridge_9010",
+    "fs.usb_media",
+    "fs.persistent_rw",
+    "host.root_exec",
+    "host.companion_service",
+    "drive.allow_in_drive"
+  ],
+  "runtime": {
+    "allow_in_drive": true,
+    "network_mode": "internet",
+    "allowed_domains": [],
+    "cgroup_memory_mb": 512
+  },
+  "changelog": "v1.0.0 首发纯软件离线 MFi 原生 CarPlay：内置 100% 静态纯 Rust carplay-d 引擎，支持零盒子 USB 有线直连（nusb + 用户态 USBMUX/NCM）、无线蓝牙/热点与局域网无框桥接、原生无顶栏 60fps WebCodecs 满屏、双指缩放地图、大灯日夜联动与三通道 MFi 证书导入。",
+  "compatibility": {
+    "platforms": [
+      "infoz"
+    ],
+    "cpuid_dispatched_elf": true,
+    "fw_min": "2024.14",
+    "fw_max": "",
+    "min_chromium": 115,
+    "vehicles": [
+      "3",
+      "y",
+      "s",
+      "x",
+      "ct"
+    ],
+    "orientations": [
+      "landscape"
+    ]
+  }
+}

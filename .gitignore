@@ -15,6 +15,7 @@ dist/*.tar.gz
 dist/*.sha256
 sdk-samples/zerotier.one/bin/
 sdk-samples/tailscale.vpn/bin/
+sdk-samples/carplay.native/bin/
 repos/
 build-*/
 extracted/

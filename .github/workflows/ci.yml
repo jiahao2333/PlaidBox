@@ -38,6 +38,7 @@ jobs:
           python3 -m py_compile sdk/tesla_app_sdk.py scripts/build_release.py
           bash -n src/build_binaries.sh
           bash -n scripts/build_tailscale_bin.sh
+          bash -n scripts/build_carplay_bin.sh
           bash -n scripts/install.sh
           bash -n realcar-appstore/bin/appstore-ctl.sh
           bash -n realcar-appstore/bin/plaidbox-boot-hook.sh
@@ -53,6 +54,8 @@ jobs:
           bash -n sdk-samples/zerotier.one/backend/helper.sh
           bash -n sdk-samples/tailscale.vpn/service/run
           bash -n sdk-samples/tailscale.vpn/backend/helper.sh
+          bash -n sdk-samples/carplay.native/service/run
+          bash -n sdk-samples/carplay.native/backend/helper.sh
           python3 - <<'PY'
           import re, subprocess, tempfile, os
           for p in (
@@ -61,6 +64,7 @@ jobs:
               "sdk-samples/tesla.toolbox/http/index.html",
               "sdk-samples/zerotier.one/http/index.html",
               "sdk-samples/tailscale.vpn/http/index.html",
+              "sdk-samples/carplay.native/http/index.html",
           ):
               txt = open(p, encoding="utf-8").read()
               for sc in re.findall(r"<script(?![^>]*src=)[^>]*>(.*?)</script>", txt, flags=re.S):
@@ -115,6 +119,12 @@ jobs:
           path: /tmp/ts-ci-bin/tailscaled
           key: tailscale-multicall-v1.82.5-amd64-v1
 
+      - name: Cache Static Rust carplay-d Binary (x86_64-musl)
+        uses: actions/cache@v4
+        with:
+          path: /tmp/cp-ci-bin/carplay-d
+          key: carplay-d-musl-${{ hashFiles('src/carplay-d/**', 'scripts/build_carplay_bin.sh') }}
+
       - name: Smoke Test Developer SDK Pack & Static Signed Repo Build
         run: |
           TMP=$(mktemp -d)
@@ -126,13 +136,23 @@ jobs:
           bash scripts/build_tailscale_bin.sh /tmp/ts-ci-bin/tailscaled
           install -D -m 755 /tmp/ts-ci-bin/tailscaled sdk-samples/tailscale.vpn/bin/tailscaled
           sdk-samples/tailscale.vpn/bin/tailscaled --version | head -n 2
+          if [ ! -x /tmp/cp-ci-bin/carplay-d ]; then
+            sudo apt-get install -y -qq --no-install-recommends musl-tools
+            rustup update stable --no-self-update || true
+            rustup target add x86_64-unknown-linux-musl
+            bash scripts/build_carplay_bin.sh /tmp/cp-ci-bin/carplay-d
+          fi
+          install -D -m 755 /tmp/cp-ci-bin/carplay-d sdk-samples/carplay.native/bin/carplay-d
+          sdk-samples/carplay.native/bin/carplay-d --version
+          sdk-samples/carplay.native/bin/carplay-d --self-test
           python3 sdk/tesla_app_sdk.py keygen -o "$TMP/keys" --name ci
           python3 sdk/tesla_app_sdk.py pack sdk-samples/root.cockpit -o "$TMP/pkgs" --sign-key "$TMP/keys/ci.key"
           python3 sdk/tesla_app_sdk.py pack sdk-samples/tesla.toolbox -o "$TMP/pkgs" --sign-key "$TMP/keys/ci.key"
           python3 sdk/tesla_app_sdk.py pack sdk-samples/sys.hud -o "$TMP/pkgs" --sign-key "$TMP/keys/ci.key"
           python3 sdk/tesla_app_sdk.py pack sdk-samples/zerotier.one -o "$TMP/pkgs" --sign-key "$TMP/keys/ci.key"
           python3 sdk/tesla_app_sdk.py pack sdk-samples/tailscale.vpn -o "$TMP/pkgs" --sign-key "$TMP/keys/ci.key"
-          rm -rf sdk-samples/zerotier.one/bin sdk-samples/tailscale.vpn/bin
+          python3 sdk/tesla_app_sdk.py pack sdk-samples/carplay.native -o "$TMP/pkgs" --sign-key "$TMP/keys/ci.key"
+          rm -rf sdk-samples/zerotier.one/bin sdk-samples/tailscale.vpn/bin sdk-samples/carplay.native/bin
           python3 sdk/tesla_app_sdk.py repo-build "$TMP/pkgs" -o "$TMP/repo" \
             --repo-id ci-test --repo-name "CI Test Repo" --base-url "https://example.invalid/repo" \
             --sign-key "$TMP/keys/ci.key"
