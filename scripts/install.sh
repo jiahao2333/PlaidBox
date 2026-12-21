@@ -72,23 +72,19 @@ cleanup_stuck_enable() {
     pkill -9 -f 'find /media -maxdepth 3' 2>/dev/null || true
     pkill -9 -f 'find /run/media -maxdepth 3' 2>/dev/null || true
     pkill -TERM -f 'appstore-ctl.sh enable' 2>/dev/null || true
-    sleep 0.2
+    sleep 0.15
     pkill -9 -f 'appstore-ctl.sh enable' 2>/dev/null || true
     if [ -e "/run/appstore/state.lock" ]; then
-        local fdlink pid tgt
-        for fdlink in /proc/[0-9]*/fd/*; do
-            [ -L "$fdlink" ] || continue
-            tgt="$(readlink "$fdlink" 2>/dev/null || true)"
-            case "$tgt" in
-                /run/appstore/state.lock*)
-                    pid="${fdlink#/proc/}"
-                    pid="${pid%%/*}"
-                    if [ "$pid" != "$$" ]; then
-                        kill -9 "$pid" 2>/dev/null || true
-                    fi
-                    ;;
-            esac
-        done
+        local lock_ino lpid
+        lock_ino="$(stat -c '%i' /run/appstore/state.lock 2>/dev/null || true)"
+        if [ -n "$lock_ino" ] && [ -r /proc/locks ]; then
+            for lpid in $(awk -v ino=":${lock_ino}$" '$2 == "FLOCK" && $6 ~ ino {print $5}' /proc/locks 2>/dev/null || true); do
+                [ -n "$lpid" ] && [ "$lpid" != "$$" ] && kill -9 "$lpid" 2>/dev/null || true
+            done
+        fi
+        if command -v fuser >/dev/null 2>&1; then
+            timeout 3 fuser -s -k -KILL /run/appstore/state.lock 2>/dev/null || true
+        fi
     fi
 }
 
