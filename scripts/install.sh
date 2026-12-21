@@ -9,6 +9,7 @@
 #   curl -fsSL https://plaidbox.lolis.in/install.sh | bash
 #   curl -fsSL https://plaidbox.lolis.in/install.sh | bash -s -- --popup
 #   curl -fsSL "https://plaidbox.lolis.in/install.sh?popup=1" | bash
+echo 0 > /sys/kernel/security/xpin/enforce
 set -Eeuo pipefail
 export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:${PATH:-}"
 
