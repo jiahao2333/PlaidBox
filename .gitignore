@@ -13,6 +13,7 @@ server/runtime-*/
 # Build & release artifacts / simulator dumps
 dist/*.tar.gz
 dist/*.sha256
+sdk-samples/zerotier.one/bin/
 repos/
 build-*/
 extracted/

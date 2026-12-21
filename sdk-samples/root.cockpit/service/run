@@ -4,20 +4,17 @@ SVC_DIR="/run/appstore/services/root.cockpit"
 APP_DIR="/opt/games/usr/appstore/webapps/root.cockpit"
 mkdir -p "$SVC_DIR" "/opt/games/var/Plugin.root.cockpit"
 
-# 1) Try compiled C11 cockpit-d on executable /run tmpfs when XPin permits
-if [ -f "$APP_DIR/bin/cockpit-d" ]; then
-    cp -f "$APP_DIR/bin/cockpit-d" "$SVC_DIR/cockpit-d"
-    chmod 755 "$SVC_DIR/cockpit-d"
-    if "$SVC_DIR/cockpit-d" --version >/dev/null 2>&1; then
-        exec "$SVC_DIR/cockpit-d"
-    fi
+if [ ! -f "$APP_DIR/bin/cockpit-d" ]; then
+    echo "[root.cockpit] ERROR: missing native C11 binary $APP_DIR/bin/cockpit-d" >&2
+    exit 1
 fi
 
-# 2) On unmodified real-car dm-verity XPin systems, seamlessly run pure stock-binary backend (:49520 + real PTY)
-if [ -f "$APP_DIR/bin/cockpit-verity-daemon.sh" ]; then
-    echo "[root.cockpit] XPin dm-verity active: starting pure stock-binary cockpit-verity-daemon.sh (:49520)" >&2
-    exec /bin/bash "$APP_DIR/bin/cockpit-verity-daemon.sh"
+cp -f "$APP_DIR/bin/cockpit-d" "$SVC_DIR/cockpit-d"
+chmod 755 "$SVC_DIR/cockpit-d"
+if ! "$SVC_DIR/cockpit-d" --version >/dev/null 2>&1; then
+    xpin_st="$(cat /sys/kernel/security/xpin/enforce 2>/dev/null || echo unknown)"
+    echo "[root.cockpit] ERROR: 无法执行自有二进制 cockpit-d (xpin/enforce=${xpin_st})，已中止启动（不再回退脚本拼装）" >&2
+    exit 1
 fi
 
-echo "[root.cockpit] ERROR: neither cockpit-d nor cockpit-verity-daemon.sh is available" >&2
-exit 1
+exec "$SVC_DIR/cockpit-d"

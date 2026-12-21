@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,user-scalable=no">
-<title>ZeroTier 车载异地组网 v2.0</title>
+<title>ZeroTier 车载异地组网 v2.1</title>
 <script src="./appstore-bridge.js"></script>
 <style>
   :root {
@@ -115,8 +115,8 @@
 <body>
   <div class="head">
     <div>
-      <h1 style="margin:0;font-size:20px;">ZeroTier 车载异地组网 <span class="mono" style="font-size:13px;color:var(--mut);">v2.0</span></h1>
-      <div class="hint" id="engineDesc">正在检测实车 ZeroTier 双模引擎...</div>
+      <h1 style="margin:0;font-size:20px;">ZeroTier 车载异地组网 <span class="mono" style="font-size:13px;color:var(--mut);">v2.1</span></h1>
+      <div class="hint" id="engineDesc">正在检测内置原生 zerotier-one 引擎...</div>
     </div>
     <span class="badge b-off" id="stBadge">读取中...</span>
   </div>
@@ -141,7 +141,7 @@
           <div class="step" id="st1">1. Planet 节点</div>
           <div class="step" id="st2">2. 加入网络</div>
           <div class="step" id="st3">3. 控制台授权</div>
-          <div class="step" id="st4">4. 穿透就绪</div>
+          <div class="step" id="st4">4. 虚拟网卡就绪</div>
         </div>
 
         <div class="node-banner" id="nodeBanner">
@@ -195,17 +195,13 @@
       </div>
     </div>
 
-    <!-- Right Column: Port Forwarding + Top-Bar Capsule Style Studio -->
+    <!-- Right Column: Native Engine Diagnostics + Top-Bar Capsule Style Studio -->
     <div style="display:flex;flex-direction:column;gap:14px;">
       <div class="card">
-        <h2>远程穿透端口映射（ZeroTier IP → 本车）</h2>
-        <div class="hint">实车 XPin 云网关模式会将以下端口自动监听在您的 ZeroTier IP 上，连入后可直接 <span class="mono">ssh root@&lt;ZT_IP&gt;</span> 或 <span class="mono">-p 2222</span> 远程调试车机。</div>
-        <div class="pill-row" id="portRow" style="margin-top:10px;"></div>
-        <div class="row">
-          <input id="customPortIn" class="mono" style="max-width:150px;" maxlength="5" placeholder="添加端口如 8080">
-          <button class="btn btn-sub btn-sm" onclick="addCustomPort()">+ 添加端口</button>
-        </div>
-        <div class="hint mono" id="sshCmdHint" style="margin-top:8px;"></div>
+        <h2>原生内核引擎状态（内置 zerotier-one + /dev/net/tun）</h2>
+        <div class="hint">直接由应用包内置的官方 <span class="mono">zerotier-one</span> 二进制在本地创建 <span class="mono">zt*</span> 虚拟网卡直连 ZeroTier，零云端中转、全端口直通。</div>
+        <div class="pill-row" id="diagRow" style="margin-top:10px;"></div>
+        <div class="hint mono" id="sshCmdHint" style="margin-top:10px;"></div>
       </div>
 
       <div class="card">
@@ -238,8 +234,9 @@
 <script>
 let cur = {
   enabled:false, online:false, show_topbar:true, network_id:'', node_id:'',
-  virtual_ip:'', net_status:'OFFLINE', mode:'cloud-relay',
-  style:{}, saved_networks:[], forward_ports:[22,2222,49509,49520], listening_ports:[]
+  virtual_ip:'', net_status:'OFFLINE', mode:'native-tun',
+  zt_version:'', zt_dev:'', peers_count:0, tun_available:false, zerotier_bin_found:false,
+  style:{}, saved_networks:[]
 };
 let editingInput = false;
 let editingLabel = false;
@@ -300,61 +297,16 @@ function applyCustomLabel() {
   applyStyle({ label: v });
 }
 
-async function togglePort(port) {
-  const set = new Set((cur.forward_ports || [22,2222,49509,49520]).map(Number));
-  if (set.has(port)) {
-    if (set.size <= 1) {
-      document.getElementById('msgBox').textContent = '至少保留 1 个穿透端口';
-      return;
-    }
-    set.delete(port);
-  } else {
-    if (set.size >= 8) {
-      document.getElementById('msgBox').textContent = '最多同时映射 8 个端口';
-      return;
-    }
-    set.add(port);
-  }
-  const arr = Array.from(set).sort((a,b) => a - b);
-  document.getElementById('msgBox').textContent = '正在应用端口映射并重启监听...';
-  const r = await runHelper('set-ports-b64 ' + toB64(arr));
-  if (r.ok) {
-    render(r);
-    document.getElementById('msgBox').textContent = '穿透端口已更新：' + arr.join(', ');
-  } else {
-    document.getElementById('msgBox').textContent = r.message || '端口更新失败';
-  }
-}
-
-async function addCustomPort() {
-  const inp = document.getElementById('customPortIn');
-  const p = parseInt(inp.value.trim(), 10);
-  if (!p || p < 1 || p > 65535) {
-    document.getElementById('msgBox').textContent = '请输入 1~65535 之间的端口号';
-    return;
-  }
-  inp.value = '';
-  const set = new Set((cur.forward_ports || []).map(Number));
-  set.add(p);
-  const arr = Array.from(set).sort((a,b) => a - b).slice(0, 8);
-  const r = await runHelper('set-ports-b64 ' + toB64(arr));
-  if (r.ok) { render(r); document.getElementById('msgBox').textContent = `已添加穿透端口 :${p}`; }
-}
-
-function renderPorts(fports, lports) {
-  const active = new Set((fports || [22,2222,49509,49520]).map(Number));
-  const listening = new Set((lports || []).map(Number));
-  const presets = [
-    [22, '22 原车SSH'], [2222, '2222 工具箱SSH'],
-    [49509, '49509 商店API'], [49520, '49520 Cockpit']
+function renderNativeDiag(d) {
+  const items = [
+    ['引擎', d.zerotier_bin_found ? ('zerotier-one ' + (d.zt_version || '1.16.2')) : '内核拦截执行', d.zerotier_bin_found],
+    ['TUN 网卡', d.tun_available ? '/dev/net/tun 就绪' : '/dev/net/tun 缺失', d.tun_available],
+    ['虚拟接口', d.zt_dev || '未分配', Boolean(d.zt_dev)],
+    ['活跃节点', (d.peers_count || 0) + ' Peers', (d.peers_count || 0) > 0]
   ];
-  const presetIds = new Set(presets.map(x => x[0]));
-  const extras = Array.from(active).filter(p => !presetIds.has(p)).map(p => [p, `:${p} 自定义`]);
-  document.getElementById('portRow').innerHTML = presets.concat(extras).map(([p, lbl]) => {
-    const on = active.has(p);
-    const live = listening.has(p);
-    return `<button class="opt-pill ${on?'sel':''}" onclick="togglePort(${p})">${live?'● ':''}${lbl}</button>`;
-  }).join('');
+  document.getElementById('diagRow').innerHTML = items.map(([k, v, ok]) =>
+    `<span class="opt-pill ${ok?'sel':''}" style="cursor:default;">${k}：${v}</span>`
+  ).join('');
 }
 
 function renderStyleStudio(st) {
@@ -409,7 +361,7 @@ function render(d) {
   if (d.enabled) {
     if (d.online && d.virtual_ip) { bCls = 'b-on'; bTxt = '已组网在线 ONLINE'; }
     else if (d.net_status === 'ACCESS_DENIED') { bCls = 'b-warn'; bTxt = '待控制台勾选授权'; }
-    else if (d.net_status === 'NOT_FOUND' || d.net_status === 'NET_ERROR' || d.net_status === 'RELAY_UNAVAILABLE') { bCls = 'b-err'; bTxt = d.status_label || '连接异常'; }
+    else if (d.net_status === 'NOT_FOUND' || d.net_status === 'EXEC_BLOCKED' || d.net_status === 'NO_TUN') { bCls = 'b-err'; bTxt = d.status_label || '引擎异常'; }
     else { bCls = 'b-warn'; bTxt = d.status_label || '握手中...'; }
   }
   badge.className = 'badge ' + bCls;
@@ -417,11 +369,11 @@ function render(d) {
 
   document.getElementById('ipVal').textContent = (d.enabled && d.virtual_ip)
     ? d.virtual_ip
-    : (d.enabled ? (d.net_status === 'ACCESS_DENIED' ? '等待授权分配 IP...' : '握手获取中...') : '— (未连接)');
+    : (d.enabled ? (d.net_status === 'ACCESS_DENIED' ? '等待授权分配 IP...' : (d.net_status === 'EXEC_BLOCKED' ? '内核拦截执行' : '握手获取中...')) : '— (未连接)');
 
-  document.getElementById('engineDesc').textContent = d.mode === 'local-tun'
-    ? '引擎：本地内核 /dev/net/tun + zerotier-one 原生模式'
-    : '引擎：实车 XPin 零二进制用户态 libzt 云网关穿透模式（无需放开 XPin）';
+  document.getElementById('engineDesc').textContent = d.zerotier_bin_found
+    ? `原生引擎：内置官方 zerotier-one ${d.zt_version || '1.16.2'} + /dev/net/tun 直连（零云端中转）`
+    : '内置官方 zerotier-one 二进制被内核 XPin 拦截（请先在车机开发终端确认权限）';
 
   document.getElementById('nodeIdVal').textContent = d.node_id || (d.enabled ? '正在生成 10 位节点 ID...' : '启动后自动生成');
   document.getElementById('curNetVal').textContent = 'NET: ' + (d.network_id || '未设置');
@@ -460,7 +412,7 @@ function render(d) {
       <button class="net-del" title="删除" onclick="event.stopPropagation();delNet('${n.id}')">×</button>
     </div>`).join('') || '<span class="hint">暂无收藏网络，输入 16 位 ID 加入后自动收藏</span>';
 
-  renderPorts(d.forward_ports, d.listening_ports);
+  renderNativeDiag(d);
   renderStyleStudio(d.style);
 }
 

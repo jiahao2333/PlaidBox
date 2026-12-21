@@ -3,7 +3,7 @@
   "app_id": "zerotier.one",
   "name": "ZeroTier 车载异地组网",
   "launcher_title_ascii": "ZeroTier",
-  "summary": "真实双模 L4 车载 ZeroTier 组网：在 XPin 实车上零第三方二进制通过用户态 libzt 云网关直连真实 ZeroTier 网络并透传 SSH (:22/:2222) 与商店端口，非 XPin 环境支持本地 /dev/net/tun；支持彻底退旧网重连、10 位节点 ID 授权引导与顶栏胶囊自定义。",
+  "summary": "纯原生内置引擎 L4 车载 ZeroTier 组网：应用包内置官方 zerotier-one 1.16.2 二进制，直接通过本地 /dev/net/tun 创建 zt* 虚拟网卡加入真实 ZeroTier 网络（零云端中转、零假 IP 仿真）；支持彻底退旧网重连、10 位节点 ID 授权引导与顶栏胶囊自定义。",
   "category": "tools",
   "type": "webapp",
   "surfaces": [
@@ -13,11 +13,11 @@
   ],
   "switch_meta": {
     "title": "ZeroTier 车载异地组网",
-    "subtitle_on": "虚拟局域网运行中",
+    "subtitle_on": "原生虚拟局域网运行中",
     "subtitle_off": "已暂停组网",
     "default_enabled": true
   },
-  "version": "2.0.0",
+  "version": "2.1.0",
   "glyph": "ZT",
   "color": "linear-gradient(135deg,#f59e0b,#ea580c)",
   "permission_level": "L4",
@@ -54,7 +54,8 @@
     ],
     "orientations": [
       "landscape"
-    ]
+    ],
+    "cpuid_dispatched_elf": true
   },
-  "changelog": "v2.0.0 彻底重构：移除假 IP 仿真，新增 XPin 实车零二进制 libzt 用户态云网关双模引擎；修复切换网络 ID 未退旧网/未重连与输入框被 4 秒轮询覆盖的 Bug；新增 10 位节点 ID 授权状态引导、强制重连与穿透端口管理 (:22/:2222/:49509/:49520)。"
+  "changelog": "v2.1.0 彻底移除服务端云网关中转，恢复 100% 纯原生内置官方 zerotier-one 1.16.2 引擎（本地 /dev/net/tun 创建 zt* 网卡直连 ZeroTier 网络）；保留彻底退旧网重连、非覆盖触屏 16 进制键盘、10 位 Node ID 授权引导与顶栏胶囊样式工作台。"
 }

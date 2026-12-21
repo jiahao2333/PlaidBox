@@ -42,7 +42,7 @@
 #include <unistd.h>
 
 #ifndef COCKPIT_VERSION
-#define COCKPIT_VERSION "2.0.4"
+#define COCKPIT_VERSION "2.0.5"
 #endif
 
 #define COCKPIT_PORT     49520
@@ -1936,6 +1936,39 @@ static int create_listener_in_netns(const char *ns_path, uint16_t port) {
     return lfd;
 }
 
+typedef struct {
+    const char *path;
+    int fd;
+    dev_t dev;
+    ino_t ino;
+} CockpitNetnsWatcher;
+
+static void cockpit_refresh_netns(CockpitNetnsWatcher *w) {
+    struct stat st;
+    if (stat(w->path, &st) == 0) {
+        if (w->fd < 0 || st.st_dev != w->dev || st.st_ino != w->ino) {
+            if (w->fd >= 0) {
+                close(w->fd);
+                w->fd = -1;
+            }
+            int nfd = create_listener_in_netns(w->path, COCKPIT_PORT);
+            if (nfd >= 0) {
+                w->fd = nfd;
+                w->dev = st.st_dev;
+                w->ino = st.st_ino;
+                fprintf(stderr, "[cockpit-d] attached :%d in %s (ino=%lu)\n",
+                        COCKPIT_PORT, w->path, (unsigned long)w->ino);
+                fflush(stderr);
+            }
+        }
+    } else if (w->fd >= 0) {
+        close(w->fd);
+        w->fd = -1;
+        w->dev = 0;
+        w->ino = 0;
+    }
+}
+
 int main(int argc, char **argv) {
     if (argc >= 2 && strcmp(argv[1], "--version") == 0) {
         printf("%s\n", COCKPIT_VERSION);
@@ -1965,42 +1998,48 @@ int main(int argc, char **argv) {
 
     for (int i = 0; i < MAX_PTYS; i++) g_ptys[i].master_fd = -1;
 
-    int lfds[5] = { -1, -1, -1, -1, -1 };
-    int lcnt = 0;
     int hfd = create_loopback_listener(COCKPIT_PORT);
-    if (hfd >= 0) lfds[lcnt++] = hfd;
-    int cfd1 = create_listener_in_netns(NETNS_INET, COCKPIT_PORT);
-    if (cfd1 >= 0) lfds[lcnt++] = cfd1;
-    int cfd2 = create_listener_in_netns(NETNS_NOINET, COCKPIT_PORT);
-    if (cfd2 >= 0) lfds[lcnt++] = cfd2;
-    int cfd3 = create_listener_in_netns(NETNS_CARD_INET, COCKPIT_PORT);
-    if (cfd3 >= 0) lfds[lcnt++] = cfd3;
-    int cfd4 = create_listener_in_netns(NETNS_CARD_NOINET, COCKPIT_PORT);
-    if (cfd4 >= 0) lfds[lcnt++] = cfd4;
-
-    if (lcnt == 0) {
-        fprintf(stderr, "[cockpit-d] FATAL: failed to bind 127.0.0.1:%d in any netns\n", COCKPIT_PORT);
+    if (hfd < 0) {
+        fprintf(stderr, "[cockpit-d] FATAL: failed to bind host 127.0.0.1:%d: %s\n", COCKPIT_PORT, strerror(errno));
         return 1;
     }
+
+    CockpitNetnsWatcher watchers[4] = {
+        { NETNS_INET, -1, 0, 0 },
+        { NETNS_NOINET, -1, 0, 0 },
+        { NETNS_CARD_INET, -1, 0, 0 },
+        { NETNS_CARD_NOINET, -1, 0, 0 }
+    };
+    for (int i = 0; i < 4; i++) cockpit_refresh_netns(&watchers[i]);
 
     reload_auth_config();
     write_heartbeat();
     time_t last_hb = time(NULL);
-    fprintf(stderr, "[cockpit-d v%s] listening on 127.0.0.1:%d across %d netns (pid=%d uid=%d)\n",
-            COCKPIT_VERSION, COCKPIT_PORT, lcnt, (int)getpid(), (int)getuid());
+    fprintf(stderr, "[cockpit-d v%s] listening on host 127.0.0.1:%d (watching chromium & chromium-card netns, pid=%d uid=%d)\n",
+            COCKPIT_VERSION, COCKPIT_PORT, (int)getpid(), (int)getuid());
     fflush(stderr);
 
     while (g_running) {
+        for (int i = 0; i < 4; i++) cockpit_refresh_netns(&watchers[i]);
+
         struct pollfd pfds[5 + MAX_PTYS];
         int pty_map[5 + MAX_PTYS];
         int nfds = 0;
 
-        for (int i = 0; i < lcnt; i++) {
-            pfds[nfds].fd = lfds[i];
-            pfds[nfds].events = POLLIN;
-            pfds[nfds].revents = 0;
-            pty_map[nfds] = -1;
-            nfds++;
+        pfds[nfds].fd = hfd;
+        pfds[nfds].events = POLLIN;
+        pfds[nfds].revents = 0;
+        pty_map[nfds] = -1;
+        nfds++;
+
+        for (int i = 0; i < 4; i++) {
+            if (watchers[i].fd >= 0) {
+                pfds[nfds].fd = watchers[i].fd;
+                pfds[nfds].events = POLLIN;
+                pfds[nfds].revents = 0;
+                pty_map[nfds] = -1;
+                nfds++;
+            }
         }
         for (int i = 0; i < MAX_PTYS; i++) {
             if (g_ptys[i].active && g_ptys[i].master_fd >= 0) {
@@ -2044,7 +2083,10 @@ int main(int argc, char **argv) {
     }
 
     for (int i = 0; i < MAX_PTYS; i++) pty_close_slot(i);
-    for (int i = 0; i < lcnt; i++) close(lfds[i]);
+    for (int i = 0; i < 4; i++) {
+        if (watchers[i].fd >= 0) close(watchers[i].fd);
+    }
+    close(hfd);
     unlink(LOCK_PATH);
     return 0;
 }

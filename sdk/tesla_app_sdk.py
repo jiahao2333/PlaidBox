@@ -725,6 +725,7 @@ def cmd_pack(args: argparse.Namespace) -> None:
 
     compat = meta.get("compatibility", {})
     plats = compat.get("platforms", ["infoz", "ice"])
+    allow_cpuid_avx2 = bool(compat.get("cpuid_dispatched_elf", False))
     objdump_bin = shutil.which("objdump")
     avx_re = re.compile(r"\b(vmov|vpxor|vpadd|vpmov|vzeroupper|tzcnt|lzcnt|shlx|shrx|sarx|mulx)\b")
     for sub in ("bin", "backend", "service"):
@@ -739,7 +740,7 @@ def cmd_pack(args: argparse.Namespace) -> None:
                     if hdr == b"\x7fELF" and objdump_bin:
                         try:
                             dis = subprocess.check_output([objdump_bin, "-d", fp], text=True, stderr=subprocess.DEVNULL)
-                            if avx_re.search(dis) and "ice" in plats:
+                            if avx_re.search(dis) and "ice" in plats and not allow_cpuid_avx2:
                                 die(f"Auxiliary ELF '{fp}' uses AVX2/BMI instructions (SIGILL on Intel Atom 'ice') while compatibility.platforms includes 'ice'! Recompile with -march=x86-64 or restrict platforms to ['infoz'].")
                         except Exception:
                             pass
