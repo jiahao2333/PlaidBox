@@ -556,12 +556,13 @@
     <header class="topbar">
       <div class="top-left">
         <span class="top-title">PlaidBox 应用商店</span>
-        <span class="ver-chip mono" id="verChip">v2.8.9</span>
+        <span class="ver-chip mono" id="verChip">v2.9.0</span>
         <span class="status-pill"><span class="dot" id="daemonDot"></span><span id="daemonTxt">连接中...</span></span>
         <span class="status-pill mono" id="profilePill" onclick="switchTab('dev')" style="cursor:pointer;" title="点击进入兼容模拟台与硬件画像">探测车机画像...</span>
       </div>
       <div class="top-pills">
         <span class="status-pill" id="gearPill">P 驻车安全</span>
+        <button class="btn btn-sm" id="errReportBtn" onclick="toggleErrorReporting()" title="开启后遇到安装/守护异常将自动脱敏上报诊断日志至服务端">遇错上报: 关</button>
         <button class="btn btn-sm" id="themeBtn" onclick="cycleThemeMode()" title="循环切换：跟随车机 / 强制日间 / 强制夜间">跟随车机</button>
         <button class="btn btn-sm" onclick="syncAllSources()">同步源</button>
         <button class="btn btn-primary btn-sm" onclick="reloadCarUI()">刷新车机 UI</button>
@@ -696,6 +697,8 @@ const state = {
   gcIncludeRollbacks: false,
   gcIncludeOrphanData: false,
   themeMode: (function(){ try { return localStorage.getItem('plaidbox_theme_mode') || 'auto'; } catch(e) { return 'auto'; } })(),
+  errorReportEnabled: false,
+  _offlineIncidentQueued: false,
   vehicleIsDay: true,
   wsDaySeen: false,
   jobs: {},
@@ -746,11 +749,16 @@ function esc(s) {
 async function apiFetch(path, opts = {}) {
   const method = String((opts && opts.method) || 'GET').toUpperCase();
   const maxTries = (method === 'GET') ? 2 : 1;
+  const timeoutMs = Number(opts._timeoutMs || (method === 'GET' ? 12000 : 38000));
   let lastErr = null;
   for (let attempt = 0; attempt < maxTries; attempt++) {
+    const ac = (typeof AbortController !== 'undefined') ? new AbortController() : null;
+    const tid = ac ? setTimeout(() => ac.abort(), timeoutMs) : null;
     try {
-      const r = await fetch(API + path, opts);
+      const fetchOpts = ac ? Object.assign({}, opts, { signal: ac.signal }) : opts;
+      const r = await fetch(API + path, fetchOpts);
       const txt = await r.text();
+      if (tid) clearTimeout(tid);
       let data;
       try {
         data = JSON.parse(txt);
@@ -762,8 +770,12 @@ async function apiFetch(path, opts = {}) {
         data = { ok: false, message: txt };
       }
       data._http = r.status;
+      if (state.errorReportEnabled && method === 'POST' && path !== '/api/v2/error-report' && data && data.ok === false && r.status >= 400) {
+        queueFrontendErrorReport('ui-api', '', r.status, `${path}: ${String(data.message || '请求失败').slice(0, 260)}`);
+      }
       return data;
     } catch (e) {
+      if (tid) clearTimeout(tid);
       lastErr = e;
       if (attempt + 1 < maxTries) {
         await new Promise(res => setTimeout(res, 250));
@@ -774,6 +786,112 @@ async function apiFetch(path, opts = {}) {
   throw lastErr || new Error('network error');
 }
 
+function updateErrorReportBtn() {
+  const btn = document.getElementById('errReportBtn');
+  if (!btn) return;
+  if (state.errorReportEnabled) {
+    btn.textContent = '● 遇错上报: 开';
+    btn.style.borderColor = 'rgba(16,185,129,0.55)';
+    btn.style.color = '#34d399';
+  } else {
+    btn.textContent = '遇错上报: 关';
+    btn.style.borderColor = '';
+    btn.style.color = '';
+  }
+}
+
+async function toggleErrorReporting(explicitVal) {
+  const next = (typeof explicitVal === 'boolean') ? explicitVal : !state.errorReportEnabled;
+  state.errorReportEnabled = next;
+  updateErrorReportBtn();
+  try {
+    const res = await apiFetch('/api/v2/prefs/set', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ error_report_enabled: next })
+    });
+    if (res && res.ok) {
+      state.errorReportEnabled = Boolean(res.error_report_enabled);
+      updateErrorReportBtn();
+      toast(res.message || (next ? '已开启遇错自动上报' : '已关闭遇错自动上报'), 3200);
+      if (next) flushFrontendErrorReports();
+    } else {
+      toast((res && res.message) || '切换遇错上报失败', 3200);
+    }
+  } catch (e) {
+    toast('切换遇错上报失败，请检查守护连接', 3200);
+  }
+  if (document.getElementById('safetyModal') && document.getElementById('safetyModal').classList.contains('open') && state.autostart) {
+    renderSafetyModal(state.autostart, '/opt/games/usr/appstore/bin/plaidbox-boot-hook.sh');
+  }
+}
+
+function queueFrontendErrorReport(source, appId, exitCode, message, context = '') {
+  if (!state.errorReportEnabled) return;
+  try {
+    const key = 'plaidbox_pending_err_reports';
+    const arr = JSON.parse(localStorage.getItem(key) || '[]');
+    const item = { source: String(source || 'ui'), app_id: String(appId || ''), exit_code: Number(exitCode || 1), error_message: String(message || '').slice(0, 400), context: String(context || '').slice(0, 400), ts: new Date().toISOString() };
+    const dup = arr.some(x => x.source === item.source && x.app_id === item.app_id && x.error_message === item.error_message);
+    if (!dup) {
+      arr.push(item);
+      while (arr.length > 5) arr.shift();
+      localStorage.setItem(key, JSON.stringify(arr));
+    }
+  } catch (e) {}
+  if (state.wasOnline && (state._failStreak || 0) === 0) {
+    flushFrontendErrorReports();
+  }
+}
+
+async function flushFrontendErrorReports() {
+  if (!state.errorReportEnabled || state._flushingErrReports) return;
+  state._flushingErrReports = true;
+  try {
+    const key = 'plaidbox_pending_err_reports';
+    const arr = JSON.parse(localStorage.getItem(key) || '[]');
+    if (!Array.isArray(arr) || !arr.length) return;
+    const rem = [];
+    for (const item of arr) {
+      try {
+        const res = await apiFetch('/api/v2/error-report', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(item),
+          _timeoutMs: 12000
+        });
+        if (!res || !res.ok) rem.push(item);
+      } catch (e) {
+        rem.push(item);
+      }
+    }
+    localStorage.setItem(key, JSON.stringify(rem));
+  } catch (e) {}
+  finally { state._flushingErrReports = false; }
+}
+
+async function sendManualErrorReport() {
+  toast('正在脱敏打包诊断日志并上报服务端...', 3000);
+  try {
+    const res = await apiFetch('/api/v2/error-report', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        force: true,
+        source: 'manual',
+        app_id: '',
+        exit_code: 0,
+        error_message: '车主手动一键上报诊断快照',
+        context: `tab=${state.tab}; apps=${(state.apps || []).length}; jobs=${Object.keys(state.jobs || {}).length}`
+      }),
+      _timeoutMs: 15000
+    });
+    toast((res && res.message) || (res && res.ok ? '诊断日志已上报' : '上报失败'), 4500);
+  } catch (e) {
+    toast('上报失败：守护连接异常', 4000);
+  }
+}
+
 function updateHeaderFromStatus(st) {
   if (st && st.ok) {
     state._failStreak = 0;
@@ -781,9 +899,19 @@ function updateHeaderFromStatus(st) {
     state.status = st;
     if (st.vehicle_profile) state.vehicleProfile = st.vehicle_profile;
     if (st.autostart) state.autostart = st.autostart;
-    document.getElementById('verChip').textContent = 'v' + (st.version || '2.8.9');
+    document.getElementById('verChip').textContent = 'v' + (st.version || '2.9.0');
     document.getElementById('daemonDot').className = 'dot ok';
     document.getElementById('daemonTxt').textContent = ':49509 · ' + (st.active_mounts ? st.active_mounts.length : 0) + ' 挂载';
+    if (typeof st.error_report_enabled === 'boolean') {
+      state.errorReportEnabled = st.error_report_enabled;
+    } else if (st.ui_theme && typeof st.ui_theme.error_report_enabled === 'boolean') {
+      state.errorReportEnabled = st.ui_theme.error_report_enabled;
+    }
+    updateErrorReportBtn();
+    if (state._offlineIncidentQueued) {
+      state._offlineIncidentQueued = false;
+      flushFrontendErrorReports();
+    }
     const vp = state.vehicleProfile;
     const profEl = document.getElementById('profilePill');
     if (profEl && vp) {
@@ -812,8 +940,12 @@ function updateHeaderFromStatus(st) {
     return true;
   }
   state._failStreak = (state._failStreak || 0) + 1;
-  const knownVer = (state.status && state.status.version) || '2.8.9';
+  const knownVer = (state.status && state.status.version) || '2.9.0';
   document.getElementById('verChip').textContent = 'v' + knownVer;
+  if (state._failStreak === 2 && state.wasOnline && state.errorReportEnabled) {
+    state._offlineIncidentQueued = true;
+    queueFrontendErrorReport('ui-reconnect', '', 0, '车机商店与 :49509 守护连接中断并触发重连，恢复后自动附带日志', `active_jobs=${Object.keys(state.jobs || {}).join(',')}`);
+  }
   if (state._failStreak >= 2 || !state.wasOnline) {
     document.getElementById('daemonDot').className = 'dot err';
     document.getElementById('daemonTxt').textContent = '重连中...';
@@ -953,39 +1085,31 @@ async function cancelJob(jobId, appId) {
 async function runSyncInstallFallback(appId, sourceId, targetVer, permLevel, forceCompat) {
   if (!appId || state._syncFallbackTried[appId]) return;
   state._syncFallbackTried[appId] = true;
-  toast('后台任务异常中断，正在自动切换直连通道完成安装...', 4000);
-  state.jobs[appId] = {
-    job_id: 'sync-' + Date.now(),
-    app_id: appId,
-    phase: 'installing',
-    phase_label: '直连安装中',
-    percent: 65,
-    speed_human: '',
-    done: false,
-    _optimistic: true
-  };
-  render();
-  if (state.drawerApp && document.getElementById('drawerBg').classList.contains('open')) renderDrawer();
+  toast('后台任务中断，正在重新排队异步安装...', 3500);
   try {
-    const res = await apiFetch('/api/v2/apps/install', {
+    const res = await apiFetch('/api/v2/jobs/install', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
-        id: appId,
+        app_id: appId,
         source_id: sourceId || '',
         target_version: targetVer || '',
         permission_level: permLevel || '',
         force_compat: Boolean(forceCompat)
       })
     });
+    if (res && res.ok && res.job_id) {
+      if (!state.jobTimer) state.jobTimer = setInterval(pollJobs, 600);
+      pollJobs();
+      return;
+    }
     delete state.jobs[appId];
-    toast((res && res.message) || (res && res.ok ? (appId + ' 安装完成') : (appId + ' 安装失败')), 5000);
-    await refreshAll();
+    toast((res && res.message) || (appId + ' 重试启动失败'), 4500);
+    render();
   } catch (e) {
     delete state.jobs[appId];
-    toast('直连安装失败，请检查车机网络后重试', 4500);
+    toast('重试安装失败，请检查车机网络后手动点击安装', 4500);
     render();
-    if (state.drawerApp && document.getElementById('drawerBg').classList.contains('open')) renderDrawer();
   }
 }
 
@@ -2342,6 +2466,18 @@ function renderSafetyModal(as, hookPath) {
       </div>
     </div>
     <div style="margin-top:12px;padding:12px 14px;border-radius:14px;background:rgba(255,255,255,0.03);border:1px solid var(--border);font-size:12px;">
+      <div style="display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap;">
+        <div>
+          <div style="font-size:14px;font-weight:800;">故障诊断与遇错自动上报（零 VIN / 匿名脱敏）</div>
+          <div style="color:var(--muted);margin-top:3px;">开启后当安装报错、守护异常拉起或前端报错时，自动脱敏上传系统资源与最近日志到服务端后台「车机异常上报」面板，方便精准排障。</div>
+        </div>
+        <div style="display:flex;gap:8px;flex-wrap:wrap;">
+          <button class="btn btn-sm ${state.errorReportEnabled ? 'btn-green' : ''}" onclick="toggleErrorReporting()">${state.errorReportEnabled ? '● 遇错自动上报：已开启' : '遇错自动上报：已关闭'}</button>
+          <button class="btn btn-primary btn-sm" onclick="sendManualErrorReport()">立即一键上报诊断日志</button>
+        </div>
+      </div>
+    </div>
+    <div style="margin-top:12px;padding:12px 14px;border-radius:14px;background:rgba(255,255,255,0.03);border:1px solid var(--border);font-size:12px;">
       <div style="font-weight:800;margin-bottom:6px;">实车开机自启入口脚本（免改 SquashFS）</div>
       <pre class="code-block mono" style="margin:0;">/bin/bash ${esc(hookPath)}</pre>
       <div style="color:var(--muted);margin-top:6px;">最近健康确认：<span class="mono">${esc(as.last_healthy_at || '尚未记录')}</span></div>
@@ -2565,7 +2701,20 @@ function connectVehicleWS() {
   } catch (e) {}
 }
 
+window.addEventListener('error', ev => {
+  if (state.errorReportEnabled) {
+    queueFrontendErrorReport('ui-js', '', 1, `${ev.message || 'JS Error'} @ ${ev.filename || ''}:${ev.lineno || 0}`);
+  }
+});
+window.addEventListener('unhandledrejection', ev => {
+  if (state.errorReportEnabled) {
+    const r = ev && ev.reason ? (ev.reason.message || String(ev.reason)) : 'Promise rejection';
+    queueFrontendErrorReport('ui-promise', '', 1, r);
+  }
+});
+
 applyEffectiveTheme();
+updateErrorReportBtn();
 connectVehicleWS();
 refreshAll();
 setInterval(() => {

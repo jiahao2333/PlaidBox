@@ -66,7 +66,7 @@ jq() {
         fi
     done
 
-    local rc=0
+    local rc=0 _ps=()
     if [ "${#files[@]}" -gt 0 ]; then
         local f
         for f in "${files[@]}"; do
@@ -76,40 +76,40 @@ jq() {
             fi
         done
         if [ "${#files[@]}" -eq 1 ]; then
-            if /bin/cat -- "${files[0]}" | /usr/bin/jq "${args[@]}" 9>&- | /bin/cat; then
+            if /bin/cat -- "${files[0]}" 2>/dev/null | /usr/bin/jq "${args[@]}" 8>&- 9>&- | /bin/cat 2>/dev/null; then
                 rc=0
             else
-                rc="${PIPESTATUS[1]:-1}"
-                [ "$rc" -ne 0 ] || rc=1
+                _ps=("${PIPESTATUS[@]}")
+                rc="${_ps[1]:-1}"
             fi
         else
-            if { for f in "${files[@]}"; do /bin/cat -- "$f"; printf '\n'; done; } | /usr/bin/jq "${args[@]}" 9>&- | /bin/cat; then
+            if { for f in "${files[@]}"; do /bin/cat -- "$f" 2>/dev/null; printf '\n'; done; } | /usr/bin/jq "${args[@]}" 8>&- 9>&- | /bin/cat 2>/dev/null; then
                 rc=0
             else
-                rc="${PIPESTATUS[1]:-1}"
-                [ "$rc" -ne 0 ] || rc=1
+                _ps=("${PIPESTATUS[@]}")
+                rc="${_ps[1]:-1}"
             fi
         fi
     elif [ "$has_null_in" -eq 1 ]; then
-        if printf '' | /usr/bin/jq "${args[@]}" 9>&- | /bin/cat; then
+        if printf '' | /usr/bin/jq "${args[@]}" 8>&- 9>&- | /bin/cat 2>/dev/null; then
             rc=0
         else
-            rc="${PIPESTATUS[1]:-1}"
-            [ "$rc" -ne 0 ] || rc=1
+            _ps=("${PIPESTATUS[@]}")
+            rc="${_ps[1]:-1}"
         fi
     else
-        if /bin/cat | /usr/bin/jq "${args[@]}" 9>&- | /bin/cat; then
+        if /bin/cat 2>/dev/null | /usr/bin/jq "${args[@]}" 8>&- 9>&- | /bin/cat 2>/dev/null; then
             rc=0
         else
-            rc="${PIPESTATUS[1]:-1}"
-            [ "$rc" -ne 0 ] || rc=1
+            _ps=("${PIPESTATUS[@]}")
+            rc="${_ps[1]:-1}"
         fi
     fi
     return "$rc"
 }
 
 STORE_DIR="${APPSTORE_DIR:-/opt/games/usr/appstore}"
-CUR_VER="$(cat "$STORE_DIR/current_version" 2>/dev/null | tr -d ' \r\n' || echo "2.8.9")"
+CUR_VER="$(cat "$STORE_DIR/current_version" 2>/dev/null | tr -d ' \r\n' || echo "2.9.0")"
 REL_DIR="$STORE_DIR/releases/$CUR_VER"
 RUN_DIR="/run/appstore"
 STATE_LOCK="$RUN_DIR/state.lock"
@@ -155,6 +155,15 @@ die() {
 install_popup_step() {
     [ "${PLAIDBOX_INSTALL_POPUP:-0}" = "1" ] || return 0
     cmd_popup "$1" "${2:-#94a3b8}" || true
+}
+
+escape_restricted_cgroup() {
+    local cg
+    for cg in /sys/fs/cgroup/memory/cgroup.procs /sys/fs/cgroup/pids/cgroup.procs /sys/fs/cgroup/cgroup.procs; do
+        if [ -w "$cg" ]; then
+            printf '%s\n' "$$" > "$cg" 2>/dev/null || true
+        fi
+    done
 }
 
 acquire_state_lock() {
@@ -245,7 +254,7 @@ ensure_dirs() {
         printf '{"ok":true,"action":"none","rolled_back":false}\n' > "$LAST_UPD_FILE"
     fi
     if [ ! -s "$UI_PREFS_FILE" ] || ! jq -e 'type == "object"' "$UI_PREFS_FILE" >/dev/null 2>&1; then
-        printf '{"theme_mode":"auto","privacy_hide_all_capsules":false,"hidden_capsules":[]}\n' > "$UI_PREFS_FILE"
+        printf '{"theme_mode":"auto","privacy_hide_all_capsules":false,"hidden_capsules":[],"error_report_enabled":false}\n' > "$UI_PREFS_FILE"
     fi
     if [ ! -s "$RUN_UI_PREFS" ] || [ "$UI_PREFS_FILE" -nt "$RUN_UI_PREFS" ]; then
         cp -f "$UI_PREFS_FILE" "${RUN_UI_PREFS}.tmp.$$" 2>/dev/null && chmod 644 "${RUN_UI_PREFS}.tmp.$$" && mv -f "${RUN_UI_PREFS}.tmp.$$" "$RUN_UI_PREFS" || true
@@ -714,7 +723,7 @@ sync_ui_prefs_to_run() {
 }
 
 get_ui_theme_json() {
-    local prefs='{"theme_mode":"auto","privacy_hide_all_capsules":false,"hidden_capsules":[]}'
+    local prefs='{"theme_mode":"auto","privacy_hide_all_capsules":false,"hidden_capsules":[],"error_report_enabled":false}'
     if [ -f "$UI_PREFS_FILE" ]; then prefs="$(cat "$UI_PREFS_FILE" 2>/dev/null || echo "$prefs")"; fi
     local vtheme='{"vehicle_theme":"day","is_day":true,"luma":223,"bg_hex":"#dfe0df","source":"default"}'
     if [ -f "$RUN_UI_THEME" ]; then vtheme="$(cat "$RUN_UI_THEME" 2>/dev/null || echo "$vtheme")"; fi
@@ -730,7 +739,8 @@ get_ui_theme_json() {
             luma: ($v.luma // 223),
             bg_hex: ($v.bg_hex // "#dfe0df"),
             privacy_hide_all_capsules: ($p.privacy_hide_all_capsules == true),
-            hidden_capsules: ($p.hidden_capsules // [])
+            hidden_capsules: ($p.hidden_capsules // []),
+            error_report_enabled: ($p.error_report_enabled == true)
         }
     '
 }
@@ -894,6 +904,75 @@ sync_webapps() {
     fi
 }
 
+# Fast targeted single-app sync (<0.4s): avoids re-copying all webapps & probing unrelated switches during install/remove
+sync_single_webapp() {
+    local bn="$1"
+    ensure_dirs fast
+    snapshot_stock_once
+    if ! is_mounted /usr/tesla/UI/assets/web-apps || ! is_mounted /etc/sandbox.d/vars; then
+        sync_webapps
+        sync_services
+        sync_switches
+        return 0
+    fi
+
+    local src="$WEBAPPS_DIR/$bn"
+    local dst="$RUN_DIR/merged-webapps/$bn"
+    local has_dock="false"
+    if [ "$bn" = "appstore.hub" ]; then
+        has_dock="true"
+    elif [ -d "$src" ] && [ -f "$src/webapp.json" ]; then
+        has_dock="$(jq -r --arg id "$bn" 'if ((.[$id].surfaces // ["dock"]) | index("dock")) != null then "true" else "false" end' "$INSTALLED_FILE" 2>/dev/null || echo "true")"
+    fi
+
+    if [ "$has_dock" = "true" ] && [ -d "$src" ]; then
+        chmod -R u+w "$dst" 2>/dev/null || true
+        rm -rf "$dst"
+        cp -a "$src" "$dst"
+        chmod -R u+w "$dst" 2>/dev/null || true
+        if [ -f "$dst/config" ]; then
+            sed -i \
+                -e "s|^export CHROMIUM_CONFIG_LOCAL_HTTP_DIRECTORY=.*|export CHROMIUM_CONFIG_LOCAL_HTTP_DIRECTORY=\"/usr/tesla/UI/assets/web-apps/${bn}/http\"|g" \
+                -e "s|http://127.0.0.1:49508/index.html|http://127.0.0.1:49508/|g" \
+                "$dst/config"
+        fi
+        if [ "$bn" != "appstore.hub" ]; then
+            local meta level has_net
+            meta="$(jq -c --arg id "$bn" '.[$id] // {}' "$INSTALLED_FILE")"
+            level="$(echo "$meta" | jq -r '.permission_level // "L1"')"
+            has_net="$(echo "$meta" | jq -r 'if (.permission_level == "L4" or ((.permissions // []) | index("net.internet") != null)) then "yes" else "no" end')"
+            if [ "$level" = "L1" ]; then has_net="no"; fi
+            if [ -f "$dst/config" ]; then
+                if [ "$has_net" = "yes" ]; then
+                    sed -i \
+                        -e 's|^export CHROMIUM_CONFIG_SANDBOX_PROFILE=.*|export CHROMIUM_CONFIG_SANDBOX_PROFILE="chromium"|g' \
+                        -e 's|^export CHROMIUM_CONFIG_HTTP_SANDBOX_PROFILE=.*|export CHROMIUM_CONFIG_HTTP_SANDBOX_PROFILE="chromium-webapp-http"|g' \
+                        -e 's|^export CHROMIUM_CONFIG_ADAPTER_SANDBOX_PROFILE=.*|export CHROMIUM_CONFIG_ADAPTER_SANDBOX_PROFILE="chromium-webapp-adapter"|g' \
+                        "$dst/config"
+                else
+                    sed -i \
+                        -e 's|^export CHROMIUM_CONFIG_SANDBOX_PROFILE=.*|export CHROMIUM_CONFIG_SANDBOX_PROFILE="chromium-nointernet"|g' \
+                        -e 's|^export CHROMIUM_CONFIG_HTTP_SANDBOX_PROFILE=.*|export CHROMIUM_CONFIG_HTTP_SANDBOX_PROFILE="chromium-webapp-http-nointernet"|g' \
+                        -e 's|^export CHROMIUM_CONFIG_ADAPTER_SANDBOX_PROFILE=.*|export CHROMIUM_CONFIG_ADAPTER_SANDBOX_PROFILE="chromium-webapp-adapter-nointernet"|g' \
+                        "$dst/config"
+                fi
+            fi
+            if [ -d "$dst/http" ]; then
+                generate_bridge_js "$bn" "$dst/http/appstore-bridge.js"
+            fi
+        fi
+        chmod -R u+rwX,go+rX "$dst" 2>/dev/null || true
+    elif [ ! -d "$RUN_DIR/stock/web-apps/$bn" ]; then
+        chmod -R u+w "$dst" 2>/dev/null || true
+        rm -rf "$dst"
+    fi
+
+    sync_services
+    sync_one_switch "$bn"
+    start_daemon
+    start_statusbar
+}
+
 stop_service_one() {
     local app_id="$1" mode="${2:-stop}"
     local app_dir=""
@@ -907,7 +986,7 @@ stop_service_one() {
         mkdir -p "$RUN_DIR/bin"
         cp -f "$app_dir/backend/helper.sh" "$hstop"
         chmod 755 "$hstop"
-        APPSTORE_LOCK_HELD=0 timeout 5 /bin/bash "$hstop" "on-${mode}" >/dev/null 2>&1 9>&- || true
+        APPSTORE_LOCK_HELD=0 timeout 5 /bin/bash "$hstop" "on-${mode}" >/dev/null 2>&1 8>&- 9>&- || true
         rm -f "$hstop"
     fi
     if [ -n "$app_dir" ] && [ -f "$app_dir/service/stop" ]; then
@@ -915,7 +994,7 @@ stop_service_one() {
         mkdir -p "$RUN_DIR/bin"
         cp -f "$app_dir/service/stop" "$sstop"
         chmod 755 "$sstop"
-        APPSTORE_LOCK_HELD=0 timeout 5 /bin/bash "$sstop" "$mode" >/dev/null 2>&1 9>&- || true
+        APPSTORE_LOCK_HELD=0 timeout 5 /bin/bash "$sstop" "$mode" >/dev/null 2>&1 8>&- 9>&- || true
         rm -f "$sstop"
     fi
 
@@ -987,7 +1066,7 @@ sync_services() {
             (
                 APPSTORE_LOCK_HELD=0
                 export APPSTORE_LOCK_HELD
-                exec </dev/null >> "/var/log/appstore-svc-${app_id}.log" 2>&1 9>&-
+                exec </dev/null >> "/var/log/appstore-svc-${app_id}.log" 2>&1 8>&- 9>&-
                 setsid /bin/bash "$dst/run" &
                 echo "$!" > "$pfile"
             )
@@ -996,6 +1075,7 @@ sync_services() {
 }
 
 start_statusbar() {
+    escape_restricted_cgroup
     local src_bin="$REL_DIR/bin/plaidbox-statusbar"
     if [ ! -f "$src_bin" ]; then src_bin="$STORE_DIR/bin/plaidbox-statusbar"; fi
     if [ -f "$STATUSBAR_PIDFILE" ]; then
@@ -1021,7 +1101,7 @@ start_statusbar() {
         APPSTORE_LOCK_HELD=0
         DISPLAY=:0
         export APPSTORE_LOCK_HELD DISPLAY
-        exec </dev/null >> "$STATUSBAR_LOG" 2>&1 9>&-
+        exec </dev/null >> "$STATUSBAR_LOG" 2>&1 8>&- 9>&-
         nohup "$RUN_DIR/bin/plaidbox-statusbar" &
         echo "$!" > "$STATUSBAR_PIDFILE"
     )
@@ -1261,9 +1341,10 @@ cmd_prefs_set() {
     acquire_state_lock
     local req="${1:-}"
     [ -f "$req" ] || die_json 1 "缺少偏好设置参数"
-    local has_tm tm has_ha ha
+    local has_tm tm has_ha ha has_er er
     has_tm="$(jq -r 'has("theme_mode")' "$req")"
     has_ha="$(jq -r 'has("privacy_hide_all_capsules")' "$req")"
+    has_er="$(jq -r 'has("error_report_enabled")' "$req")"
     local tmp="${UI_PREFS_FILE}.tmp.$$"
     cp -f "$UI_PREFS_FILE" "$tmp"
     if [ "$has_tm" = "true" ]; then
@@ -1278,6 +1359,10 @@ cmd_prefs_set() {
         ha="$(jq -r 'if .privacy_hide_all_capsules == true then "true" else "false" end' "$req")"
         jq --argjson h "$ha" '.privacy_hide_all_capsules = $h' "$tmp" > "${tmp}.2" && mv -f "${tmp}.2" "$tmp"
     fi
+    if [ "$has_er" = "true" ]; then
+        er="$(jq -r 'if .error_report_enabled == true then "true" else "false" end' "$req")"
+        jq --argjson e "$er" '.error_report_enabled = $e' "$tmp" > "${tmp}.2" && mv -f "${tmp}.2" "$tmp"
+    fi
     mv -f "$tmp" "$UI_PREFS_FILE"
     sync_ui_prefs_to_run
     local ut
@@ -1289,8 +1374,14 @@ cmd_prefs_set() {
             day)   msg="主题已切换为：强制日间模式" ;;
             night) msg="主题已切换为：强制夜间模式" ;;
         esac
+    elif [ "$has_er" = "true" ]; then
+        if [ "$er" = "true" ]; then
+            msg="已开启遇错自动上报（异常发生时自动脱敏回传诊断日志）"
+        else
+            msg="已关闭遇错自动上报"
+        fi
     fi
-    jq -n --argjson ut "$ut" --arg msg "$msg" '{ok:true, ui_theme:$ut, message:$msg}'
+    jq -n --argjson ut "$ut" --arg msg "$msg" '{ok:true, ui_theme:$ut, error_report_enabled:($ut.error_report_enabled == true), message:$msg}'
 }
 
 cmd_capsule_visibility() {
@@ -1544,7 +1635,7 @@ cmd_switch_toggle() {
             (
                 APPSTORE_LOCK_HELD=0
                 export APPSTORE_LOCK_HELD
-                exec </dev/null >> "/var/log/appstore-svc-${app_id}.log" 2>&1 9>&-
+                exec </dev/null >> "/var/log/appstore-svc-${app_id}.log" 2>&1 8>&- 9>&-
                 setsid /bin/bash "$dst/run" &
                 echo "$!" > "$pfile"
             )
@@ -1585,6 +1676,7 @@ cmd_switch_toggle() {
 }
 
 start_daemon() {
+    escape_restricted_cgroup
     local src_bin="$REL_DIR/bin/appstore-daemon"
     [ -f "$src_bin" ] || src_bin="$STORE_DIR/bin/appstore-daemon"
 
@@ -1612,7 +1704,7 @@ start_daemon() {
     (
         APPSTORE_LOCK_HELD=0
         export APPSTORE_LOCK_HELD
-        exec </dev/null >> "$DAEMON_LOG" 2>&1 9>&-
+        exec </dev/null >> "$DAEMON_LOG" 2>&1 8>&- 9>&-
         nohup "$RUN_DIR/bin/appstore-daemon" &
         echo "$!" > "$DAEMON_PIDFILE"
     )
@@ -1900,6 +1992,7 @@ cmd_autostart_set() {
 }
 
 cmd_enable() {
+    escape_restricted_cgroup
     ensure_dirs
     acquire_state_lock
     local force=0 skip_usb=0 arg
@@ -2507,7 +2600,7 @@ install_extracted_pkg() {
         }
     ' "$INSTALLED_FILE" > "$tmp" && mv -f "$tmp" "$INSTALLED_FILE"
 
-    cmd_sync >/dev/null
+    sync_single_webapp "$app_id" >/dev/null
     jq -n --arg id "$app_id" --arg ver "$pver" --arg lv "$eff_level" --arg msg "$note" \
           --arg rbv "$rb_ver" --argjson nrl "$needs_reload" \
         '{ok:true, id:$id, version:$ver, permission_level:$lv, rollback_version:(if $rbv == "" then null else $rbv end), needs_ui_reload:$nrl, message:$msg}'
@@ -2602,8 +2695,13 @@ cmd_app_install() {
     fi
 
     local tmpd
-    tmpd="$(mktemp -d /run/appstore/unpack.XXXXXX)"
-    tar -xzf "$pkg_file" -C "$tmpd"
+    mkdir -p "$STORE_DIR/staging"
+    tmpd="$(mktemp -d "$STORE_DIR/staging/unpack.sync.XXXXXX")"
+    if ! tar -xzf "$pkg_file" -C "$tmpd" 2>/dev/null; then
+        rm -rf "$tmpd"
+        report_auto_error_bg "app-install" "$app_id" 1 "安装包 tar.gz 解压失败"
+        die_json 1 "安装包 tar.gz 解压失败"
+    fi
     local top
     top="$(find "$tmpd" -mindepth 1 -maxdepth 1 -type d | head -n 1 || true)"
     if [ -z "$top" ] || [ "$(basename "$top")" != "$app_id" ]; then
@@ -2638,7 +2736,7 @@ cmd_app_set_permission() {
     jq --arg id "$app_id" --arg lv "$new_level" --argjson perms "$new_perms" --arg tok "$new_tok" '
         .[$id] |= (. + {permission_level:$lv, permissions:$perms, bridge_token:$tok})
     ' "$INSTALLED_FILE" > "$tmp" && mv -f "$tmp" "$INSTALLED_FILE"
-    cmd_sync >/dev/null
+    sync_single_webapp "$app_id" >/dev/null
     jq -n --arg id "$app_id" --arg lv "$new_level" \
         '{ok:true, id:$id, permission_level:$lv, message:("已将 " + $id + " 权限调整为 " + $lv + "，重新打开应用即生效")}'
 }
@@ -2700,7 +2798,7 @@ cmd_app_remove() {
     local tmp="${INSTALLED_FILE}.tmp.$$"
     jq --arg id "$app_id" 'del(.[$id])' "$INSTALLED_FILE" > "$tmp" && mv -f "$tmp" "$INSTALLED_FILE"
     [ "$removed" -eq 1 ] || die_json 1 "应用未安装: $app_id"
-    cmd_sync >/dev/null
+    sync_single_webapp "$app_id" >/dev/null
     local rmsg="已卸载 ${app_id}，点击「刷新车机 UI」立即生效"
     if [ "$had_dock" != "true" ]; then
         rmsg="已卸载免图标组件 ${app_id}（已即时清理，无需刷新车机 UI）"
@@ -2776,7 +2874,7 @@ cmd_app_rollback() {
     ' "$INSTALLED_FILE" > "$tmp" && mv -f "$tmp" "$INSTALLED_FILE"
 
     rm -rf "$ROLLBACK_DIR/$app_id"
-    cmd_sync >/dev/null
+    sync_single_webapp "$app_id" >/dev/null
     jq -n --arg id "$app_id" --arg ver "$prev_ver" --arg nm "${prev_name:-$app_id}" --argjson nrl "$needs_reload" \
         '{ok:true, id:$id, version:$ver, needs_ui_reload:$nrl, message:("已将 " + $nm + " 回退至上一版本 v" + $ver + "（配置数据保留，伴生服务已热重启）")}'
 }
@@ -3054,7 +3152,7 @@ cmd_job_start_install() {
     (
         APPSTORE_LOCK_HELD=0
         export APPSTORE_LOCK_HELD
-        exec </dev/null >> "$JOBS_LOG" 2>&1 9>&-
+        exec </dev/null >> "$JOBS_LOG" 2>&1 8>&- 9>&-
         setsid /bin/bash "$STORE_DIR/bin/appstore-ctl.sh" job-worker-install "$jid" &
         local wpid="$!"
         printf '%s\n' "$wpid" > "$JOBS_DIR/${jid}.pid.tmp.$$" && mv -f "$JOBS_DIR/${jid}.pid.tmp.$$" "$JOBS_DIR/${jid}.pid"
@@ -3127,6 +3225,7 @@ JW_PFILE=""
 JW_SPEC=""
 JW_PART_FILE=""
 JW_INST_TMP=""
+JW_UNPACK_DIR=""
 JW_LAST_LINE=0
 
 job_worker_cleanup_trap() {
@@ -3135,14 +3234,17 @@ job_worker_cleanup_trap() {
     if [ "${JW_TERMINAL_WRITTEN:-0}" -ne 1 ] && [ -n "${JW_JID:-}" ]; then
         local reason="后台下载异常中断 (line=${JW_LAST_LINE:-0}, rc=${exit_rc})，请点击重试"
         write_job_json "$JW_JID" "${JW_APP_ID:-unknown}" "${JW_SID:-official}" "${JW_PVER:-}" "error" "下载中断" 0 0 "${JW_TOTAL_SZ:-0}" 0 true false "$reason" "${JW_STARTED_AT:-}" "$(date +%s)" 2>/dev/null || true
+        report_auto_error_bg "job-crash" "${JW_APP_ID:-unknown}" "$exit_rc" "$reason"
     fi
     if [ -n "${JW_PFILE:-}" ]; then rm -f "$JW_PFILE" 2>/dev/null || true; fi
     if [ -n "${JW_SPEC:-}" ]; then rm -f "$JW_SPEC" 2>/dev/null || true; fi
     if [ -n "${JW_PART_FILE:-}" ]; then rm -f "$JW_PART_FILE" 2>/dev/null || true; fi
     if [ -n "${JW_INST_TMP:-}" ]; then rm -f "$JW_INST_TMP" 2>/dev/null || true; fi
+    if [ -n "${JW_UNPACK_DIR:-}" ]; then rm -rf "$JW_UNPACK_DIR" 2>/dev/null || true; fi
 }
 
 cmd_job_worker_install() {
+    escape_restricted_cgroup
     ensure_dirs fast
     JW_TERMINAL_WRITTEN=0
     JW_LAST_LINE=0
@@ -3151,6 +3253,7 @@ cmd_job_worker_install() {
     JW_PFILE="$JOBS_DIR/${JW_JID}.pid"
     JW_PART_FILE="$CACHE_DIR/pkgs/.${JW_JID}.part"
     JW_INST_TMP="$RUN_DIR/inst.${JW_JID}.out"
+    JW_UNPACK_DIR=""
     local jid="$JW_JID"
     local spec="$JW_SPEC"
     local pfile="$JW_PFILE"
@@ -3181,6 +3284,20 @@ cmd_job_worker_install() {
     JW_SID="$sid"
     JW_PVER="$pver"
     JW_TOTAL_SZ="${total_sz:-0}"
+
+    # Serialize multi-app burst installs cleanly via job-worker.lock so RAM, bandwidth & state.lock never thrash
+    exec 8>"$RUN_DIR/job-worker.lock"
+    local q_waits=0
+    while ! flock -x -w 2 8; do
+        q_waits=$((q_waits + 1))
+        write_job_json "$jid" "$app_id" "$sid" "$pver" "queued" "排队等待安装" 1 0 "${total_sz:-0}" 0 false null "前方应用正在安装，排队依次执行中..." "$started_at" 0
+        if [ "$q_waits" -ge 180 ]; then
+            JW_TERMINAL_WRITTEN=1
+            write_job_json "$jid" "$app_id" "$sid" "$pver" "error" "排队超时" 0 0 "${total_sz:-0}" 0 true false "安装队列等待超时，请重试" "$started_at" "$(date +%s)"
+            report_auto_error_bg "job-queue-timeout" "$app_id" 124 "安装队列等待超时"
+            exit 1
+        fi
+    done
 
     if [ -z "$perm_override" ] && [ "$strust" = "unverified" ]; then
         perm_override="L1"
@@ -3278,6 +3395,7 @@ cmd_job_worker_install() {
             rm -f "$spec"
             JW_TERMINAL_WRITTEN=1
             write_job_json "$jid" "$app_id" "$sid" "$pver" "error" "下载失败" 0 0 "${total_sz:-0}" 0 true false "下载安装包失败: $purl" "$started_at" "$(date +%s)"
+            report_auto_error_bg "job-download" "$app_id" 1 "下载安装包失败: $purl"
             exit 1
         fi
     fi
@@ -3305,6 +3423,7 @@ cmd_job_worker_install() {
             rm -f "$pkg_file" "$spec"
             JW_TERMINAL_WRITTEN=1
             write_job_json "$jid" "$app_id" "$sid" "$pver" "error" "校验失败" 92 "$cur_bytes" "$total_sz" 0 true false "安装包 SHA-256 校验失败（已重新同步软件源核验仍不匹配，疑似被篡改）" "$started_at" "$(date +%s)"
+            report_auto_error_bg "job-sha256" "$app_id" 43 "安装包 SHA-256 校验失败"
             exit 1
         fi
     fi
@@ -3312,19 +3431,25 @@ cmd_job_worker_install() {
     write_job_json "$jid" "$app_id" "$sid" "$pver" "installing" "解压并挂载应用" 96 "$cur_bytes" "$total_sz" "$spd" false null "正在解压并挂载应用到车机..." "$started_at" 0
 
     local tmpd
-    tmpd="$(mktemp -d /run/appstore/unpack.XXXXXX)"
-    if ! tar -xzf "$pkg_file" -C "$tmpd" 2>/dev/null; then
+    mkdir -p "$STORE_DIR/staging"
+    tmpd="$(mktemp -d "$STORE_DIR/staging/unpack.${jid}.XXXXXX")"
+    JW_UNPACK_DIR="$tmpd"
+    if ! tar -xzf "$pkg_file" -C "$tmpd" 2>>"$JOBS_LOG"; then
         rm -rf "$tmpd" "$spec"
+        JW_UNPACK_DIR=""
         JW_TERMINAL_WRITTEN=1
         write_job_json "$jid" "$app_id" "$sid" "$pver" "error" "解压失败" 96 "$cur_bytes" "$total_sz" 0 true false "安装包 tar.gz 解压失败" "$started_at" "$(date +%s)"
+        report_auto_error_bg "job-unpack" "$app_id" 1 "安装包 tar.gz 解压失败"
         exit 1
     fi
     local top
     top="$(find "$tmpd" -mindepth 1 -maxdepth 1 -type d | head -n 1 || true)"
     if [ -z "$top" ] || [ "$(basename "$top")" != "$app_id" ]; then
         rm -rf "$tmpd" "$spec"
+        JW_UNPACK_DIR=""
         JW_TERMINAL_WRITTEN=1
         write_job_json "$jid" "$app_id" "$sid" "$pver" "error" "包结构无效" 96 "$cur_bytes" "$total_sz" 0 true false "安装包顶层目录名必须为 ${app_id}" "$started_at" "$(date +%s)"
+        report_auto_error_bg "job-manifest" "$app_id" 1 "安装包顶层目录名无效"
         exit 1
     fi
 
@@ -3332,6 +3457,7 @@ cmd_job_worker_install() {
     install_extracted_pkg "$top" "$app_id" "$sid" "$pub_fp" "$perm_override" > "$JW_INST_TMP" 2>>"$JOBS_LOG" || inst_rc=$?
     inst_out="$(cat "$JW_INST_TMP" 2>/dev/null || true)"
     rm -rf "$tmpd" "$spec" "$JW_INST_TMP"
+    JW_UNPACK_DIR=""
 
     JW_TERMINAL_WRITTEN=1
     if [ "$inst_rc" -eq 0 ]; then
@@ -3344,6 +3470,7 @@ cmd_job_worker_install() {
         err_msg="$(echo "$inst_out" | jq -r '.message // empty' 2>/dev/null || echo "$inst_out")"
         if [ -z "$err_msg" ]; then err_msg="安装过程返回错误 (rc=$inst_rc)"; fi
         write_job_json "$jid" "$app_id" "$sid" "$pver" "error" "安装失败" 96 "$cur_bytes" "$total_sz" 0 true false "$err_msg" "$started_at" "$(date +%s)"
+        report_auto_error_bg "job-install" "$app_id" "$inst_rc" "$err_msg"
     fi
 }
 
@@ -4635,8 +4762,213 @@ cmd_status_json() {
             last_self_update: $last_update,
             autostart: $autostart,
             vehicle_profile: $vprof,
-            ui_theme: $utheme
+            ui_theme: $utheme,
+            error_report_enabled: ($utheme.error_report_enabled == true)
         }'
+}
+
+# --- Subsystem D: Opt-In Sanitized Error Reporting & Diagnostics ---
+is_error_report_enabled() {
+    [ -f "$UI_PREFS_FILE" ] || return 1
+    local en
+    en="$(jq -r 'if .error_report_enabled == true then "true" else "false" end' "$UI_PREFS_FILE" 2>/dev/null || echo "false")"
+    [ "$en" = "true" ]
+}
+
+resolve_error_report_endpoint() {
+    local off_url=""
+    if [ -f "$SOURCES_FILE" ]; then
+        off_url="$(jq -r '(.sources[] | select(.id == "official") | .url) // ""' "$SOURCES_FILE" 2>/dev/null | head -n1 || true)"
+    fi
+    if [[ "$off_url" =~ ^(https?://[^/]+) ]]; then
+        printf '%s/api/v2/telemetry/error-report\n' "${BASH_REMATCH[1]}"
+        return 0
+    fi
+    return 1
+}
+
+sanitize_diag_text() {
+    # Strip secrets, tokens, passwords, private keys and 17-char VINs before upload
+    sed -E \
+        -e 's/(bridge_token|auth_key|temp_pwd|password|token|Authorization|secret)([[:space:]]*[:=][[:space:]]*["'"'"']?)[^"'"'"'[:space:],;}]+/\1\2[REDACTED]/gi' \
+        -e 's/\b[A-HJ-NPR-Z0-9]{17}\b/[VIN_REDACTED]/g' \
+        -e '/-----BEGIN .*PRIVATE KEY-----/,/-----END .*PRIVATE KEY-----/d'
+}
+
+send_error_report_now() {
+    local source="${1:-unknown}" app_id="${2:-}" exit_code="${3:-0}" err_msg="${4:-}" force="${5:-false}" extra_ctx="${6:-}"
+    ensure_dirs fast
+    if [ "$force" != "true" ] && ! is_error_report_enabled; then
+        jq -n '{ok:true, skipped:true, reason:"disabled", message:"遇错自动上报开关未开启"}'
+        return 0
+    fi
+
+    local endpoint
+    if ! endpoint="$(resolve_error_report_endpoint)"; then
+        jq -n '{ok:false, message:"未配置有效的官方服务端地址，无法上报诊断"}'
+        return 1
+    fi
+
+    # Deduplicate identical automatic reports within 60 seconds
+    local now_s sig_key
+    now_s="$(date +%s)"
+    sig_key="$(printf '%s|%s|%s|%s' "$source" "$app_id" "$exit_code" "${err_msg:0:120}" | sha256sum | awk '{print $1}')"
+    if [ "$force" != "true" ] && [ -f "$RUN_DIR/err_dedup.cache" ]; then
+        local prev_line prev_sig prev_ts
+        prev_line="$(cat "$RUN_DIR/err_dedup.cache" 2>/dev/null || true)"
+        prev_sig="${prev_line%% *}"
+        prev_ts="${prev_line#* }"
+        if [ "$prev_sig" = "$sig_key" ] && [[ "$prev_ts" =~ ^[0-9]+$ ]] && [ $((now_s - prev_ts)) -lt 60 ]; then
+            jq -n '{ok:true, skipped:true, reason:"deduplicated", message:"60 秒内相同错误已上报"}'
+            return 0
+        fi
+    fi
+    printf '%s %s\n' "$sig_key" "$now_s" > "$RUN_DIR/err_dedup.cache" 2>/dev/null || true
+
+    local rid vprof plat vmod fw gear run_tot run_free run_pct opt_free mem_avail xpin_st cgrp_txt inst_list
+    rid="err-$(date +%Y%m%d%H%M%S)-$(openssl rand -hex 3 2>/dev/null || echo $$)"
+    vprof="$(detect_vehicle_profile 2>/dev/null || echo '{}')"
+    plat="$(echo "$vprof" | jq -r '.platform // "infoz"' 2>/dev/null || echo "infoz")"
+    vmod="$(echo "$vprof" | jq -r '.vehicle_model // "3"' 2>/dev/null || echo "3")"
+    fw="$(echo "$vprof" | jq -r '.firmware_version // ""' 2>/dev/null || true)"
+    gear="$(get_gear_state 2>/dev/null || echo "P")"
+    read -r run_tot run_free run_pct <<< "$(df -Pm /run 2>/dev/null | awk 'NR==2 {gsub(/%/,"",$5); print $2, $4, $5}' || echo '0 0 0')"
+    opt_free="$(df -Pm /opt/games/usr 2>/dev/null | awk 'NR==2 {print $4}' || echo 0)"
+    mem_avail="$(awk '/MemAvailable:/ {print int($2/1024)}' /proc/meminfo 2>/dev/null || echo 0)"
+    xpin_st="$(cat /sys/kernel/security/xpin/enforce 2>/dev/null | tr -d ' \r\n' || echo "absent")"
+    cgrp_txt="$(grep -E '(memory|pids|0::)' /proc/self/cgroup 2>/dev/null | tr '\n' ';' | cut -c1-180 || true)"
+    inst_list="$(jq -c 'to_entries | map("\(.key)@\(.value.version // "?")(\(.value.permission_level // "L1"))")' "$INSTALLED_FILE" 2>/dev/null || echo '[]')"
+
+    local d_log j_log s_log svc_log app_ver=""
+    d_log="$(tail -n 25 "$DAEMON_LOG" 2>/dev/null | sanitize_diag_text | tail -c 3072 || true)"
+    j_log="$(tail -n 25 "$JOBS_LOG" 2>/dev/null | sanitize_diag_text | tail -c 3072 || true)"
+    s_log="$(tail -n 15 "$STATUSBAR_LOG" 2>/dev/null | sanitize_diag_text | tail -c 2048 || true)"
+    svc_log=""
+    if [ -n "$app_id" ] && valid_id "$app_id"; then
+        app_ver="$(jq -r --arg id "$app_id" '.[$id].version // ""' "$INSTALLED_FILE" 2>/dev/null || true)"
+        if [ -f "/var/log/appstore-svc-${app_id}.log" ]; then
+            svc_log="$(tail -n 20 "/var/log/appstore-svc-${app_id}.log" 2>/dev/null | sanitize_diag_text | tail -c 2048 || true)"
+        fi
+    fi
+
+    local clean_msg clean_ctx
+    clean_msg="$(printf '%s' "$err_msg" | sanitize_diag_text | cut -c1-600)"
+    clean_ctx="$(printf '%s' "$extra_ctx" | sanitize_diag_text | cut -c1-800)"
+    case "$exit_code" in ''|*[!0-9-]*) exit_code=0 ;; esac
+    case "$run_tot" in ''|*[!0-9]*) run_tot=0 ;; esac
+    case "$run_free" in ''|*[!0-9]*) run_free=0 ;; esac
+    case "$run_pct" in ''|*[!0-9]*) run_pct=0 ;; esac
+    case "$opt_free" in ''|*[!0-9]*) opt_free=0 ;; esac
+    case "$mem_avail" in ''|*[!0-9]*) mem_avail=0 ;; esac
+
+    local payload
+    payload="$(jq -nc \
+        --arg rid "$rid" \
+        --arg src "$source" \
+        --arg aid "$app_id" \
+        --arg aver "$app_ver" \
+        --argjson ec "$exit_code" \
+        --arg msg "$clean_msg" \
+        --arg ctx "$clean_ctx" \
+        --arg sver "$CUR_VER" \
+        --arg dver "${APPSTORE_DAEMON_VERSION:-$CUR_VER}" \
+        --arg plat "$plat" \
+        --arg vmod "$vmod" \
+        --arg fw "$fw" \
+        --arg gear "$gear" \
+        --argjson rtot "$run_tot" \
+        --argjson rfree "$run_free" \
+        --argjson rpct "$run_pct" \
+        --argjson ofree "$opt_free" \
+        --argjson mavail "$mem_avail" \
+        --arg xpin "$xpin_st" \
+        --arg cgrp "$cgrp_txt" \
+        --argjson inst "$inst_list" \
+        --arg dlog "$d_log" \
+        --arg jlog "$j_log" \
+        --arg slog "$s_log" \
+        --arg svclog "$svc_log" \
+        --arg ts "$(date -Iseconds)" \
+        '{
+            report_id: $rid,
+            source: $src,
+            app_id: $aid,
+            app_version: $aver,
+            exit_code: $ec,
+            error_message: $msg,
+            store_version: $sver,
+            daemon_version: $dver,
+            platform: $plat,
+            vehicle_model: $vmod,
+            firmware_version: $fw,
+            ts: $ts,
+            diagnostics: {
+                gear: $gear,
+                run_total_mb: $rtot,
+                run_free_mb: $rfree,
+                run_used_pct: $rpct,
+                opt_free_mb: $ofree,
+                mem_avail_mb: $mavail,
+                xpin_enforce: $xpin,
+                cgroup: $cgrp,
+                installed_apps: $inst,
+                extra_context: $ctx,
+                daemon_log: $dlog,
+                jobs_log: $jlog,
+                statusbar_log: $slog,
+                service_log: $svclog
+            }
+        }')"
+
+    local chdr resp=""
+    chdr="$(plaidbox_client_hdr 2>/dev/null || echo "PlaidBox/${CUR_VER}")"
+    if resp="$(curl -fsSL --connect-timeout 4 --max-time 8 -X POST \
+        -H "Content-Type: application/json" \
+        -H "X-PlaidBox-Client: $chdr" \
+        --data-binary "$payload" \
+        "$endpoint" 2>/dev/null)"; then
+        local srv_rid
+        srv_rid="$(printf '%s' "$resp" | jq -r '.report_id // empty' 2>/dev/null || true)"
+        jq -n --arg rid "${srv_rid:-$rid}" '{ok:true, uploaded:true, report_id:$rid, message:("诊断日志已脱敏上报至服务端 (#" + $rid + ")")}'
+        return 0
+    fi
+    jq -n --arg rid "$rid" '{ok:false, uploaded:false, report_id:$rid, message:"上报服务端暂不可达，已跳过（不影响正常使用）"}'
+    return 1
+}
+
+report_auto_error_bg() {
+    local source="${1:-unknown}" app_id="${2:-}" exit_code="${3:-1}" err_msg="${4:-}"
+    is_error_report_enabled || return 0
+    (
+        APPSTORE_LOCK_HELD=0
+        export APPSTORE_LOCK_HELD
+        exec </dev/null >/dev/null 2>&1 8>&- 9>&-
+        send_error_report_now "$source" "$app_id" "$exit_code" "$err_msg" "false" "" >/dev/null 2>&1 || true
+    ) &
+}
+
+cmd_error_report() {
+    ensure_dirs fast
+    local req="${1:-}"
+    [ -f "$req" ] || die_json 1 "缺少错误上报内容"
+    local src aid ec msg force ctx
+    src="$(jq -r '.source // "ui"' "$req" 2>/dev/null || echo "ui")"
+    aid="$(jq -r '.app_id // ""' "$req" 2>/dev/null || true)"
+    ec="$(jq -r '.exit_code // 0' "$req" 2>/dev/null || echo 0)"
+    msg="$(jq -r '.error_message // .message // "车机主动上报诊断"' "$req" 2>/dev/null || echo "车机主动上报诊断")"
+    force="$(jq -r 'if .force == true then "true" else "false" end' "$req" 2>/dev/null || echo "false")"
+    ctx="$(jq -r '.context // ""' "$req" 2>/dev/null || true)"
+    send_error_report_now "$src" "$aid" "$ec" "$msg" "$force" "$ctx"
+}
+
+cmd_report_auto_error() {
+    local src="${1:-watchdog}" aid="${2:-}" ec="${3:-1}" msg="${4:-守护进程异常退出后已自动拉起}"
+    if [ "$src" = "daemon-crash" ] && [ -z "${4:-}" ]; then
+        msg="appstore-daemon 异常退出，已由 plaidbox-statusbar 互看门狗自动拉起"
+    elif [ "$src" = "statusbar-crash" ] && [ -z "${4:-}" ]; then
+        msg="plaidbox-statusbar 异常退出，已由 appstore-daemon 互看门狗自动拉起"
+    fi
+    send_error_report_now "$src" "$aid" "$ec" "$msg" "false" "" >/dev/null 2>&1 || true
 }
 
 cmd_list() {
@@ -4662,7 +4994,10 @@ case "${1:-help}" in
     enable)                shift; cmd_enable "$@" ;;
     boot-enable)           cmd_boot_enable ;;
     confirm-boot-healthy)  cmd_confirm_boot_healthy ;;
+    ensure-daemon)         ensure_dirs; start_daemon ;;
     ensure-statusbar)      ensure_dirs; start_statusbar ;;
+    error-report)          cmd_error_report "${2:-}" ;;
+    report-auto-error)     cmd_report_auto_error "${2:-}" "${3:-}" "${4:-1}" "${5:-}" ;;
     autostart-json)        cmd_autostart_json ;;
     autostart-set)         cmd_autostart_set "${2:-}" ;;
     statusbar-json)        cmd_statusbar_json ;;

@@ -38,7 +38,7 @@
 #include <unistd.h>
 
 #ifndef APPSTORE_VERSION
-#define APPSTORE_VERSION "2.8.9"
+#define APPSTORE_VERSION "2.9.0"
 #endif
 
 #define STATUS_DIR     "/run/appstore/statusbar"
@@ -319,7 +319,7 @@ static void extract_16hex_fallback(const char *src, char *out, size_t cap) {
 }
 
 static void spawn_ctl(const char *subcmd, const char *app_id, const char *action) {
-    if (!subcmd || !*subcmd || !app_id || !*app_id || !action || !*action) return;
+    if (!subcmd || !*subcmd) return;
     pid_t pid = fork();
     if (pid == 0) {
         if (fork() == 0) {
@@ -337,7 +337,20 @@ static void spawn_ctl(const char *subcmd, const char *app_id, const char *action
             }
             signal(SIGCHLD, SIG_DFL);
             signal(SIGPIPE, SIG_DFL);
-            char *argv[] = { "bash", CTL_SCRIPT, (char *)subcmd, (char *)app_id, (char *)action, NULL };
+            signal(SIGTERM, SIG_DFL);
+            signal(SIGINT, SIG_DFL);
+            {
+                int ofd = open("/proc/self/oom_score_adj", O_WRONLY | O_CLOEXEC);
+                if (ofd >= 0) { ssize_t _w = write(ofd, "0\n", 2); (void)_w; close(ofd); }
+            }
+            char *argv[6];
+            int ai = 0;
+            argv[ai++] = "bash";
+            argv[ai++] = CTL_SCRIPT;
+            argv[ai++] = (char *)subcmd;
+            if (app_id && *app_id) argv[ai++] = (char *)app_id;
+            if (action && *action) argv[ai++] = (char *)action;
+            argv[ai] = NULL;
             char *envp[] = {
                 "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
                 "HOME=/root",
@@ -1554,6 +1567,37 @@ static int run_self_test(void) {
     return 0;
 }
 
+static void escape_restricted_cgroup_and_oom(int oom_adj) {
+    char pbuf[32];
+    int plen = snprintf(pbuf, sizeof(pbuf), "%d\n", (int)getpid());
+    if (plen > 0) {
+        const char *cgs[] = {
+            "/sys/fs/cgroup/memory/cgroup.procs",
+            "/sys/fs/cgroup/pids/cgroup.procs",
+            "/sys/fs/cgroup/cgroup.procs",
+            NULL
+        };
+        for (int i = 0; cgs[i]; i++) {
+            int cfd = open(cgs[i], O_WRONLY | O_CLOEXEC);
+            if (cfd >= 0) {
+                ssize_t _w = write(cfd, pbuf, (size_t)plen);
+                (void)_w;
+                close(cfd);
+            }
+        }
+    }
+    char obuf[16];
+    int olen = snprintf(obuf, sizeof(obuf), "%d\n", oom_adj);
+    if (olen > 0) {
+        int ofd = open("/proc/self/oom_score_adj", O_WRONLY | O_CLOEXEC);
+        if (ofd >= 0) {
+            ssize_t _w = write(ofd, obuf, (size_t)olen);
+            (void)_w;
+            close(ofd);
+        }
+    }
+}
+
 int main(int argc, char **argv) {
     if (argc >= 2) {
         if (strcmp(argv[1], "--version") == 0) { printf("%s\n", APPSTORE_VERSION); return 0; }
@@ -1564,6 +1608,7 @@ int main(int argc, char **argv) {
     signal(SIGINT, handle_sig);
     signal(SIGPIPE, SIG_IGN);
     /* Keep SIGCHLD as SIG_DFL so child timeout/waitpid works cleanly; spawn_ctl double-forks. */
+    escape_restricted_cgroup_and_oom(-400);
 
     /* Kernel-enforced single-instance flock (O_CLOEXEC prevents child inheritance) */
     mkdir("/run/appstore", 0755);
@@ -1651,6 +1696,8 @@ int main(int argc, char **argv) {
     int sel_item = 0;
     char edit_nwid[24] = "";
     uint64_t last_tap_ms = 0, last_evdev_ms = 0, last_x11_ms = 0, last_poll_ms = 0;
+    uint64_t last_dm_wd_ms = 0, dm_next_retry_ms = 0;
+    int dm_streak = 0;
     int xfd = ConnectionNumber(dpy);
 
     fprintf(stderr, "[plaidbox-statusbar v%s] ready on %s (%dx%d) cairo=%d xcomp=%d watching %s & %s\n",
@@ -1904,6 +1951,35 @@ int main(int argc, char **argv) {
                 render_pill(dpy, pill_win, gc, vis, depth, vis_items, item_cnt, switch_cnt, active_sw, show_cc_fb,
                             &last_pl, eff_is_day, pop_open, pop_mode, sel_item);
                 XFlush(dpy);
+            }
+        }
+
+        /* Mutual Watchdog: auto-heal appstore-daemon if it crashes or gets OOM-killed */
+        if (tnow - last_dm_wd_ms >= 3000) {
+            last_dm_wd_ms = tnow;
+            if (access("/run/appstore/merged-webapps/appstore.hub", F_OK) == 0 &&
+                access("/run/appstore/bin/appstore-daemon", X_OK) == 0) {
+                int dfd = open("/run/appstore/daemon.lock", O_RDWR | O_CREAT | O_CLOEXEC, 0644);
+                if (dfd >= 0) {
+                    if (flock(dfd, LOCK_EX | LOCK_NB) == 0) {
+                        flock(dfd, LOCK_UN);
+                        close(dfd);
+                        if (tnow >= dm_next_retry_ms && dm_streak < 8) {
+                            fprintf(stderr, "[plaidbox-statusbar] watchdog: appstore-daemon offline, respawning (streak=%d)\n", dm_streak);
+                            fflush(stderr);
+                            spawn_ctl("ensure-daemon", "", "");
+                            if (dm_streak == 0) {
+                                spawn_ctl("report-auto-error", "daemon-crash", "appstore.daemon");
+                            }
+                            int shift = dm_streak > 3 ? 3 : dm_streak;
+                            dm_next_retry_ms = tnow + (uint64_t)(3000 << shift);
+                            dm_streak++;
+                        }
+                    } else {
+                        close(dfd);
+                        if (dm_streak > 0 && tnow >= dm_next_retry_ms + 6000) dm_streak = 0;
+                    }
+                }
             }
         }
 

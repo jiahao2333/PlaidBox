@@ -26,6 +26,7 @@
 #include <fcntl.h>
 #include <netinet/in.h>
 #include <poll.h>
+#include <pthread.h>
 #include <sched.h>
 #include <signal.h>
 #include <stdint.h>
@@ -41,11 +42,14 @@
 #include <unistd.h>
 
 #ifndef APPSTORE_VERSION
-#define APPSTORE_VERSION "2.8.9"
+#define APPSTORE_VERSION "2.9.0"
 #endif
 
 #define APPSTORE_PORT 49509
 #define APPSTORE_PAIR_PORT 49510
+#define MAX_API_WORKERS 16
+#define CTL_TIMEOUT_DEFAULT_MS 45000
+#define CTL_TIMEOUT_LONG_MS 90000
 #define CTL_SCRIPT "/opt/games/usr/appstore/bin/appstore-ctl.sh"
 #define NETNS_NOINET "/var/run/netns/chromium-nointernet"
 #define NETNS_INET "/var/run/netns/chromium"
@@ -58,12 +62,66 @@
 
 static volatile sig_atomic_t g_running = 1;
 
-/* Temporary LAN-Drop pairing state */
+/* Concurrency & Temporary LAN-Drop pairing state */
+static pthread_mutex_t g_worker_mu = PTHREAD_MUTEX_INITIALIZER;
+static int g_active_workers = 0;
+
+static pthread_mutex_t g_pair_mu = PTHREAD_MUTEX_INITIALIZER;
 static int g_pair_fd = -1;
 static char g_pair_token[40] = {0};
 static time_t g_pair_expiry = 0;
 static char g_pair_url[256] = {0};
 static char g_pair_bound_ip[64] = {0};
+
+static void escape_restricted_cgroup_and_oom(int oom_adj) {
+    char pbuf[32];
+    int plen = snprintf(pbuf, sizeof(pbuf), "%d\n", (int)getpid());
+    if (plen > 0) {
+        const char *cgs[] = {
+            "/sys/fs/cgroup/memory/cgroup.procs",
+            "/sys/fs/cgroup/pids/cgroup.procs",
+            "/sys/fs/cgroup/cgroup.procs",
+            NULL
+        };
+        for (int i = 0; cgs[i]; i++) {
+            int cfd = open(cgs[i], O_WRONLY | O_CLOEXEC);
+            if (cfd >= 0) {
+                ssize_t _w = write(cfd, pbuf, (size_t)plen);
+                (void)_w;
+                close(cfd);
+            }
+        }
+    }
+    char obuf[16];
+    int olen = snprintf(obuf, sizeof(obuf), "%d\n", oom_adj);
+    if (olen > 0) {
+        int ofd = open("/proc/self/oom_score_adj", O_WRONLY | O_CLOEXEC);
+        if (ofd >= 0) {
+            ssize_t _w = write(ofd, obuf, (size_t)olen);
+            (void)_w;
+            close(ofd);
+        }
+    }
+}
+
+static void reset_child_signals_and_oom(void) {
+    signal(SIGPIPE, SIG_DFL);
+    signal(SIGTERM, SIG_DFL);
+    signal(SIGINT, SIG_DFL);
+    signal(SIGCHLD, SIG_DFL);
+    int ofd = open("/proc/self/oom_score_adj", O_WRONLY | O_CLOEXEC);
+    if (ofd >= 0) {
+        ssize_t _w = write(ofd, "0\n", 2);
+        (void)_w;
+        close(ofd);
+    }
+}
+
+static uint64_t monotonic_ms(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000ULL + (uint64_t)(ts.tv_nsec / 1000000ULL);
+}
 
 static void handle_sig(int s) {
     (void)s;
@@ -123,36 +181,94 @@ static int create_listener(uint32_t bind_ip_host_order, uint16_t port) {
         close(fd);
         return -1;
     }
-    if (listen(fd, 24) < 0) {
+    if (listen(fd, 64) < 0) {
         close(fd);
         return -1;
     }
     return fd;
 }
 
+static int send_fd_over_unix(int sock, int fd_to_send) {
+    char dummy = 'F';
+    struct iovec iov = { .iov_base = &dummy, .iov_len = 1 };
+    union {
+        char buf[CMSG_SPACE(sizeof(int))];
+        struct cmsghdr align;
+    } u;
+    memset(&u, 0, sizeof(u));
+    struct msghdr msg;
+    memset(&msg, 0, sizeof(msg));
+    msg.msg_iov = &iov;
+    msg.msg_iovlen = 1;
+    msg.msg_control = u.buf;
+    msg.msg_controllen = sizeof(u.buf);
+    struct cmsghdr *cm = CMSG_FIRSTHDR(&msg);
+    cm->cmsg_level = SOL_SOCKET;
+    cm->cmsg_type = SCM_RIGHTS;
+    cm->cmsg_len = CMSG_LEN(sizeof(int));
+    memcpy(CMSG_DATA(cm), &fd_to_send, sizeof(int));
+    return sendmsg(sock, &msg, MSG_NOSIGNAL) >= 0 ? 0 : -1;
+}
+
+static int recv_fd_over_unix(int sock) {
+    struct pollfd pfd = { .fd = sock, .events = POLLIN, .revents = 0 };
+    if (poll(&pfd, 1, 2000) <= 0) return -1;
+    char dummy = 0;
+    struct iovec iov = { .iov_base = &dummy, .iov_len = 1 };
+    union {
+        char buf[CMSG_SPACE(sizeof(int))];
+        struct cmsghdr align;
+    } u;
+    memset(&u, 0, sizeof(u));
+    struct msghdr msg;
+    memset(&msg, 0, sizeof(msg));
+    msg.msg_iov = &iov;
+    msg.msg_iovlen = 1;
+    msg.msg_control = u.buf;
+    msg.msg_controllen = sizeof(u.buf);
+    if (recvmsg(sock, &msg, MSG_CMSG_CLOEXEC) <= 0) return -1;
+    struct cmsghdr *cm = CMSG_FIRSTHDR(&msg);
+    if (!cm || cm->cmsg_level != SOL_SOCKET || cm->cmsg_type != SCM_RIGHTS) return -1;
+    int rfd = -1;
+    memcpy(&rfd, CMSG_DATA(cm), sizeof(int));
+    return rfd;
+}
+
+/* Race-free netns bind via fork + setns + SCM_RIGHTS so parent NEVER leaves host netns */
 static int create_netns_listener(const char *netns_path, uint16_t port) {
-    int host_fd = open("/proc/self/ns/net", O_RDONLY | O_CLOEXEC);
-    if (host_fd < 0) return -1;
     int target_fd = open(netns_path, O_RDONLY | O_CLOEXEC);
-    if (target_fd < 0) {
-        close(host_fd);
+    if (target_fd < 0) return -1;
+    int sv[2];
+    if (socketpair(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC, 0, sv) < 0) {
+        close(target_fd);
         return -1;
     }
-    if (setns(target_fd, CLONE_NEWNET) < 0) {
+    pid_t pid = fork();
+    if (pid < 0) {
+        close(sv[0]);
+        close(sv[1]);
         close(target_fd);
-        close(host_fd);
         return -1;
     }
-    int lfd = create_listener(INADDR_LOOPBACK, port);
-    if (setns(host_fd, CLONE_NEWNET) < 0) {
-        fprintf(stderr, "[appstore-daemon] FATAL: failed to restore host netns: %s\n", strerror(errno));
-        if (lfd >= 0) close(lfd);
+    if (pid == 0) {
+        close(sv[0]);
+        if (setns(target_fd, CLONE_NEWNET) == 0) {
+            int lfd = create_listener(INADDR_LOOPBACK, port);
+            if (lfd >= 0) {
+                (void)send_fd_over_unix(sv[1], lfd);
+                close(lfd);
+            }
+        }
+        close(sv[1]);
         close(target_fd);
-        close(host_fd);
-        _exit(2);
+        _exit(0);
     }
+    close(sv[1]);
     close(target_fd);
-    close(host_fd);
+    int lfd = recv_fd_over_unix(sv[0]);
+    close(sv[0]);
+    int st = 0;
+    while (waitpid(pid, &st, 0) < 0 && errno == EINTR) {}
     return lfd;
 }
 
@@ -189,21 +305,34 @@ static void refresh_netns_watcher(NetnsWatcher *w) {
     }
 }
 
-static int run_ctl(char *const argv[], char *outbuf, size_t outcap) {
-    int pipefd[2];
-    if (pipe2(pipefd, O_CLOEXEC) < 0) return -1;
+static int run_ctl_timeout(char *const argv[], char *outbuf, size_t outcap, int timeout_ms) {
+    int out_pipe[2], err_pipe[2];
+    if (pipe2(out_pipe, O_CLOEXEC | O_NONBLOCK) < 0) return -1;
+    if (pipe2(err_pipe, O_CLOEXEC | O_NONBLOCK) < 0) {
+        close(out_pipe[0]);
+        close(out_pipe[1]);
+        return -1;
+    }
 
     pid_t pid = fork();
     if (pid < 0) {
-        close(pipefd[0]);
-        close(pipefd[1]);
+        close(out_pipe[0]); close(out_pipe[1]);
+        close(err_pipe[0]); close(err_pipe[1]);
         return -1;
     }
     if (pid == 0) {
-        close(pipefd[0]);
-        dup2(pipefd[1], STDOUT_FILENO);
-        dup2(pipefd[1], STDERR_FILENO);
-        close(pipefd[1]);
+        setpgid(0, 0);
+        reset_child_signals_and_oom();
+        close(out_pipe[0]);
+        close(err_pipe[0]);
+        int fl1 = fcntl(out_pipe[1], F_GETFL, 0);
+        if (fl1 >= 0) fcntl(out_pipe[1], F_SETFL, fl1 & ~O_NONBLOCK);
+        int fl2 = fcntl(err_pipe[1], F_GETFL, 0);
+        if (fl2 >= 0) fcntl(err_pipe[1], F_SETFL, fl2 & ~O_NONBLOCK);
+        dup2(out_pipe[1], STDOUT_FILENO);
+        dup2(err_pipe[1], STDERR_FILENO);
+        close(out_pipe[1]);
+        close(err_pipe[1]);
         char *envp[] = {
             "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
             "HOME=/root",
@@ -214,22 +343,150 @@ static int run_ctl(char *const argv[], char *outbuf, size_t outcap) {
         _exit(127);
     }
 
-    close(pipefd[1]);
-    size_t total = 0;
-    if (outbuf && outcap > 1) {
-        ssize_t n;
-        while ((n = read(pipefd[0], outbuf + total, outcap - 1 - total)) > 0) {
-            total += (size_t)n;
-            if (total >= outcap - 1) break;
+    close(out_pipe[1]);
+    close(err_pipe[1]);
+    if (outbuf && outcap > 0) outbuf[0] = '\0';
+
+    char errbuf[4096];
+    errbuf[0] = '\0';
+    size_t out_len = 0, err_len = 0;
+    int out_open = 1, err_open = 1, timed_out = 0;
+    uint64_t deadline = monotonic_ms() + (uint64_t)(timeout_ms > 1000 ? timeout_ms : CTL_TIMEOUT_DEFAULT_MS);
+
+    while (out_open || err_open) {
+        uint64_t now = monotonic_ms();
+        if (now >= deadline) {
+            timed_out = 1;
+            break;
         }
-        outbuf[total] = '\0';
+        int rem_ms = (int)(deadline - now);
+        if (rem_ms > 500) rem_ms = 500;
+
+        struct pollfd pfds[2];
+        int map[2];
+        int nfds = 0;
+        if (out_open) {
+            pfds[nfds].fd = out_pipe[0];
+            pfds[nfds].events = POLLIN;
+            pfds[nfds].revents = 0;
+            map[nfds++] = 0;
+        }
+        if (err_open) {
+            pfds[nfds].fd = err_pipe[0];
+            pfds[nfds].events = POLLIN;
+            pfds[nfds].revents = 0;
+            map[nfds++] = 1;
+        }
+        int pr = poll(pfds, (nfds_t)nfds, rem_ms);
+        if (pr < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        if (pr == 0) {
+            int wst = 0;
+            if (waitpid(pid, &wst, WNOHANG) == pid) {
+                /* Child exited; drain remaining buffered bytes without blocking on leaked grandchild FDs */
+                char scratch[1024];
+                while (out_open) {
+                    ssize_t n = read(out_pipe[0], scratch, sizeof(scratch));
+                    if (n > 0 && outbuf && outcap > 1 && out_len < outcap - 1) {
+                        size_t cp = (size_t)n;
+                        if (out_len + cp >= outcap) cp = outcap - 1 - out_len;
+                        memcpy(outbuf + out_len, scratch, cp);
+                        out_len += cp;
+                        outbuf[out_len] = '\0';
+                    } else break;
+                }
+                while (err_open) {
+                    ssize_t n = read(err_pipe[0], scratch, sizeof(scratch));
+                    if (n > 0 && err_len < sizeof(errbuf) - 1) {
+                        size_t cp = (size_t)n;
+                        if (err_len + cp >= sizeof(errbuf)) cp = sizeof(errbuf) - 1 - err_len;
+                        memcpy(errbuf + err_len, scratch, cp);
+                        err_len += cp;
+                        errbuf[err_len] = '\0';
+                    } else break;
+                }
+                close(out_pipe[0]);
+                close(err_pipe[0]);
+                if (err_len > 0) {
+                    fprintf(stderr, "[appstore-daemon] ctl(%s) stderr: %.240s\n", argv[2] ? argv[2] : "?", errbuf);
+                    fflush(stderr);
+                }
+                int rc = WIFEXITED(wst) ? WEXITSTATUS(wst) : 1;
+                if (rc != 0 && outbuf && outcap > 1 && out_len == 0 && err_len > 0) {
+                    snprintf(outbuf, outcap, "%s", errbuf);
+                }
+                return rc;
+            }
+            continue;
+        }
+        for (int i = 0; i < nfds; i++) {
+            if (!(pfds[i].revents & (POLLIN | POLLHUP | POLLERR))) continue;
+            if (map[i] == 0) {
+                char scratch[4096];
+                ssize_t n = read(out_pipe[0], scratch, sizeof(scratch));
+                if (n > 0) {
+                    if (outbuf && outcap > 1 && out_len < outcap - 1) {
+                        size_t cp = (size_t)n;
+                        if (out_len + cp >= outcap) cp = outcap - 1 - out_len;
+                        memcpy(outbuf + out_len, scratch, cp);
+                        out_len += cp;
+                        outbuf[out_len] = '\0';
+                    }
+                } else if (n == 0 || (n < 0 && errno != EAGAIN && errno != EINTR)) {
+                    out_open = 0;
+                }
+            } else {
+                char scratch[1024];
+                ssize_t n = read(err_pipe[0], scratch, sizeof(scratch));
+                if (n > 0) {
+                    if (err_len < sizeof(errbuf) - 1) {
+                        size_t cp = (size_t)n;
+                        if (err_len + cp >= sizeof(errbuf)) cp = sizeof(errbuf) - 1 - err_len;
+                        memcpy(errbuf + err_len, scratch, cp);
+                        err_len += cp;
+                        errbuf[err_len] = '\0';
+                    }
+                } else if (n == 0 || (n < 0 && errno != EAGAIN && errno != EINTR)) {
+                    err_open = 0;
+                }
+            }
+        }
     }
-    close(pipefd[0]);
+
+    close(out_pipe[0]);
+    close(err_pipe[0]);
+
+    if (timed_out) {
+        fprintf(stderr, "[appstore-daemon] TIMEOUT (%dms) killing ctl(%s) pgid=%d\n",
+                timeout_ms, argv[2] ? argv[2] : "?", (int)pid);
+        fflush(stderr);
+        kill(-pid, SIGKILL);
+        kill(pid, SIGKILL);
+        int st = 0;
+        while (waitpid(pid, &st, 0) < 0 && errno == EINTR) {}
+        if (outbuf && outcap > 1) {
+            snprintf(outbuf, outcap, "{\"ok\":false,\"message\":\"后台命令执行超时 (%ds)，已自动保护并重置\"}", timeout_ms / 1000);
+        }
+        return 124;
+    }
 
     int status = 0;
     while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
-    if (WIFEXITED(status)) return WEXITSTATUS(status);
-    return 1;
+    if (err_len > 0) {
+        fprintf(stderr, "[appstore-daemon] ctl(%s) stderr: %.240s\n", argv[2] ? argv[2] : "?", errbuf);
+        fflush(stderr);
+    }
+    int rc = WIFEXITED(status) ? WEXITSTATUS(status) : 1;
+    if (rc != 0 && outbuf && outcap > 1 && out_len == 0 && err_len > 0) {
+        snprintf(outbuf, outcap, "%s", errbuf);
+    }
+    return rc;
+}
+
+static int run_ctl(char *const argv[], char *outbuf, size_t outcap) {
+    return run_ctl_timeout(argv, outbuf, outcap, CTL_TIMEOUT_DEFAULT_MS);
 }
 
 static void spawn_detached_ctl(const char *cmd, const char *arg1, unsigned int delay_us) {
@@ -237,6 +494,7 @@ static void spawn_detached_ctl(const char *cmd, const char *arg1, unsigned int d
     if (pid == 0) {
         if (fork() == 0) {
             setsid();
+            reset_child_signals_and_oom();
             int devnull = open("/dev/null", O_RDWR);
             if (devnull >= 0) {
                 dup2(devnull, STDIN_FILENO);
@@ -814,18 +1072,37 @@ static void handle_api_client(int cfd) {
         return;
     }
 
-    /* Direct pairing routes managed in-memory by daemon */
-    if (strcmp(method, "POST") == 0 && strcmp(route, "/api/v2/pair/start") == 0) {
+    /* Direct ultra-fast zero-fork health ping + pairing routes managed in-memory */
+    if (strcmp(method, "GET") == 0 && strcmp(route, "/api/v2/ping") == 0) {
+        int wk = 0;
+        pthread_mutex_lock(&g_worker_mu);
+        wk = g_active_workers;
+        pthread_mutex_unlock(&g_worker_mu);
+        char resp[256];
+        snprintf(resp, sizeof(resp),
+                 "{\"ok\":true,\"version\":\"%s\",\"pid\":%d,\"workers\":%d}",
+                 APPSTORE_VERSION, (int)getpid(), wk);
+        send_http(cfd, 200, "OK", "application/json", resp);
+    } else if (strcmp(method, "POST") == 0 && strcmp(route, "/api/v2/pair/start") == 0) {
         char resp[1024];
+        pthread_mutex_lock(&g_pair_mu);
         int rc = start_pair_session(resp, sizeof(resp));
+        pthread_mutex_unlock(&g_pair_mu);
         send_http(cfd, rc == 0 ? 200 : 500, rc == 0 ? "OK" : "Internal Server Error", "application/json", resp);
     } else if (strcmp(method, "POST") == 0 && strcmp(route, "/api/v2/pair/stop") == 0) {
+        pthread_mutex_lock(&g_pair_mu);
         close_pair_session();
+        pthread_mutex_unlock(&g_pair_mu);
         send_http(cfd, 200, "OK", "application/json", "{\"ok\":true,\"active\":false}");
     } else if (strcmp(method, "GET") == 0 && strcmp(route, "/api/v2/pair/status") == 0) {
         time_t now = time(NULL);
+        pthread_mutex_lock(&g_pair_mu);
         int active = (g_pair_fd >= 0 && now < g_pair_expiry) ? 1 : 0;
         long rem = active ? (long)(g_pair_expiry - now) : 0;
+        char url_cp[256], ip_cp[64];
+        snprintf(url_cp, sizeof(url_cp), "%s", active ? g_pair_url : "");
+        snprintf(ip_cp, sizeof(ip_cp), "%s", active ? g_pair_bound_ip : "");
+        pthread_mutex_unlock(&g_pair_mu);
         char pend[4096] = "null";
         int pfd = open("/run/appstore/pair_pending.json", O_RDONLY | O_CLOEXEC);
         if (pfd >= 0) {
@@ -837,16 +1114,18 @@ static void handle_api_client(int cfd) {
         char resp[5120];
         snprintf(resp, sizeof(resp),
                  "{\"ok\":true,\"active\":%s,\"expires_in\":%ld,\"url\":\"%s\",\"bound_ip\":\"%s\",\"pending\":%s}",
-                 active ? "true" : "false", rem, active ? g_pair_url : "", active ? g_pair_bound_ip : "", pend);
+                 active ? "true" : "false", rem, url_cp, ip_cp, pend);
         send_http(cfd, 200, "OK", "application/json", resp);
     } else if (strcmp(method, "POST") == 0 && strcmp(route, "/api/v2/pair/confirm") == 0) {
         char reqfile[64] = {0};
         if (write_temp_json(body, blen, reqfile, sizeof(reqfile)) == 0) {
             char *argv[] = { "bash", CTL_SCRIPT, "pair-confirm", reqfile, NULL };
-            int rc = run_ctl(argv, out, MAX_OUT_BYTES);
+            int rc = run_ctl_timeout(argv, out, MAX_OUT_BYTES, CTL_TIMEOUT_LONG_MS);
             unlink(reqfile);
             if (rc == 0 && strstr(body, "\"reject\"") == NULL) {
+                pthread_mutex_lock(&g_pair_mu);
                 close_pair_session();
+                pthread_mutex_unlock(&g_pair_mu);
             }
             send_ctl_json_resp(cfd, rc, out);
         } else {
@@ -911,14 +1190,16 @@ static void handle_api_client(int cfd) {
                 strcmp(route, "/api/v2/apps/clear-logs") == 0 ||
                 strcmp(route, "/api/v2/apps/clear-data") == 0 ||
                 strcmp(route, "/api/v2/apps/restart-service") == 0 ||
+                strcmp(route, "/api/v2/error-report") == 0 ||
                 strcmp(route, "/api/install") == 0 ||
                 strcmp(route, "/api/remove") == 0)) {
         const char *subcmd = NULL;
+        int tmo_ms = CTL_TIMEOUT_DEFAULT_MS;
         if (strcmp(route, "/api/v2/sources/add") == 0) subcmd = "source-add";
         else if (strcmp(route, "/api/v2/sources/toggle") == 0) subcmd = "source-toggle";
         else if (strcmp(route, "/api/v2/sources/remove") == 0) subcmd = "source-remove";
-        else if (strcmp(route, "/api/v2/sources/sync") == 0) subcmd = "sync-sources";
-        else if (strcmp(route, "/api/v2/apps/install") == 0 || strcmp(route, "/api/install") == 0) subcmd = "app-install";
+        else if (strcmp(route, "/api/v2/sources/sync") == 0) { subcmd = "sync-sources"; tmo_ms = CTL_TIMEOUT_LONG_MS; }
+        else if (strcmp(route, "/api/v2/apps/install") == 0 || strcmp(route, "/api/install") == 0) { subcmd = "app-install"; tmo_ms = CTL_TIMEOUT_LONG_MS; }
         else if (strcmp(route, "/api/v2/apps/set-permission") == 0) subcmd = "app-set-permission";
         else if (strcmp(route, "/api/v2/apps/rollback") == 0) subcmd = "app-rollback";
         else if (strcmp(route, "/api/v2/jobs/install") == 0) subcmd = "job-start-install";
@@ -935,12 +1216,13 @@ static void handle_api_client(int cfd) {
         else if (strcmp(route, "/api/v2/apps/clear-logs") == 0) subcmd = "app-clear-logs";
         else if (strcmp(route, "/api/v2/apps/clear-data") == 0) subcmd = "app-clear-data";
         else if (strcmp(route, "/api/v2/apps/restart-service") == 0) subcmd = "app-restart-service";
+        else if (strcmp(route, "/api/v2/error-report") == 0) subcmd = "error-report";
         else subcmd = "app-remove";
 
         char reqfile[64] = {0};
         if (write_temp_json(body, blen, reqfile, sizeof(reqfile)) == 0) {
             char *argv[] = { "bash", CTL_SCRIPT, (char *)subcmd, reqfile, NULL };
-            int rc = run_ctl(argv, out, MAX_OUT_BYTES);
+            int rc = run_ctl_timeout(argv, out, MAX_OUT_BYTES, tmo_ms);
             unlink(reqfile);
             send_ctl_json_resp(cfd, rc, out);
         } else {
@@ -965,7 +1247,7 @@ static void handle_api_client(int cfd) {
         char reqfile[64] = {0};
         if (write_temp_json(body, blen, reqfile, sizeof(reqfile)) == 0) {
             char *argv[] = { "bash", CTL_SCRIPT, "prepare-self-update", reqfile, NULL };
-            int rc = run_ctl(argv, out, MAX_OUT_BYTES);
+            int rc = run_ctl_timeout(argv, out, MAX_OUT_BYTES, CTL_TIMEOUT_LONG_MS);
             unlink(reqfile);
             if (rc == 0) {
                 char target_ver[48] = {0};
@@ -1034,6 +1316,43 @@ static int run_self_test(void) {
     return 0;
 }
 
+static void *api_worker_thread(void *arg) {
+    int cfd = (int)(intptr_t)arg;
+    handle_api_client(cfd);
+    pthread_mutex_lock(&g_worker_mu);
+    if (g_active_workers > 0) g_active_workers--;
+    pthread_mutex_unlock(&g_worker_mu);
+    return NULL;
+}
+
+static void dispatch_api_client(int cfd) {
+    pthread_mutex_lock(&g_worker_mu);
+    if (g_active_workers >= MAX_API_WORKERS) {
+        pthread_mutex_unlock(&g_worker_mu);
+        send_http(cfd, 503, "Service Unavailable", "application/json",
+                  "{\"ok\":false,\"busy\":true,\"message\":\"后台并发请求较多，请稍候自动重试\"}");
+        close(cfd);
+        return;
+    }
+    g_active_workers++;
+    pthread_mutex_unlock(&g_worker_mu);
+
+    pthread_attr_t attr;
+    pthread_attr_init(&attr);
+    pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+    pthread_attr_setstacksize(&attr, 256 * 1024);
+    pthread_t th;
+    if (pthread_create(&th, &attr, api_worker_thread, (void *)(intptr_t)cfd) != 0) {
+        pthread_attr_destroy(&attr);
+        pthread_mutex_lock(&g_worker_mu);
+        if (g_active_workers > 0) g_active_workers--;
+        pthread_mutex_unlock(&g_worker_mu);
+        handle_api_client(cfd);
+        return;
+    }
+    pthread_attr_destroy(&attr);
+}
+
 int main(int argc, char **argv) {
     if (argc >= 2) {
         if (strcmp(argv[1], "--version") == 0) {
@@ -1048,6 +1367,7 @@ int main(int argc, char **argv) {
     signal(SIGTERM, handle_sig);
     signal(SIGINT, handle_sig);
     signal(SIGPIPE, SIG_IGN);
+    escape_restricted_cgroup_and_oom(-500);
 
     /* Kernel-enforced single-instance lock (O_CLOEXEC keeps child commands clean) */
     mkdir("/run/appstore", 0755);
@@ -1093,11 +1413,14 @@ int main(int argc, char **argv) {
         for (int i = 0; i < 4; i++) refresh_netns_watcher(&watchers[i]);
 
         time_t now = time(NULL);
+        pthread_mutex_lock(&g_pair_mu);
         if (g_pair_fd >= 0 && now >= g_pair_expiry) {
             fprintf(stderr, "[appstore-daemon] LAN-Drop pairing expired; closing :%d\n", APPSTORE_PAIR_PORT);
             fflush(stderr);
             close_pair_session();
         }
+        int cur_pair_fd = g_pair_fd;
+        pthread_mutex_unlock(&g_pair_mu);
 
         /* Watchdog: auto-heal plaidbox-statusbar if it crashes while store is active */
         if (now - last_wd >= 3) {
@@ -1113,6 +1436,9 @@ int main(int argc, char **argv) {
                             fprintf(stderr, "[appstore-daemon] watchdog: plaidbox-statusbar offline, respawning (streak=%d)\n", sb_streak);
                             fflush(stderr);
                             spawn_detached_ctl("ensure-statusbar", NULL, 0);
+                            if (sb_streak == 0) {
+                                spawn_detached_ctl("report-auto-error", "statusbar-crash", 100000);
+                            }
                             int shift = sb_streak > 3 ? 3 : sb_streak;
                             sb_next_retry = now + (3 << shift);
                             sb_streak++;
@@ -1142,8 +1468,8 @@ int main(int argc, char **argv) {
                 kinds[nfds++] = 0;
             }
         }
-        if (g_pair_fd >= 0) {
-            pfds[nfds].fd = g_pair_fd;
+        if (cur_pair_fd >= 0) {
+            pfds[nfds].fd = cur_pair_fd;
             pfds[nfds].events = POLLIN;
             pfds[nfds].revents = 0;
             kinds[nfds++] = 1;
@@ -1156,8 +1482,13 @@ int main(int argc, char **argv) {
                     for (;;) {
                         int cfd = accept4(pfds[i].fd, NULL, NULL, SOCK_CLOEXEC);
                         if (cfd < 0) break;
-                        if (kinds[i] == 1) handle_pair_client(cfd);
-                        else handle_api_client(cfd);
+                        if (kinds[i] == 1) {
+                            pthread_mutex_lock(&g_pair_mu);
+                            handle_pair_client(cfd);
+                            pthread_mutex_unlock(&g_pair_mu);
+                        } else {
+                            dispatch_api_client(cfd);
+                        }
                     }
                 }
             }

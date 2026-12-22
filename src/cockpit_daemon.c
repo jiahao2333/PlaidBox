@@ -590,6 +590,10 @@ static int run_argv_capture(char *const argv[], char *out, size_t out_cap) {
     pid_t pid = fork();
     if (pid < 0) { close(pfd[0]); close(pfd[1]); return -1; }
     if (pid == 0) {
+        signal(SIGPIPE, SIG_DFL);
+        signal(SIGTERM, SIG_DFL);
+        signal(SIGINT, SIG_DFL);
+        signal(SIGCHLD, SIG_DFL);
         dup2(pfd[1], STDOUT_FILENO);
         dup2(pfd[1], STDERR_FILENO);
         close(pfd[0]); close(pfd[1]);
@@ -734,6 +738,10 @@ static PtySession *pty_create(const char *init_cwd, const char *title, int cols,
     pid_t pid = fork();
     if (pid < 0) { close(mfd); return NULL; }
     if (pid == 0) {
+        signal(SIGPIPE, SIG_DFL);
+        signal(SIGTERM, SIG_DFL);
+        signal(SIGINT, SIG_DFL);
+        signal(SIGCHLD, SIG_DFL);
         setsid();
         int sfd = open(slave_path, O_RDWR);
         if (sfd < 0) _exit(126);

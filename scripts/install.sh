@@ -1,5 +1,5 @@
 #!/bin/bash
-# PlaidBox Tesla INFOZ / MCU2 Unified Zero-Patch Installer & Post-Reboot Reactivator (v2.8.9)
+# PlaidBox Tesla INFOZ / MCU2 Unified Zero-Patch Installer & Post-Reboot Reactivator (v2.9.0)
 # Same single command handles:
 #   - Not installed yet      -> Full signed online install
 #   - Installed & rebooted   -> Instant zero-download reactivation (~3s)
@@ -160,6 +160,15 @@ plaidbox_on_err() {
     fi
 }
 
+escape_restricted_cgroup() {
+    local cg
+    for cg in /sys/fs/cgroup/memory/cgroup.procs /sys/fs/cgroup/pids/cgroup.procs /sys/fs/cgroup/cgroup.procs; do
+        if [ -w "$cg" ]; then
+            printf '%s\n' "$$" > "$cg" 2>/dev/null || true
+        fi
+    done
+}
+
 cleanup_stuck_enable() {
     pkill -9 -f 'find /mnt -maxdepth 3' 2>/dev/null || true
     pkill -9 -f 'find /media -maxdepth 3' 2>/dev/null || true
@@ -188,10 +197,10 @@ run_ctl_enable() {
     local rc=0
     if [ -n "$extra_arg" ]; then
         PLAIDBOX_INSTALL_POPUP="$PLAIDBOX_POPUP_ACTIVE" PLAIDBOX_SKIP_USB_SAFE_CHECK=1 \
-            timeout 90 /bin/bash "$STORE_DIR/bin/appstore-ctl.sh" enable "$extra_arg" >"$log_file" 2>&1 || rc=$?
+            timeout 90 /bin/bash "$STORE_DIR/bin/appstore-ctl.sh" enable "$extra_arg" >"$log_file" 2>&1 7>&- || rc=$?
     else
         PLAIDBOX_INSTALL_POPUP="$PLAIDBOX_POPUP_ACTIVE" PLAIDBOX_SKIP_USB_SAFE_CHECK=1 \
-            timeout 90 /bin/bash "$STORE_DIR/bin/appstore-ctl.sh" enable >"$log_file" 2>&1 || rc=$?
+            timeout 90 /bin/bash "$STORE_DIR/bin/appstore-ctl.sh" enable >"$log_file" 2>&1 7>&- || rc=$?
     fi
     if [ -s "$log_file" ]; then
         cat "$log_file"
@@ -220,9 +229,16 @@ trap plaidbox_cleanup EXIT
 trap 'plaidbox_on_err $LINENO' ERR
 
 main() {
+    escape_restricted_cgroup
+    # Serialize concurrent invocations so double-triggers never kill -9 an active enable (code=137)
+    exec 7>/tmp/plaidbox-installer.lock
+    if ! flock -n 7; then
+        echo "==> 检测到另一个 PlaidBox 安装/激活进程正在执行，排队等待其完成..."
+        flock -w 60 7 || { echo "[ERROR] 等待前序安装进程超时" >&2; exit 1; }
+    fi
     local BASE_URL="${PLAIDBOX_SERVER_URL:-https://plaidbox.lolis.in}"
     local STORE_DIR="${APPSTORE_DIR:-/opt/games/usr/appstore}"
-    local TARGET_VER="2.8.9"
+    local TARGET_VER="2.9.0"
     local NO_RELOAD=0
     local FORCE_RELOAD=0
     local FORCE_REINSTALL=0
@@ -250,7 +266,7 @@ main() {
     done
 
     echo "============================================================"
-    echo "  PlaidBox 车机零补丁应用商店 · 安装/重激活二合一 (v2.8.9)"
+    echo "  PlaidBox 车机零补丁应用商店 · 安装/重激活二合一 (v2.9.0)"
     echo "  Server: $BASE_URL | Popup: $PLAIDBOX_POPUP_ACTIVE"
     echo "============================================================"
 
@@ -328,7 +344,7 @@ main() {
             tesla_popup_send "[2/3] ✓ 内存挂载、守护进程、顶栏服务与已装应用已恢复" "#34d399"
 
             echo "==> 后台异步同步远端官方源与极客源（不阻塞桌面刷新）..."
-            ( exec </dev/null >/var/log/appstore-sync.log 2>&1; nohup /bin/bash "$STORE_DIR/bin/appstore-ctl.sh" sync-sources & ) || true
+            ( exec </dev/null >/var/log/appstore-sync.log 2>&1 7>&-; nohup /bin/bash "$STORE_DIR/bin/appstore-ctl.sh" sync-sources & ) || true
 
             local RELOADED=0
             local OLD_QTCAR_PID=""
@@ -389,9 +405,9 @@ main() {
     # ============================================================
     # MODE C: Fresh Install or Version Upgrade
     # ============================================================
-    local MODE_TITLE="全新在线安装 PlaidBox (v2.8.9)"
+    local MODE_TITLE="全新在线安装 PlaidBox (v2.9.0)"
     if [ "$HAS_INSTALL" -eq 1 ]; then
-        MODE_TITLE="在线平滑升级 PlaidBox (v$LOCAL_VER → v2.8.9)"
+        MODE_TITLE="在线平滑升级 PlaidBox (v$LOCAL_VER → v2.9.0)"
     fi
     echo "==> [$MODE_TITLE]"
     tesla_popup_send "$MODE_TITLE" "#60a5fa"
@@ -418,14 +434,14 @@ MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEASa/OVDEZJuKYEFm+2A810yCRafu
 -----END PUBLIC KEY-----
 __PLAIDBOX_PUB_EOF__
 
-    local BUNDLE_URL="$BASE_URL/official-v2/installer/plaidbox-infoz-cn-v2.8.9.tar.gz"
-    local SIG_URL="$BASE_URL/official-v2/installer/plaidbox-infoz-cn-v2.8.9.tar.gz.sig"
+    local BUNDLE_URL="$BASE_URL/official-v2/installer/plaidbox-infoz-cn-v2.9.0.tar.gz"
+    local SIG_URL="$BASE_URL/official-v2/installer/plaidbox-infoz-cn-v2.9.0.tar.gz.sig"
     local BUNDLE_TGZ="$TMP_DIR/bundle.tar.gz"
     local SIG_B64="$TMP_DIR/bundle.tar.gz.sig"
     local SIG_BIN="$TMP_DIR/bundle.sig"
 
     echo "==> [1/5] 下载官方签名安装包..."
-    tesla_popup_send "[1/5] 正在从官方服务器拉取签名安装包 (v2.8.9)..." "#e2e8f0"
+    tesla_popup_send "[1/5] 正在从官方服务器拉取签名安装包 (v2.9.0)..." "#e2e8f0"
     curl -fSL --connect-timeout 15 --retry 2 -o "$BUNDLE_TGZ" "$BUNDLE_URL"
     curl -fsSL --connect-timeout 15 --retry 2 -o "$SIG_B64" "$SIG_URL"
     local KB_SIZE
@@ -488,7 +504,7 @@ __PLAIDBOX_PUB_EOF__
     chmod 755 "$STORE_DIR/releases/"*/bin/* 2>/dev/null || true
 
     local INST_VER
-    INST_VER="$(cat "$STORE_DIR/current_version" 2>/dev/null | tr -d ' \r\n' || echo 'v2.8.9')"
+    INST_VER="$(cat "$STORE_DIR/current_version" 2>/dev/null | tr -d ' \r\n' || echo 'v2.9.0')"
     tesla_popup_send "[3/5] ✓ 持久化组件部署完成 (v$INST_VER)" "#34d399"
 
     echo "==> [4/5] 激活零补丁内存挂载与守护进程 (v$INST_VER)..."
@@ -496,7 +512,7 @@ __PLAIDBOX_PUB_EOF__
     tesla_popup_send "[4/5] ✓ 零补丁内存挂载与后台守护进程已启动" "#34d399"
 
     echo "==> [5/5] 后台异步同步远端官方源与极客源（不阻塞桌面刷新）..."
-    ( exec </dev/null >/var/log/appstore-sync.log 2>&1; nohup /bin/bash "$STORE_DIR/bin/appstore-ctl.sh" sync-sources & ) || true
+    ( exec </dev/null >/var/log/appstore-sync.log 2>&1 7>&-; nohup /bin/bash "$STORE_DIR/bin/appstore-ctl.sh" sync-sources & ) || true
 
     local RELOADED=0
     local OLD_QTCAR_PID=""
