@@ -4792,7 +4792,7 @@ sanitize_diag_text() {
     sed -E \
         -e 's/(bridge_token|auth_key|temp_pwd|password|token|Authorization|secret)([[:space:]]*[:=][[:space:]]*["'"'"']?)[^"'"'"'[:space:],;}]+/\1\2[REDACTED]/gi' \
         -e 's/\b[A-HJ-NPR-Z0-9]{17}\b/[VIN_REDACTED]/g' \
-        -e '/-----BEGIN .*PRIVATE KEY-----/,/-----END .*PRIVATE KEY-----/d'
+        -e '/-----BEGIN .*PRIVATE[[:space:]]KEY-----/,/-----END .*PRIVATE[[:space:]]KEY-----/d'
 }
 
 send_error_report_now() {
