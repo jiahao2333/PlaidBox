@@ -1984,10 +1984,114 @@ cmd_switch_toggle() {
         '{ok:true, app_id:$id, switch:$sw, output:$out, message:("已将 " + $id + " 切换为" + $st)}'
 }
 
-start_daemon() {
-    escape_restricted_cgroup
+setup_runit_persistence() {
+    local rsv_dir="${PLAIDBOX_RUNSVDIR_DIR:-/run/runit/runsvdir}"
+    local modes_src="${PLAIDBOX_RUNMODES_SRC:-/etc/sv/run-modes}"
+    if [ ! -d "$rsv_dir" ] || [ ! -d "$modes_src" ]; then
+        return 0
+    fi
+
+    mkdir -p "$RUN_DIR/sv/plaidbox" "$RUN_DIR/run-modes"
+    cat > "$RUN_DIR/sv/plaidbox/run.tmp.$$" << 'EOF'
+#!/bin/sh
+export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+mkdir -p /run/appstore /run/appstore/bin /var/log
+if [ ! -x /run/appstore/bin/appstore-daemon ] && [ -x /opt/games/usr/appstore/bin/appstore-daemon ]; then
+    cp -f /opt/games/usr/appstore/bin/appstore-daemon /run/appstore/bin/appstore-daemon.tmp.$$ 2>/dev/null \
+        && chmod 755 /run/appstore/bin/appstore-daemon.tmp.$$ 2>/dev/null \
+        && mv -f /run/appstore/bin/appstore-daemon.tmp.$$ /run/appstore/bin/appstore-daemon 2>/dev/null || true
+fi
+exec /run/appstore/bin/appstore-daemon --supervise >> /var/log/appstore-daemon.log 2>&1
+EOF
+    chmod 755 "$RUN_DIR/sv/plaidbox/run.tmp.$$"
+    mv -f "$RUN_DIR/sv/plaidbox/run.tmp.$$" "$RUN_DIR/sv/plaidbox/run"
+
+    local orig_def="infotainment" orig_cur="infotainment"
+    if [ -f "$RUN_DIR/runit_orig_default" ]; then
+        orig_def="$(cat "$RUN_DIR/runit_orig_default" 2>/dev/null | tr -d ' \r\n' || echo infotainment)"
+    elif [ -e "$rsv_dir/default" ]; then
+        orig_def="$(basename "$(readlink -f "$rsv_dir/default" 2>/dev/null || echo "$modes_src/infotainment")")"
+        printf '%s\n' "$orig_def" > "$RUN_DIR/runit_orig_default" 2>/dev/null || true
+    fi
+    if [ -e "$rsv_dir/current" ]; then
+        orig_cur="$(basename "$(readlink -f "$rsv_dir/current" 2>/dev/null || echo "$modes_src/$orig_def")")"
+        if [ ! -f "$RUN_DIR/runit_orig_current" ]; then
+            printf '%s\n' "$orig_cur" > "$RUN_DIR/runit_orig_current" 2>/dev/null || true
+        fi
+    else
+        orig_cur="$orig_def"
+    fi
+
+    local mdir mname
+    for mdir in "$modes_src"/*; do
+        [ -d "$mdir" ] || continue
+        mname="$(basename "$mdir")"
+        mkdir -p "$RUN_DIR/run-modes/$mname"
+        cp -af "$mdir"/. "$RUN_DIR/run-modes/$mname/" 2>/dev/null || true
+        ln -sfn "$RUN_DIR/sv/plaidbox" "$RUN_DIR/run-modes/$mname/plaidbox"
+        ln -sfn "$RUN_DIR/run-modes/$mname" "$rsv_dir/$mname"
+    done
+
+    if [ -d "$RUN_DIR/run-modes/$orig_def" ]; then
+        ln -sfn "$RUN_DIR/run-modes/$orig_def" "$rsv_dir/default"
+    fi
+    if [ -d "$RUN_DIR/run-modes/$orig_cur" ]; then
+        ln -sfn "$RUN_DIR/run-modes/$orig_cur" "$rsv_dir/current"
+    fi
+}
+
+teardown_runit_persistence() {
+    local rsv_dir="${PLAIDBOX_RUNSVDIR_DIR:-/run/runit/runsvdir}"
+    local modes_src="${PLAIDBOX_RUNMODES_SRC:-/etc/sv/run-modes}"
+    if [ -d "$rsv_dir" ] && [ -d "$modes_src" ]; then
+        local orig_def="infotainment" orig_cur="infotainment"
+        [ -f "$RUN_DIR/runit_orig_default" ] && orig_def="$(cat "$RUN_DIR/runit_orig_default" 2>/dev/null | tr -d ' \r\n' || echo infotainment)"
+        if [ -e "$rsv_dir/current" ]; then
+            orig_cur="$(basename "$(readlink -f "$rsv_dir/current" 2>/dev/null || echo "$modes_src/$orig_def")")"
+        elif [ -f "$RUN_DIR/runit_orig_current" ]; then
+            orig_cur="$(cat "$RUN_DIR/runit_orig_current" 2>/dev/null | tr -d ' \r\n' || echo "$orig_def")"
+        fi
+        local mdir mname
+        for mdir in "$modes_src"/*; do
+            [ -d "$mdir" ] || continue
+            mname="$(basename "$mdir")"
+            ln -sfn "$modes_src/$mname" "$rsv_dir/$mname"
+        done
+        [ -d "$modes_src/$orig_def" ] && ln -sfn "$modes_src/$orig_def" "$rsv_dir/default"
+        [ -d "$modes_src/$orig_cur" ] && ln -sfn "$modes_src/$orig_cur" "$rsv_dir/current"
+    fi
+    if [ -d "$RUN_DIR/sv/plaidbox" ] && command -v sv >/dev/null 2>&1; then
+        sv force-stop "$RUN_DIR/sv/plaidbox" >/dev/null 2>&1 || true
+    fi
+}
+
+stage_daemon_bin() {
     local src_bin="$REL_DIR/bin/appstore-daemon"
     [ -f "$src_bin" ] || src_bin="$STORE_DIR/bin/appstore-daemon"
+    if [ ! -f "$src_bin" ]; then
+        echo "ERROR: missing native C11 binary $src_bin" >&2
+        return 1
+    fi
+    mkdir -p "$RUN_DIR/bin"
+    local tmp_bin="$RUN_DIR/bin/appstore-daemon.stage.$$"
+    cp -f "$src_bin" "$tmp_bin"
+    chmod 755 "$tmp_bin"
+    if ! "$tmp_bin" --version >/dev/null 2>&1; then
+        rm -f "$tmp_bin"
+        local xpin_st
+        xpin_st="$(cat /sys/kernel/security/xpin/enforce 2>/dev/null || echo unknown)"
+        echo "ERROR: 无法执行自有二进制 appstore-daemon (xpin/enforce=${xpin_st})，已中止激活（不再回退脚本拼装），请检查车机开发环境权限" >&2
+        return 1
+    fi
+    mv -f "$tmp_bin" "$RUN_DIR/bin/appstore-daemon"
+}
+
+start_daemon() {
+    escape_restricted_cgroup
+    stage_daemon_bin || return 1
+
+    # Always keep native runit persistence wired in /run/runit/runsvdir so runmode_helper never kills PlaidBox
+    setup_runit_persistence
 
     if [ -f "$DAEMON_PIDFILE" ]; then
         local oldpid
@@ -1997,36 +2101,40 @@ start_daemon() {
         fi
     fi
 
-    if [ ! -f "$src_bin" ]; then
-        echo "ERROR: missing native C11 binary $src_bin" >&2
-        return 1
-    fi
-    cp -f "$src_bin" "$RUN_DIR/bin/appstore-daemon"
-    chmod 755 "$RUN_DIR/bin/appstore-daemon"
-    if ! "$RUN_DIR/bin/appstore-daemon" --version >/dev/null 2>&1; then
-        local xpin_st
-        xpin_st="$(cat /sys/kernel/security/xpin/enforce 2>/dev/null || echo unknown)"
-        echo "ERROR: 无法执行自有二进制 appstore-daemon (xpin/enforce=${xpin_st})，已中止激活（不再回退脚本拼装），请检查车机开发环境权限" >&2
-        return 1
-    fi
-
-    (
-        APPSTORE_LOCK_HELD=0
-        export APPSTORE_LOCK_HELD
-        exec </dev/null >> "$DAEMON_LOG" 2>&1 8>&- 9>&-
-        nohup "$RUN_DIR/bin/appstore-daemon" &
-        echo "$!" > "$DAEMON_PIDFILE"
-    )
-
+    local rsv_dir="${PLAIDBOX_RUNSVDIR_DIR:-/run/runit/runsvdir}"
     local dpid="" alive=0
-    dpid="$(cat "$DAEMON_PIDFILE" 2>/dev/null || true)"
-    for _ in 1 2 3 4 5 6 7 8 9 10; do
-        if [ -n "$dpid" ] && kill -0 "$dpid" 2>/dev/null; then
-            alive=1
-            break
-        fi
-        sleep 0.2
-    done
+    if [ -L "$rsv_dir/current" ] && pgrep -x runsvdir >/dev/null 2>&1; then
+        # Native Tesla runsvdir polls /service every <=5s; wait for runsv plaidbox -> appstore-daemon --supervise
+        local i
+        for i in $(seq 1 32); do
+            dpid="$(cat "$DAEMON_PIDFILE" 2>/dev/null || true)"
+            if [ -n "$dpid" ] && kill -0 "$dpid" 2>/dev/null; then
+                alive=1
+                break
+            fi
+            sleep 0.2
+        done
+    fi
+
+    if [ "$alive" -ne 1 ]; then
+        # Fallback for non-runit environments (QEMU/containers) or if supervisor not yet spawned
+        (
+            APPSTORE_LOCK_HELD=0
+            export APPSTORE_LOCK_HELD
+            exec </dev/null >> "$DAEMON_LOG" 2>&1 8>&- 9>&-
+            nohup "$RUN_DIR/bin/appstore-daemon" --supervise &
+        )
+        local j
+        for j in 1 2 3 4 5 6 7 8 9 10 11 12; do
+            dpid="$(cat "$DAEMON_PIDFILE" 2>/dev/null || true)"
+            if [ -n "$dpid" ] && kill -0 "$dpid" 2>/dev/null; then
+                alive=1
+                break
+            fi
+            sleep 0.2
+        done
+    fi
+
     if [ "$alive" -ne 1 ]; then
         echo "ERROR: appstore-daemon exited immediately after start (pid=${dpid:-none})" >&2
         tail -n 10 "$DAEMON_LOG" >&2 2>/dev/null || true
@@ -2035,6 +2143,39 @@ start_daemon() {
 }
 
 stop_daemon() {
+    local mode="${1:-full}"
+    if [ "$mode" = "inner-only" ]; then
+        # Hot self-update path: bounce only the inner appstore-daemon so --supervise keeps subreaper & L4 services alive
+        if [ -f "$DAEMON_PIDFILE" ]; then
+            local pid
+            pid="$(cat "$DAEMON_PIDFILE" 2>/dev/null || true)"
+            if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
+                kill "$pid" 2>/dev/null || true
+                for _ in 1 2 3 4 5 6 7 8; do
+                    kill -0 "$pid" 2>/dev/null || break
+                    sleep 0.2
+                done
+                kill -9 "$pid" 2>/dev/null || true
+            fi
+            rm -f "$DAEMON_PIDFILE"
+        fi
+        return 0
+    fi
+
+    teardown_runit_persistence
+    if [ -f "$RUN_DIR/supervisor.pid" ]; then
+        local spid
+        spid="$(cat "$RUN_DIR/supervisor.pid" 2>/dev/null || true)"
+        if [ -n "$spid" ] && kill -0 "$spid" 2>/dev/null; then
+            kill "$spid" 2>/dev/null || true
+            for _ in 1 2 3 4 5 6; do
+                kill -0 "$spid" 2>/dev/null || break
+                sleep 0.2
+            done
+            kill -9 "$spid" 2>/dev/null || true
+        fi
+        rm -f "$RUN_DIR/supervisor.pid"
+    fi
     if [ -f "$DAEMON_PIDFILE" ]; then
         local pid
         pid="$(cat "$DAEMON_PIDFILE" 2>/dev/null || true)"
@@ -2054,7 +2195,7 @@ stop_daemon() {
     pkill -f 'UNIX-CONNECT:/run/appstore/api.sock' 2>/dev/null || true
     pkill -f 'appstore-pair-handler.sh' 2>/dev/null || true
     rm -rf "$RUN_DIR/netns" 2>/dev/null || true
-    rm -f "$RUN_DIR/api.sock" "$RUN_DIR/daemon.lock" "$RUN_DIR/pair_session.json" 2>/dev/null || true
+    rm -f "$RUN_DIR/api.sock" "$RUN_DIR/daemon.lock" "$RUN_DIR/supervisor.lock" "$RUN_DIR/pair_session.json" 2>/dev/null || true
 }
 
 get_gear_state() {
@@ -2095,11 +2236,73 @@ cmd_check_park() {
     esac
 }
 
+collect_lan_candidates_tsv() {
+    local raw=""
+    if [ -n "${PLAIDBOX_MOCK_IP_ADDR_FILE:-}" ] && [ -r "${PLAIDBOX_MOCK_IP_ADDR_FILE}" ]; then
+        raw="$(cat "${PLAIDBOX_MOCK_IP_ADDR_FILE}" 2>/dev/null || true)"
+    else
+        raw="$(ip -4 -o addr show scope global 2>/dev/null || true)"
+    fi
+    [ -n "$raw" ] || return 0
+    printf '%s\n' "$raw" | awk '
+    {
+        iface = $2;
+        sub(/:.*/, "", iface);
+        ip = "";
+        for (i = 1; i <= NF; i++) {
+            if ($i == "inet" && (i + 1) <= NF) {
+                ip = $(i + 1);
+                sub(/\/.*/, "", ip);
+                break;
+            }
+        }
+        if (ip == "") next;
+        # Always exclude loopback, link-local, and Tesla internal eth0/APE/Gateway/IC bus (192.168.90.0/22)
+        if (ip ~ /^127\./ || ip ~ /^169\.254\./ || ip ~ /^192\.168\.9[0-3]\./) next;
+        # Exclude cellular CGNAT modems and virtual/container/diagnostic links unreachable from phone LAN
+        if (iface ~ /^(lo|wwan|rmnet|ccmni|pdp|docker|br-|veth|virbr|doip|tunl|sit|can|vcan)/) next;
+        if (seen[ip]++) next;
+        prio = 50;
+        lbl = "有线网络";
+        if (iface ~ /^(wlan|wl|ap|uap)/) { prio = 10; lbl = "Wi-Fi / 热点"; }
+        else if (iface ~ /^zt/) { prio = 20; lbl = "ZeroTier 组网"; }
+        else if (iface ~ /^tailscale/) { prio = 30; lbl = "Tailscale 组网"; }
+        else if (iface ~ /^(usb|enx|eth[1-9])/) { prio = 40; lbl = "外接网卡"; }
+        printf "%02d\t%s\t%s\t%s\n", prio, ip, iface, lbl;
+    }' | sort -t$'\t' -k1,1n -k2,2
+}
+
 cmd_lan_ip() {
     local ipaddr
-    ipaddr="$(ip -4 addr show scope global 2>/dev/null | awk '/inet / && $2 !~ /^192\.168\.93\./ {sub(/\/.*/, "", $2); print $2; exit}')"
+    ipaddr="$(collect_lan_candidates_tsv | awk -F'\t' 'NR==1 {print $2}')"
     [ -n "$ipaddr" ] || ipaddr="127.0.0.1"
     echo "$ipaddr"
+}
+
+cmd_pair_urls_json() {
+    local port="${1:-49510}"
+    local tok="${2:-}"
+    local tsv
+    tsv="$(collect_lan_candidates_tsv)"
+    if [ -z "$tsv" ]; then
+        jq -nc '{lan_ip:"", url:"", no_lan:true, candidates:[]}'
+        return 0
+    fi
+    printf '%s\n' "$tsv" | jq -Rsc --arg port "$port" --arg tok "$tok" '
+        split("\n")
+        | map(select(length > 0) | split("\t"))
+        | map(select(length >= 4) | {
+            ip: .[1],
+            iface: .[2],
+            label: .[3],
+            url: ("http://" + .[1] + ":" + $port + "/pair?t=" + $tok)
+        })
+        | {
+            lan_ip: (.[0].ip // ""),
+            url: (.[0].url // ""),
+            no_lan: (length == 0),
+            candidates: .
+        }'
 }
 
 # --- Subsystem A: Boot Autostart + USB Physical Kill-Switch + 2/2 Bootloop Circuit Breaker ---
@@ -2241,14 +2444,16 @@ cmd_boot_enable() {
     update_autostart_json '. + {crash_count:$c, safe_mode_tripped:false, usb_safe_mode_detected:false, trip_reason:"", boot_confirmed:false, last_boot_at:$ts}' \
         --argjson c "$next_cnt" --arg ts "$now_ts"
 
-    # 5) Activate Pure-Chromium overlays, daemon, switches & top status bar
+    # 5) Activate Pure-Chromium overlays & native runit-supervised daemon (which adopts statusbar & L4 services)
     cleanup_legacy_native_mounts
     snapshot_stock_once
     sync_webapps
-    sync_services
-    sync_switches
     start_daemon
-    start_statusbar
+    if ! curl -fsS --max-time 2 -X POST http://127.0.0.1:49509/api/v2/internal/adopt-runtime >/dev/null 2>&1; then
+        sync_services
+        sync_switches
+        start_statusbar
+    fi
 
     # 6) Spawn detached post-boot stability monitor (20s) to clear crash_count once healthy
     (
@@ -2339,13 +2544,84 @@ cmd_enable() {
         install_popup_step "• 正在构建原厂与商店零补丁内存层..." "#94a3b8"
     fi
     sync_webapps
-    sync_services
-    sync_switches
     purge_stale_jobs_all
     install_popup_step "• 正在启动本地守护进程与顶栏服务..." "#94a3b8"
     start_daemon
+    if ! curl -fsS --max-time 2 -X POST http://127.0.0.1:49509/api/v2/internal/adopt-runtime >/dev/null 2>&1; then
+        sync_services
+        sync_switches
+        start_statusbar
+    fi
+    echo "PlaidBox v${CUR_VER} enabled (Multi-Surface zero-patch RAM overlays + runit S3 survival + L1-L4 engine active)."
+}
+
+cmd_adopt_runtime() {
+    escape_restricted_cgroup
+    ensure_dirs fast
+    acquire_state_lock
+    setup_runit_persistence
+    if ! is_mounted /usr/tesla/UI/assets/web-apps || ! is_mounted /etc/sandbox.d/vars; then
+        snapshot_stock_once
+        sync_webapps
+    fi
+    sync_services
+    sync_switches
     start_statusbar
-    echo "PlaidBox v${CUR_VER} enabled (Multi-Surface zero-patch RAM overlays + Control Center + L1-L4 engine active)."
+}
+
+cmd_ensure_services_fast() {
+    ensure_dirs fast
+    local need_heal=0
+    if ! is_mounted /usr/tesla/UI/assets/web-apps || ! is_mounted /etc/sandbox.d/vars; then
+        need_heal=1
+    fi
+    if [ "$need_heal" -eq 0 ] && [ -f "$INSTALLED_FILE" ]; then
+        local aid app_dir pfile pid
+        while IFS= read -r aid; do
+            [ -n "$aid" ] || continue
+            app_dir="$WEBAPPS_DIR/$aid"
+            [ -d "$app_dir" ] || app_dir="$SERVICES_DIR/$aid"
+            [ -f "$app_dir/service/run" ] || continue
+            pfile="$RUN_DIR/services/$aid/service.pid"
+            if [ ! -f "$pfile" ]; then
+                need_heal=1
+                break
+            fi
+            pid="$(cat "$pfile" 2>/dev/null || true)"
+            if [ -z "$pid" ] || ! kill -0 "$pid" 2>/dev/null; then
+                need_heal=1
+                break
+            fi
+        done < <(jq -r 'to_entries[] | select(.value.permission_level == "L4" and .value.switch_enabled != false) | .key' "$INSTALLED_FILE" 2>/dev/null || true)
+    fi
+    if [ "$need_heal" -eq 1 ]; then
+        cmd_adopt_runtime
+    fi
+}
+
+cmd_on_s3_resume() {
+    local wave="${1:-fast}"
+    escape_restricted_cgroup
+    ensure_dirs fast
+    acquire_state_lock
+    setup_runit_persistence
+    if ! is_mounted /usr/tesla/UI/assets/web-apps || ! is_mounted /etc/sandbox.d/vars; then
+        snapshot_stock_once
+        sync_webapps
+    fi
+    sync_services
+    sync_switches
+    start_statusbar
+    # Notify every running L4 companion service (ZeroTier, Tailscale, etc.) to refresh post-S3 network sockets
+    local sd now_s
+    now_s="$(date +%s)"
+    if [ -d "$RUN_DIR/services" ]; then
+        for sd in "$RUN_DIR/services"/*; do
+            [ -d "$sd" ] || continue
+            printf '%s:%s\n' "$wave" "$now_s" > "$sd/s3_resume" 2>/dev/null || true
+            printf '%s\n' "$now_s" > "$sd/wake" 2>/dev/null || true
+        done
+    fi
 }
 
 cmd_sync() {
@@ -2353,10 +2629,12 @@ cmd_sync() {
     acquire_state_lock
     snapshot_stock_once
     sync_webapps
-    sync_services
-    sync_switches
     start_daemon
-    start_statusbar
+    if ! curl -fsS --max-time 2 -X POST http://127.0.0.1:49509/api/v2/internal/adopt-runtime >/dev/null 2>&1; then
+        sync_services
+        sync_switches
+        start_statusbar
+    fi
     echo "PlaidBox overlays synchronized."
 }
 
@@ -4746,7 +5024,8 @@ cmd_pair_stage_pkg() {
 
     # Pre-inspect archive structure + embedded ECDSA signature + Source/Key-Pinning BEFORE presenting to driver
     local tmpd top="" rc=0
-    tmpd="$(mktemp -d /run/appstore/inspect.XXXXXX)"
+    mkdir -p "$STORE_DIR/staging"
+    tmpd="$(mktemp -d "$STORE_DIR/staging/inspect.XXXXXX")"
     top="$(audit_and_unpack_tpkg "$fpath" "$tmpd")" || rc=$?
     if [ "$rc" -ne 0 ] || [ -z "$top" ] || [ ! -d "$top" ]; then
         rm -rf "$tmpd" "$fpath"
@@ -4787,7 +5066,7 @@ cmd_pair_confirm() {
     action="$(jq -r '.action // "accept"' "$req")"
     [ -f "$PAIR_PENDING_FILE" ] || die_json 1 "当前没有待确认的扫码投送内容"
     if [ "$action" = "reject" ]; then
-        rm -f "$PAIR_PENDING_FILE" "$RUN_DIR/pair-upload.tpkg.tar.gz"
+        rm -f "$PAIR_PENDING_FILE" "$RUN_DIR/pair-upload.tpkg.tar.gz" "$STORE_DIR/staging/pair-upload.tpkg.tar.gz"
         jq -n '{ok:true, message:"已忽略并销毁本次投送文件"}'
         return 0
     fi
@@ -4895,6 +5174,17 @@ activate_release_atomic() {
 
     echo "$target_ver" > "$STORE_DIR/current_version"
     cp -f "$rel/bin/appstore-daemon" "$STORE_DIR/bin/appstore-daemon"
+    chmod 755 "$STORE_DIR/bin/appstore-daemon"
+    if [ -f "$rel/bin/appstore-ctl.sh" ]; then
+        cp -f "$rel/bin/appstore-ctl.sh" "$STORE_DIR/bin/appstore-ctl.sh.tmp.$$"
+        chmod 755 "$STORE_DIR/bin/appstore-ctl.sh.tmp.$$"
+        mv -f "$STORE_DIR/bin/appstore-ctl.sh.tmp.$$" "$STORE_DIR/bin/appstore-ctl.sh"
+    fi
+    if [ -f "$rel/bin/plaidbox-boot-hook.sh" ]; then
+        cp -f "$rel/bin/plaidbox-boot-hook.sh" "$STORE_DIR/bin/plaidbox-boot-hook.sh.tmp.$$"
+        chmod 755 "$STORE_DIR/bin/plaidbox-boot-hook.sh.tmp.$$"
+        mv -f "$STORE_DIR/bin/plaidbox-boot-hook.sh.tmp.$$" "$STORE_DIR/bin/plaidbox-boot-hook.sh"
+    fi
     rm -rf "$WEBAPPS_DIR/appstore.hub"
     cp -a "$rel/webapps/appstore.hub" "$WEBAPPS_DIR/appstore.hub"
 
@@ -4902,15 +5192,24 @@ activate_release_atomic() {
     if [ -d "$RUN_DIR/merged-webapps" ]; then
         rm -rf "$RUN_DIR/merged-webapps/appstore.hub"
         cp -a "$WEBAPPS_DIR/appstore.hub" "$RUN_DIR/merged-webapps/appstore.hub"
+        adapt_webapp_for_firmware "$RUN_DIR/merged-webapps/appstore.hub" "appstore.hub"
         mirror_repo_icons
         chmod -R a+rX "$RUN_DIR/merged-webapps/appstore.hub"
     fi
+    rm -rf "/opt/games/var/WebApp.appstore.hub/Cache" "/opt/games/var/WebApp.appstore.hub/Code Cache" 2>/dev/null || true
 
-    stop_daemon
+    # Atomically stage new daemon binary first; if subreaper supervisor is active, bounce inner daemon only
+    CUR_VER="$target_ver" REL_DIR="$rel" stage_daemon_bin || true
+    if [ -f "$RUN_DIR/supervisor.pid" ] && kill -0 "$(cat "$RUN_DIR/supervisor.pid" 2>/dev/null || echo 0)" 2>/dev/null; then
+        stop_daemon inner-only
+    else
+        stop_daemon
+    fi
     CUR_VER="$target_ver" REL_DIR="$rel" start_daemon
 
     if [ -f "$rel/bin/plaidbox-statusbar" ]; then
         cp -f "$rel/bin/plaidbox-statusbar" "$STORE_DIR/bin/plaidbox-statusbar"
+        chmod 755 "$STORE_DIR/bin/plaidbox-statusbar"
         stop_statusbar
         CUR_VER="$target_ver" REL_DIR="$rel" start_statusbar
     fi
@@ -5374,6 +5673,10 @@ case "${1:-help}" in
     confirm-boot-healthy)  cmd_confirm_boot_healthy ;;
     ensure-daemon)         ensure_dirs; start_daemon ;;
     ensure-statusbar)      ensure_dirs; start_statusbar ;;
+    adopt-runtime)         cmd_adopt_runtime ;;
+    ensure-services-fast)  cmd_ensure_services_fast ;;
+    on-s3-resume)          cmd_on_s3_resume "${2:-fast}" ;;
+    pair-urls-json)        cmd_pair_urls_json "${2:-49510}" "${3:-}" ;;
     error-report)          cmd_error_report "${2:-}" ;;
     report-auto-error)     cmd_report_auto_error "${2:-}" "${3:-}" "${4:-1}" "${5:-}" ;;
     autostart-json)        cmd_autostart_json ;;

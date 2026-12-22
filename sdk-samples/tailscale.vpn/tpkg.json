@@ -17,7 +17,7 @@
     "subtitle_off": "已暂停组网",
     "default_enabled": false
   },
-  "version": "1.0.0",
+  "version": "1.0.1",
   "glyph": "TS",
   "color": "linear-gradient(135deg,#4f46e5,#0ea5e9)",
   "permission_level": "L4",
@@ -57,5 +57,5 @@
     ],
     "cpuid_dispatched_elf": true
   },
-  "changelog": "v1.0.0 首发：内置官方 Tailscale 1.82.5 二合一静态 Multicall 原生引擎（x86-64-v1 通用无 AVX2、全平台兼容 AMD/Intel 车机）；支持车屏离线生成 SVG 二维码手机扫码登录、AuthKey、自定义 Headscale 控制端、Tailscale SSH、子网路由与顶栏状态胶囊。"
+  "changelog": "v1.0.1 新增车辆 S3 休眠唤醒自动恢复（自动重建防火墙规则并校验 WireGuard 通道存活），配合 PlaidBox v2.9.3 runit 守护解决休眠与锁车后掉线问题。"
 }

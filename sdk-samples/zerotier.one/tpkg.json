@@ -17,7 +17,7 @@
     "subtitle_off": "已暂停组网",
     "default_enabled": true
   },
-  "version": "2.1.1",
+  "version": "2.1.2",
   "glyph": "ZT",
   "color": "linear-gradient(135deg,#f59e0b,#ea580c)",
   "permission_level": "L4",
@@ -57,5 +57,5 @@
     ],
     "cpuid_dispatched_elf": true
   },
-  "changelog": "v2.1.1 修复 noexec 分区下每次轮询覆盖 /run/appstore/bin/zerotier-one 引发 Text file busy (ETXTBSY) 的问题（改为原子暂存与复用）；纯原生内置官方 zerotier-one 1.16.2 引擎（本地 /dev/net/tun，零云端中转）。"
+  "changelog": "v2.1.2 新增车辆 S3 休眠唤醒与 Wi-Fi/4G 路由切换自动感知：休眠唤醒或切换网络出口后立即重建原生 UDP 9993 通道与防火墙规则，配合 PlaidBox v2.9.3 runit 守护彻底解决下车及 S3 唤醒后掉线问题。"
 }

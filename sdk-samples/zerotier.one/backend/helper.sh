@@ -143,16 +143,16 @@ find_exec_zt_bin() {
 
 apply_fw_rules() {
     if ! command -v iptables >/dev/null 2>&1; then return 0; fi
-    iptables -C INPUT -i zt+ -j ACCEPT 2>/dev/null || iptables -I INPUT -i zt+ -j ACCEPT 2>/dev/null || true
-    iptables -C OUTPUT -o zt+ -j ACCEPT 2>/dev/null || iptables -I OUTPUT -o zt+ -j ACCEPT 2>/dev/null || true
-    iptables -C INPUT -p udp --dport 9993 -j ACCEPT 2>/dev/null || iptables -I INPUT -p udp --dport 9993 -j ACCEPT 2>/dev/null || true
+    iptables -w 2 -C INPUT -i zt+ -j ACCEPT 2>/dev/null || iptables -w 2 -I INPUT -i zt+ -j ACCEPT 2>/dev/null || true
+    iptables -w 2 -C OUTPUT -o zt+ -j ACCEPT 2>/dev/null || iptables -w 2 -I OUTPUT -o zt+ -j ACCEPT 2>/dev/null || true
+    iptables -w 2 -C INPUT -p udp --dport 9993 -j ACCEPT 2>/dev/null || iptables -w 2 -I INPUT -p udp --dport 9993 -j ACCEPT 2>/dev/null || true
 }
 
 clear_fw_rules() {
     if ! command -v iptables >/dev/null 2>&1; then return 0; fi
-    iptables -D INPUT -i zt+ -j ACCEPT 2>/dev/null || true
-    iptables -D OUTPUT -o zt+ -j ACCEPT 2>/dev/null || true
-    iptables -D INPUT -p udp --dport 9993 -j ACCEPT 2>/dev/null || true
+    iptables -w 2 -D INPUT -i zt+ -j ACCEPT 2>/dev/null || true
+    iptables -w 2 -D OUTPUT -o zt+ -j ACCEPT 2>/dev/null || true
+    iptables -w 2 -D INPUT -p udp --dport 9993 -j ACCEPT 2>/dev/null || true
 }
 
 signal_service_wake() {
@@ -294,7 +294,7 @@ publish_surfaces() {
         --arg ts "$(date -Iseconds)" \
         '{
             ok: true,
-            version: "2.1.1",
+            version: "2.1.2",
             enabled: $en,
             online: $onl,
             network_id: $nwid,
@@ -359,6 +359,18 @@ sync_runtime_and_topbar() {
         fi
 
         apply_fw_rules
+        # Auto-bounce UDP 9993 when vehicle roams between Wi-Fi and LTE default route
+        local cur_def_if="" prev_def_if=""
+        cur_def_if="$(ip route show default 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="dev") {print $(i+1); exit}}' || true)"
+        if [ -f "$SVC_DIR/last_def_if" ]; then
+            prev_def_if="$(cat "$SVC_DIR/last_def_if" 2>/dev/null | tr -d ' \r\n' || true)"
+        fi
+        if [ -n "$cur_def_if" ]; then
+            if [ -n "$prev_def_if" ] && [ "$cur_def_if" != "$prev_def_if" ]; then
+                reconnect="true"
+            fi
+            printf '%s\n' "$cur_def_if" > "$SVC_DIR/last_def_if" 2>/dev/null || true
+        fi
         if [ "$reconnect" = "true" ]; then
             pkill -f "zerotier-one.*$ZT_STATE" 2>/dev/null || true
             sleep 0.4
@@ -478,6 +490,17 @@ fi
 case "$CMD" in
     status|switch-status)
         sync_runtime_and_topbar "false"
+        ;;
+    s3-wake)
+        en_now="$(jq -r 'if .enabled == true then "true" else "false" end' "$CFG_FILE" 2>/dev/null || echo "false")"
+        if [ "$en_now" = "true" ]; then
+            if [ -z "$(ip route show default 2>/dev/null | head -n1 || true)" ]; then
+                sleep 1
+            fi
+            sync_runtime_and_topbar "true"
+        else
+            sync_runtime_and_topbar "false"
+        fi
         ;;
     reconnect)
         tmp="${CFG_FILE}.tmp.$$"

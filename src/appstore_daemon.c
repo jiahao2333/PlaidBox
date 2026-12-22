@@ -35,6 +35,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/file.h>
+#include <sys/prctl.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/types.h>
@@ -43,7 +44,7 @@
 #include <unistd.h>
 
 #ifndef APPSTORE_VERSION
-#define APPSTORE_VERSION "2.9.2"
+#define APPSTORE_VERSION "2.9.3"
 #endif
 
 #define APPSTORE_PORT 49509
@@ -57,7 +58,7 @@
 #define PAIR_UPLOAD_PATH "/run/appstore/pair-upload.tpkg.tar.gz"
 #define MAX_REQ_BYTES 131072
 #define MAX_OUT_BYTES 524288
-#define MAX_UPLOAD_BYTES (32 * 1024 * 1024)
+#define MAX_UPLOAD_BYTES (128 * 1024 * 1024)
 
 static volatile sig_atomic_t g_running = 1;
 
@@ -70,7 +71,13 @@ static int g_pair_fd = -1;
 static char g_pair_token[40] = {0};
 static time_t g_pair_expiry = 0;
 static char g_pair_url[256] = {0};
+static char g_pair_lan_ip[64] = {0};
+static char g_pair_cands_json[2048] = "[]";
+static int g_pair_no_lan = 0;
 static char g_pair_bound_ip[64] = {0};
+
+static volatile sig_atomic_t g_sup_running = 1;
+static volatile pid_t g_sup_child_pid = -1;
 
 static void escape_restricted_cgroup_and_oom(int oom_adj) {
     char pbuf[32];
@@ -122,9 +129,201 @@ static uint64_t monotonic_ms(void) {
     return (uint64_t)ts.tv_sec * 1000ULL + (uint64_t)(ts.tv_nsec / 1000000ULL);
 }
 
+/* Difference between CLOCK_BOOTTIME (advances during S3 suspend) and CLOCK_MONOTONIC (pauses in S3) */
+static int64_t get_s3_suspend_delta_ms(void) {
+    struct timespec tb, tm;
+    if (clock_gettime(CLOCK_BOOTTIME, &tb) != 0) return 0;
+    if (clock_gettime(CLOCK_MONOTONIC, &tm) != 0) return 0;
+    int64_t b_ms = (int64_t)tb.tv_sec * 1000LL + (int64_t)(tb.tv_nsec / 1000000LL);
+    int64_t m_ms = (int64_t)tm.tv_sec * 1000LL + (int64_t)(tm.tv_nsec / 1000000LL);
+    return b_ms - m_ms;
+}
+
 static void handle_sig(int s) {
     (void)s;
     g_running = 0;
+}
+
+static void handle_sup_sig(int s) {
+    (void)s;
+    g_sup_running = 0;
+    pid_t cp = g_sup_child_pid;
+    if (cp > 1) kill(cp, SIGTERM);
+}
+
+/* Sync release shell scripts into /opt/games/usr/appstore/bin on startup
+ * so cars upgrading via older v2.9.2 in-store self-update immediately run the v2.9.3 controller. */
+static void sync_one_release_script(const char *name) {
+    char src[256], dst[256], tmp[288];
+    snprintf(src, sizeof(src), "/opt/games/usr/appstore/releases/%s/bin/%s", APPSTORE_VERSION, name);
+    snprintf(dst, sizeof(dst), "/opt/games/usr/appstore/bin/%s", name);
+    snprintf(tmp, sizeof(tmp), "/opt/games/usr/appstore/bin/.%s.sync.%d", name, (int)getpid());
+
+    struct stat sst, dst_st;
+    if (stat(src, &sst) != 0 || !S_ISREG(sst.st_mode) || sst.st_size <= 0) return;
+    if (stat(dst, &dst_st) == 0 && S_ISREG(dst_st.st_mode) && dst_st.st_size == sst.st_size) {
+        /* Fast byte-for-byte compare to avoid needless writes on identical files */
+        int fa = open(src, O_RDONLY | O_CLOEXEC);
+        int fb = open(dst, O_RDONLY | O_CLOEXEC);
+        if (fa >= 0 && fb >= 0) {
+            char ba[4096], bb[4096];
+            int same = 1;
+            for (;;) {
+                ssize_t ra = read(fa, ba, sizeof(ba));
+                ssize_t rb = read(fb, bb, sizeof(bb));
+                if (ra != rb) { same = 0; break; }
+                if (ra <= 0) break;
+                if (memcmp(ba, bb, (size_t)ra) != 0) { same = 0; break; }
+            }
+            close(fa);
+            close(fb);
+            if (same) return;
+        } else {
+            if (fa >= 0) close(fa);
+            if (fb >= 0) close(fb);
+        }
+    }
+
+    int in_fd = open(src, O_RDONLY | O_CLOEXEC);
+    if (in_fd < 0) return;
+    int out_fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0755);
+    if (out_fd < 0) {
+        close(in_fd);
+        return;
+    }
+    char buf[8192];
+    int ok = 1;
+    for (;;) {
+        ssize_t r = read(in_fd, buf, sizeof(buf));
+        if (r < 0) {
+            if (errno == EINTR) continue;
+            ok = 0;
+            break;
+        }
+        if (r == 0) break;
+        ssize_t off = 0;
+        while (off < r) {
+            ssize_t w = write(out_fd, buf + off, (size_t)(r - off));
+            if (w <= 0) {
+                if (w < 0 && errno == EINTR) continue;
+                ok = 0;
+                break;
+            }
+            off += w;
+        }
+        if (!ok) break;
+    }
+    close(in_fd);
+    if (ok) {
+        fchmod(out_fd, 0755);
+        fsync(out_fd);
+    }
+    close(out_fd);
+    if (ok && rename(tmp, dst) == 0) {
+        fprintf(stderr, "[appstore-daemon] synced release script %s -> %s\n", src, dst);
+        fflush(stderr);
+    } else {
+        unlink(tmp);
+    }
+}
+
+static void sync_release_scripts_if_needed(void) {
+    sync_one_release_script("appstore-ctl.sh");
+    sync_one_release_script("plaidbox-boot-hook.sh");
+}
+
+/* Native runit subreaper supervisor (--supervise):
+ * Holds PR_SET_CHILD_SUBREAPER=1 under runsv plaidbox so NO PlaidBox daemon or L4 companion
+ * service (zerotier-one, tailscaled, carplay-d, cockpit-d, sshd, statusbar) EVER reparents to PID 1
+ * and therefore NEVER gets killed by Tesla's /sbin/runmode_helper orphaned_pids sweep. */
+static int run_subreaper_supervisor(const char *self_argv0) {
+    signal(SIGTERM, handle_sup_sig);
+    signal(SIGINT, handle_sup_sig);
+    signal(SIGPIPE, SIG_IGN);
+    escape_restricted_cgroup_and_oom(-500);
+
+#ifdef PR_SET_CHILD_SUBREAPER
+    if (prctl(PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) != 0) {
+        fprintf(stderr, "[appstore-supervisor] warn: PR_SET_CHILD_SUBREAPER failed: %s\n", strerror(errno));
+    }
+#endif
+
+    mkdir("/run/appstore", 0755);
+    int lock_fd = open("/run/appstore/supervisor.lock", O_RDWR | O_CREAT | O_CLOEXEC, 0644);
+    if (lock_fd < 0 || flock(lock_fd, LOCK_EX | LOCK_NB) < 0) {
+        fprintf(stderr, "[appstore-supervisor] another supervisor already holds /run/appstore/supervisor.lock; exiting\n");
+        fflush(stderr);
+        if (lock_fd >= 0) close(lock_fd);
+        return 0;
+    }
+    {
+        int pfd = open("/run/appstore/supervisor.pid", O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+        if (pfd >= 0) {
+            char pbuf[32];
+            int plen = snprintf(pbuf, sizeof(pbuf), "%d\n", (int)getpid());
+            if (plen > 0) { ssize_t _w = write(pfd, pbuf, (size_t)plen); (void)_w; }
+            close(pfd);
+        }
+    }
+
+    fprintf(stderr, "[appstore-supervisor v%s] subreaper active (pid=%d ppid=%d)\n",
+            APPSTORE_VERSION, (int)getpid(), (int)getppid());
+    fflush(stderr);
+
+    while (g_sup_running) {
+        pid_t child = fork();
+        if (child < 0) {
+            usleep(500000);
+            continue;
+        }
+        if (child == 0) {
+            signal(SIGTERM, SIG_DFL);
+            signal(SIGINT, SIG_DFL);
+            signal(SIGPIPE, SIG_DFL);
+            const char *bin_path = "/run/appstore/bin/appstore-daemon";
+            if (access(bin_path, X_OK) != 0) {
+                bin_path = (self_argv0 && self_argv0[0]) ? self_argv0 : "/opt/games/usr/appstore/bin/appstore-daemon";
+            }
+            char *cargv[] = { (char *)bin_path, NULL };
+            execv(bin_path, cargv);
+            _exit(127);
+        }
+
+        g_sup_child_pid = child;
+        int daemon_exited = 0;
+        while (!daemon_exited) {
+            int st = 0;
+            pid_t w = waitpid(-1, &st, 0);
+            if (w < 0) {
+                if (errno == EINTR) {
+                    if (!g_sup_running && g_sup_child_pid > 1) {
+                        kill(g_sup_child_pid, SIGTERM);
+                    }
+                    continue;
+                }
+                if (errno == ECHILD) break;
+                break;
+            }
+            if (w == child) {
+                daemon_exited = 1;
+                g_sup_child_pid = -1;
+            }
+        }
+
+        if (!g_sup_running) break;
+        usleep(400000);
+    }
+
+    if (g_sup_child_pid > 1) {
+        kill(g_sup_child_pid, SIGTERM);
+        for (int i = 0; i < 15; i++) {
+            if (waitpid(g_sup_child_pid, NULL, WNOHANG) == g_sup_child_pid) break;
+            usleep(100000);
+        }
+    }
+    unlink("/run/appstore/supervisor.pid");
+    close(lock_fd);
+    return 0;
 }
 
 static int valid_token_ident(const char *s, size_t maxlen) {
@@ -735,13 +934,131 @@ static void send_ctl_json_resp(int cfd, int rc, const char *out) {
     }
 }
 
+static int run_iptables_cmd(char *const argv[]) {
+    const char *ipt = "/sbin/iptables";
+    if (access(ipt, X_OK) != 0) ipt = "/usr/sbin/iptables";
+    if (access(ipt, X_OK) != 0) ipt = "/bin/iptables";
+    if (access(ipt, X_OK) != 0) return -1;
+
+    pid_t pid = fork();
+    if (pid < 0) return -1;
+    if (pid == 0) {
+        reset_child_signals_and_oom();
+        int devnull = open("/dev/null", O_RDWR);
+        if (devnull >= 0) {
+            dup2(devnull, STDIN_FILENO);
+            dup2(devnull, STDOUT_FILENO);
+            dup2(devnull, STDERR_FILENO);
+            if (devnull > 2) close(devnull);
+        }
+        execv(ipt, argv);
+        _exit(127);
+    }
+    int st = 0;
+    uint64_t deadline = monotonic_ms() + 2000;
+    for (;;) {
+        pid_t w = waitpid(pid, &st, WNOHANG);
+        if (w == pid) {
+            return (WIFEXITED(st) && WEXITSTATUS(st) == 0) ? 0 : 1;
+        }
+        if (w < 0) {
+            if (errno == EINTR) continue;
+            return -1;
+        }
+        if (monotonic_ms() >= deadline) {
+            kill(pid, SIGKILL);
+            waitpid(pid, &st, 0);
+            return -1;
+        }
+        usleep(20000);
+    }
+}
+
+static void get_pair_upload_path(char *buf, size_t cap) {
+    if (access("/opt/games/usr/appstore", W_OK) == 0) {
+        mkdir("/opt/games/usr/appstore/staging", 0755);
+        snprintf(buf, cap, "/opt/games/usr/appstore/staging/pair-upload.tpkg.tar.gz");
+    } else {
+        snprintf(buf, cap, "%s", PAIR_UPLOAD_PATH);
+    }
+}
+
+static void set_pair_firewall(int enable) {
+    char port_s[16];
+    snprintf(port_s, sizeof(port_s), "%d", APPSTORE_PAIR_PORT);
+    if (enable) {
+        char *chk[] = { "iptables", "-w", "2", "-C", "INPUT", "-p", "tcp", "--dport", port_s, "-j", "ACCEPT", NULL };
+        if (run_iptables_cmd(chk) != 0) {
+            char *ins[] = { "iptables", "-w", "2", "-I", "INPUT", "1", "-p", "tcp", "--dport", port_s, "-j", "ACCEPT", NULL };
+            run_iptables_cmd(ins);
+        }
+    } else {
+        char *del[] = { "iptables", "-w", "2", "-D", "INPUT", "-p", "tcp", "--dport", port_s, "-j", "ACCEPT", NULL };
+        for (int i = 0; i < 4; i++) {
+            if (run_iptables_cmd(del) != 0) break;
+        }
+    }
+}
+
+static void refresh_pair_urls_locked(void) {
+    g_pair_lan_ip[0] = '\0';
+    g_pair_url[0] = '\0';
+    snprintf(g_pair_cands_json, sizeof(g_pair_cands_json), "[]");
+    g_pair_no_lan = 1;
+
+    char port_s[16];
+    snprintf(port_s, sizeof(port_s), "%d", APPSTORE_PAIR_PORT);
+    char out[4096] = {0};
+    char *argv[] = { "bash", CTL_SCRIPT, "pair-urls-json", port_s, g_pair_token, NULL };
+    if (run_ctl_timeout(argv, out, sizeof(out), 8000) == 0 && out[0] == '{') {
+        if (extract_json_str(out, "lan_ip", g_pair_lan_ip, sizeof(g_pair_lan_ip)) && g_pair_lan_ip[0]) {
+            g_pair_no_lan = 0;
+        }
+        extract_json_str(out, "url", g_pair_url, sizeof(g_pair_url));
+        const char *ck = strstr(out, "\"candidates\"");
+        if (ck) {
+            const char *lb = strchr(ck, '[');
+            if (lb) {
+                int depth = 0;
+                const char *p = lb;
+                while (*p) {
+                    if (*p == '[') depth++;
+                    else if (*p == ']') {
+                        depth--;
+                        if (depth == 0) {
+                            size_t len = (size_t)(p - lb + 1);
+                            if (len < sizeof(g_pair_cands_json)) {
+                                memcpy(g_pair_cands_json, lb, len);
+                                g_pair_cands_json[len] = '\0';
+                            }
+                            break;
+                        }
+                    }
+                    p++;
+                }
+            }
+        }
+    }
+    if (!g_pair_no_lan && g_pair_url[0] == '\0' && g_pair_lan_ip[0] != '\0') {
+        snprintf(g_pair_url, sizeof(g_pair_url), "http://%s:%d/pair?t=%s",
+                 g_pair_lan_ip, APPSTORE_PAIR_PORT, g_pair_token);
+    }
+}
+
 static void close_pair_session(void) {
+    int was_open = (g_pair_fd >= 0);
     if (g_pair_fd >= 0) {
         close(g_pair_fd);
         g_pair_fd = -1;
     }
+    if (was_open) {
+        set_pair_firewall(0);
+    }
     memset(g_pair_token, 0, sizeof(g_pair_token));
     memset(g_pair_url, 0, sizeof(g_pair_url));
+    memset(g_pair_lan_ip, 0, sizeof(g_pair_lan_ip));
+    snprintf(g_pair_cands_json, sizeof(g_pair_cands_json), "[]");
+    g_pair_no_lan = 0;
     memset(g_pair_bound_ip, 0, sizeof(g_pair_bound_ip));
     g_pair_expiry = 0;
 }
@@ -770,26 +1087,17 @@ static int start_pair_session(char *resp_out, size_t rcap) {
         snprintf(resp_out, rcap, "{\"ok\":false,\"message\":\"failed to bind pairing port 49510\"}");
         return -1;
     }
+    set_pair_firewall(1);
     g_pair_expiry = time(NULL) + 120;
 
-    char lan_ip[128] = "127.0.0.1";
-    char ip_out[256] = {0};
-    char *argv[] = { "bash", CTL_SCRIPT, "lan-ip", NULL };
-    if (run_ctl(argv, ip_out, sizeof(ip_out)) == 0 && ip_out[0]) {
-        size_t j = 0;
-        for (size_t i = 0; ip_out[i] && ip_out[i] != '\n' && ip_out[i] != '\r' && j + 1 < sizeof(lan_ip); i++) {
-            if ((ip_out[i] >= '0' && ip_out[i] <= '9') || ip_out[i] == '.') lan_ip[j++] = ip_out[i];
-        }
-        if (j > 0) lan_ip[j] = '\0';
-    }
+    refresh_pair_urls_locked();
 
-    snprintf(g_pair_url, sizeof(g_pair_url), "http://%s:%d/pair?t=%s",
-             lan_ip, APPSTORE_PAIR_PORT, g_pair_token);
     snprintf(resp_out, rcap,
-             "{\"ok\":true,\"active\":true,\"port\":%d,\"lan_ip\":\"%s\",\"token\":\"%s\",\"url\":\"%s\",\"expires_in\":120}",
-             APPSTORE_PAIR_PORT, lan_ip, g_pair_token, g_pair_url);
-    fprintf(stderr, "[appstore-daemon] LAN-Drop pairing opened on :%d for 120s (%s)\n",
-            APPSTORE_PAIR_PORT, lan_ip);
+             "{\"ok\":true,\"active\":true,\"port\":%d,\"lan_ip\":\"%s\",\"no_lan\":%s,\"token\":\"%s\",\"url\":\"%s\",\"candidates\":%s,\"expires_in\":120}",
+             APPSTORE_PAIR_PORT, g_pair_lan_ip, g_pair_no_lan ? "true" : "false",
+             g_pair_token, g_pair_url, g_pair_cands_json);
+    fprintf(stderr, "[appstore-daemon] LAN-Drop pairing opened on :%d for 120s (ip=%s no_lan=%d)\n",
+            APPSTORE_PAIR_PORT, g_pair_lan_ip[0] ? g_pair_lan_ip : "none", g_pair_no_lan);
     fflush(stderr);
     return 0;
 }
@@ -818,8 +1126,8 @@ static const char PAIR_MOBILE_HTML[] =
 "<input id=\"name\" type=\"text\" placeholder=\"例如：车友极客源\">"
 "<button onclick=\"sendSource()\">推送软件源到车机</button>"
 "<div class=\"sep\"></div>"
-"<label>方式 2：上传本地离线包（.tpkg.tar.gz）</label>"
-"<input id=\"pkg\" type=\"file\" accept=\".gz,.tgz\">"
+"<label>方式 2：上传本地离线包（.tpkg.tar.gz，最大 128 MB）</label>"
+"<input id=\"pkg\" type=\"file\">"
 "<button onclick=\"sendPkg()\">计算核验码并上传到车机</button>"
 "<div class=\"sas\" id=\"sasBox\"><div>手机端双屏防篡改核验码（SAS）</div><b id=\"sasVal\">----</b><div style=\"font-size:11.5px;color:#fde68a;\">请确认车机屏幕显示完全一致的 6 位码后再点接收</div></div>"
 "<div id=\"msg\"></div>"
@@ -850,19 +1158,23 @@ static const char PAIR_MOBILE_HTML[] =
 "H=[H[0]+a,H[1]+B,H[2]+c,H[3]+d,H[4]+e,H[5]+f,H[6]+g,H[7]+h].map(x=>x>>>0);}"
 "return H.map(x=>x.toString(16).padStart(8,'0')).join('');}"
 "async function sendSource(){"
+"try{"
 "const url=document.getElementById('url').value.trim(),name=document.getElementById('name').value.trim();"
 "if(!url){show('请填写软件源 index.json 地址');return;}"
 "const hx=sha256Hex(new TextEncoder().encode(url));showSas(hx);"
 "show('正在推送到车机并校验...');"
 "const r=await fetch('/pair/submit-source?t='+encodeURIComponent(tok),{method:'POST',headers:{'Content-Type':'application/json','X-Client-SHA256':hx},body:JSON.stringify({url,name})});"
-"const d=await r.json();show(d.ok?'已推送到车机，请核对上方 6 位码并在车屏确认！\\n'+(d.message||''):('失败: '+(d.message||r.status)));}"
+"const d=await r.json();show(d.ok?'已推送到车机，请核对上方 6 位码并在车屏确认！\\n'+(d.message||''):('失败: '+(d.message||r.status)));"
+"}catch(e){show('推送异常: '+(e&&e.message?e.message:e));}}"
 "async function sendPkg(){"
+"try{"
 "const f=document.getElementById('pkg').files[0];if(!f){show('请先选择一个 .tpkg.tar.gz 文件');return;}"
 "show('正在本地计算 SHA-256 防篡改核验码...');"
 "const buf=await f.arrayBuffer(),u8=new Uint8Array(buf),hx=sha256Hex(u8),sas=showSas(hx);"
 "show('正在上传 '+f.name+' ('+Math.round(f.size/1024)+' KB) · 核验码 '+sas+'...');"
 "const r=await fetch('/pair/upload-pkg?t='+encodeURIComponent(tok),{method:'POST',headers:{'Content-Type':'application/octet-stream','X-Filename':f.name,'X-Client-SHA256':hx},body:buf});"
-"const d=await r.json();show(d.ok?'上传并通过预检！请核对上方 6 位码并在车屏确认安装。\\n'+(d.message||''):('拦截/失败: '+(d.message||r.status)));}"
+"const d=await r.json();show(d.ok?'上传并通过预检！请核对上方 6 位码并在车屏确认安装。\\n'+(d.message||''):('拦截/失败: '+(d.message||r.status)));"
+"}catch(e){show('上传异常: '+(e&&e.message?e.message:e));}}"
 "</script></body></html>";
 
 static void handle_pair_client(int cfd) {
@@ -996,7 +1308,7 @@ static void handle_pair_client(int cfd) {
 
     if (strcmp(method, "POST") == 0 && strncmp(path, "/pair/upload-pkg", 16) == 0) {
         if (need <= 0 || need > MAX_UPLOAD_BYTES) {
-            send_http(cfd, 400, "Bad Request", "application/json", "{\"ok\":false,\"message\":\"package size out of range (max 32MB)\"}");
+            send_http(cfd, 400, "Bad Request", "application/json", "{\"ok\":false,\"message\":\"package size out of range (max 128MB)\"}");
             close(cfd);
             return;
         }
@@ -1014,7 +1326,9 @@ static void handle_pair_client(int cfd) {
             }
             if (i > 0) fname[i] = '\0';
         }
-        int ufd = open(PAIR_UPLOAD_PATH, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+        char upload_path[256];
+        get_pair_upload_path(upload_path, sizeof(upload_path));
+        int ufd = open(upload_path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
         if (ufd < 0) {
             send_http(cfd, 500, "Internal Server Error", "application/json", "{\"ok\":false,\"message\":\"cannot open upload file\"}");
             close(cfd);
@@ -1039,11 +1353,11 @@ static void handle_pair_client(int cfd) {
 
         char *out = calloc(1, MAX_OUT_BYTES);
         if (out && written == (size_t)need) {
-            char *argv[] = { "bash", CTL_SCRIPT, "pair-stage-pkg", PAIR_UPLOAD_PATH, fname, peer_ip, client_sha, NULL };
+            char *argv[] = { "bash", CTL_SCRIPT, "pair-stage-pkg", upload_path, fname, peer_ip, client_sha, NULL };
             int rc = run_ctl(argv, out, MAX_OUT_BYTES);
             send_ctl_json_resp(cfd, rc, out);
         } else {
-            unlink(PAIR_UPLOAD_PATH);
+            unlink(upload_path);
             send_http(cfd, 400, "Bad Request", "application/json", "{\"ok\":false,\"message\":\"truncated upload\"}");
         }
         free(out);
@@ -1133,8 +1447,11 @@ static void handle_api_client(int cfd) {
                  "{\"ok\":true,\"version\":\"%s\",\"pid\":%d,\"workers\":%d}",
                  APPSTORE_VERSION, (int)getpid(), wk);
         send_http(cfd, 200, "OK", "application/json", resp);
+    } else if (strcmp(method, "POST") == 0 && strcmp(route, "/api/v2/internal/adopt-runtime") == 0) {
+        spawn_detached_ctl("adopt-runtime", NULL, 50000);
+        send_http(cfd, 200, "OK", "application/json", "{\"ok\":true,\"adopted\":true}");
     } else if (strcmp(method, "POST") == 0 && strcmp(route, "/api/v2/pair/start") == 0) {
-        char resp[1024];
+        char resp[3072];
         pthread_mutex_lock(&g_pair_mu);
         int rc = start_pair_session(resp, sizeof(resp));
         pthread_mutex_unlock(&g_pair_mu);
@@ -1148,10 +1465,16 @@ static void handle_api_client(int cfd) {
         time_t now = time(NULL);
         pthread_mutex_lock(&g_pair_mu);
         int active = (g_pair_fd >= 0 && now < g_pair_expiry) ? 1 : 0;
+        if (active && g_pair_no_lan) {
+            refresh_pair_urls_locked();
+        }
         long rem = active ? (long)(g_pair_expiry - now) : 0;
-        char url_cp[256], ip_cp[64];
+        int no_lan_cp = active ? g_pair_no_lan : 0;
+        char url_cp[256], ip_cp[64], lan_cp[64], cands_cp[2048];
         snprintf(url_cp, sizeof(url_cp), "%s", active ? g_pair_url : "");
         snprintf(ip_cp, sizeof(ip_cp), "%s", active ? g_pair_bound_ip : "");
+        snprintf(lan_cp, sizeof(lan_cp), "%s", active ? g_pair_lan_ip : "");
+        snprintf(cands_cp, sizeof(cands_cp), "%s", active ? g_pair_cands_json : "[]");
         pthread_mutex_unlock(&g_pair_mu);
         char pend[4096] = "null";
         int pfd = open("/run/appstore/pair_pending.json", O_RDONLY | O_CLOEXEC);
@@ -1161,10 +1484,11 @@ static void handle_api_client(int cfd) {
             else strcpy(pend, "null");
             close(pfd);
         }
-        char resp[5120];
+        char resp[7168];
         snprintf(resp, sizeof(resp),
-                 "{\"ok\":true,\"active\":%s,\"expires_in\":%ld,\"url\":\"%s\",\"bound_ip\":\"%s\",\"pending\":%s}",
-                 active ? "true" : "false", rem, url_cp, ip_cp, pend);
+                 "{\"ok\":true,\"active\":%s,\"expires_in\":%ld,\"lan_ip\":\"%s\",\"no_lan\":%s,\"url\":\"%s\",\"candidates\":%s,\"bound_ip\":\"%s\",\"pending\":%s}",
+                 active ? "true" : "false", rem, lan_cp, no_lan_cp ? "true" : "false",
+                 url_cp, cands_cp, ip_cp, pend);
         send_http(cfd, 200, "OK", "application/json", resp);
     } else if (strcmp(method, "POST") == 0 && strcmp(route, "/api/v2/pair/confirm") == 0) {
         char reqfile[64] = {0};
@@ -1412,12 +1736,16 @@ int main(int argc, char **argv) {
         if (strcmp(argv[1], "--self-test") == 0) {
             return run_self_test();
         }
+        if (strcmp(argv[1], "--supervise") == 0) {
+            return run_subreaper_supervisor(argv[0]);
+        }
     }
 
     signal(SIGTERM, handle_sig);
     signal(SIGINT, handle_sig);
     signal(SIGPIPE, SIG_IGN);
     escape_restricted_cgroup_and_oom(-500);
+    sync_release_scripts_if_needed();
 
     /* Kernel-enforced single-instance lock (O_CLOEXEC keeps child commands clean) */
     mkdir("/run/appstore", 0755);
@@ -1459,11 +1787,54 @@ int main(int argc, char **argv) {
             APPSTORE_VERSION, APPSTORE_PORT);
     fflush(stderr);
 
-    time_t last_wd = 0, sb_next_retry = 0, last_ns_scan = time(NULL);
+    /* Ensure runit persistence, mounts, statusbar & L4 companion services are adopted under subreaper */
+    if (access("/run/appstore/merged-webapps/appstore.hub", F_OK) == 0 ||
+        access("/opt/games/usr/appstore/state/installed.json", F_OK) == 0) {
+        spawn_detached_ctl("adopt-runtime", NULL, 150000);
+    }
+
+    time_t last_wd = 0, last_svc_wd = time(NULL), sb_next_retry = 0, last_ns_scan = time(NULL);
     int sb_streak = 0;
+    int64_t prev_s3_delta_ms = get_s3_suspend_delta_ms();
+    time_t s3_wave1_at = 0, s3_wave2_at = 0, s3_wave3_at = 0;
 
     while (g_running) {
         time_t now = time(NULL);
+
+        /* Kernel-precise S3/S2Idle wake detection: CLOCK_BOOTTIME advances during suspend, CLOCK_MONOTONIC does not */
+        int64_t cur_s3_delta_ms = get_s3_suspend_delta_ms();
+        int64_t s3_jump_ms = cur_s3_delta_ms - prev_s3_delta_ms;
+        if (s3_jump_ms >= 5000) {
+            fprintf(stderr, "[appstore-daemon] S3/S2Idle wake detected (suspended ~%lld s); scheduling 3-wave recovery\n",
+                    (long long)(s3_jump_ms / 1000));
+            fflush(stderr);
+            prev_s3_delta_ms = cur_s3_delta_ms;
+            sb_streak = 0;
+            sb_next_retry = 0;
+            refresh_all_netns_watchers(watchers);
+            s3_wave1_at = now + 1;
+            s3_wave2_at = now + 6;
+            s3_wave3_at = now + 16;
+        } else if (s3_jump_ms < -1000 || s3_jump_ms > 1000) {
+            prev_s3_delta_ms = cur_s3_delta_ms;
+        }
+
+        if (s3_wave1_at && now >= s3_wave1_at) {
+            s3_wave1_at = 0;
+            refresh_all_netns_watchers(watchers);
+            spawn_detached_ctl("on-s3-resume", "fast", 0);
+        }
+        if (s3_wave2_at && now >= s3_wave2_at) {
+            s3_wave2_at = 0;
+            refresh_all_netns_watchers(watchers);
+            spawn_detached_ctl("on-s3-resume", "net", 0);
+        }
+        if (s3_wave3_at && now >= s3_wave3_at) {
+            s3_wave3_at = 0;
+            refresh_all_netns_watchers(watchers);
+            spawn_detached_ctl("on-s3-resume", "modem", 0);
+        }
+
         if (now != last_ns_scan) {
             last_ns_scan = now;
             refresh_all_netns_watchers(watchers);
@@ -1476,6 +1847,14 @@ int main(int argc, char **argv) {
         }
         int cur_pair_fd = g_pair_fd;
         pthread_mutex_unlock(&g_pair_mu);
+
+        /* Periodic companion service & overlay watchdog (every 15s, lightweight lock-free fast path) */
+        if (now - last_svc_wd >= 15) {
+            last_svc_wd = now;
+            if (access("/run/appstore/merged-webapps/appstore.hub", F_OK) == 0) {
+                spawn_detached_ctl("ensure-services-fast", NULL, 0);
+            }
+        }
 
         /* Watchdog: auto-heal plaidbox-statusbar if it crashes while store is active */
         if (now - last_wd >= 3) {

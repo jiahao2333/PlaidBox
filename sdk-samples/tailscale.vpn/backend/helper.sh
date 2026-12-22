@@ -142,16 +142,16 @@ stage_ts_bins() {
 
 apply_fw_rules() {
     if ! command -v iptables >/dev/null 2>&1; then return 0; fi
-    iptables -C INPUT -i tailscale+ -j ACCEPT 2>/dev/null || iptables -I INPUT -i tailscale+ -j ACCEPT 2>/dev/null || true
-    iptables -C OUTPUT -o tailscale+ -j ACCEPT 2>/dev/null || iptables -I OUTPUT -o tailscale+ -j ACCEPT 2>/dev/null || true
-    iptables -C INPUT -p udp --dport 41641 -j ACCEPT 2>/dev/null || iptables -I INPUT -p udp --dport 41641 -j ACCEPT 2>/dev/null || true
+    iptables -w 2 -C INPUT -i tailscale+ -j ACCEPT 2>/dev/null || iptables -w 2 -I INPUT -i tailscale+ -j ACCEPT 2>/dev/null || true
+    iptables -w 2 -C OUTPUT -o tailscale+ -j ACCEPT 2>/dev/null || iptables -w 2 -I OUTPUT -o tailscale+ -j ACCEPT 2>/dev/null || true
+    iptables -w 2 -C INPUT -p udp --dport 41641 -j ACCEPT 2>/dev/null || iptables -w 2 -I INPUT -p udp --dport 41641 -j ACCEPT 2>/dev/null || true
 }
 
 clear_fw_rules() {
     if ! command -v iptables >/dev/null 2>&1; then return 0; fi
-    iptables -D INPUT -i tailscale+ -j ACCEPT 2>/dev/null || true
-    iptables -D OUTPUT -o tailscale+ -j ACCEPT 2>/dev/null || true
-    iptables -D INPUT -p udp --dport 41641 -j ACCEPT 2>/dev/null || true
+    iptables -w 2 -D INPUT -i tailscale+ -j ACCEPT 2>/dev/null || true
+    iptables -w 2 -D OUTPUT -o tailscale+ -j ACCEPT 2>/dev/null || true
+    iptables -w 2 -D INPUT -p udp --dport 41641 -j ACCEPT 2>/dev/null || true
 }
 
 signal_service_wake() {
@@ -294,7 +294,7 @@ publish_surfaces() {
         --arg ts "$(date -Iseconds)" \
         '{
             ok: true,
-            version: "1.0.0",
+            version: "1.0.1",
             enabled: $en,
             online: $onl,
             show_topbar: $stb,
@@ -474,6 +474,21 @@ fi
 case "$CMD" in
     status|switch-status)
         sync_runtime_and_topbar "false" "" "false"
+        ;;
+    s3-wake)
+        en_now="$(jq -r 'if .enabled == true then "true" else "false" end' "$CFG_FILE" 2>/dev/null || echo "false")"
+        if [ "$en_now" = "true" ]; then
+            apply_fw_rules
+            if ! pgrep -f "tailscaled.*$TS_SOCK" >/dev/null 2>&1 || ! timeout 3 "$RUN_TS_BIN" --socket="$TS_SOCK" status --json >/dev/null 2>&1; then
+                pkill -f "tailscaled.*$TS_SOCK" 2>/dev/null || true
+                rm -f "$TS_SOCK" 2>/dev/null || true
+                sync_runtime_and_topbar "true" "" "false"
+            else
+                sync_runtime_and_topbar "false" "" "false"
+            fi
+        else
+            sync_runtime_and_topbar "false" "" "false"
+        fi
         ;;
     toggle|statusbar-toggle|switch-toggle)
         cur="$(jq -r 'if .enabled == true then "true" else "false" end' "$CFG_FILE" 2>/dev/null || echo "false")"
