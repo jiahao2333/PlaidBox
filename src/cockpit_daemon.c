@@ -42,14 +42,12 @@
 #include <unistd.h>
 
 #ifndef COCKPIT_VERSION
-#define COCKPIT_VERSION "2.0.5"
+#define COCKPIT_VERSION "2.0.6"
 #endif
 
 #define COCKPIT_PORT     49520
-#define NETNS_INET        "/var/run/netns/chromium"
-#define NETNS_NOINET      "/var/run/netns/chromium-nointernet"
-#define NETNS_CARD_INET   "/var/run/netns/chromium-card"
-#define NETNS_CARD_NOINET "/var/run/netns/chromium-card-nointernet"
+#define NETNS_DIR        "/var/run/netns"
+#define MAX_NETNS_WATCHERS 24
 #define INSTALLED_JSON   "/opt/games/usr/appstore/state/installed.json"
 #define CTL_SCRIPT       "/opt/games/usr/appstore/bin/appstore-ctl.sh"
 #define SVC_RUN_DIR      "/run/appstore/services/root.cockpit"
@@ -1945,15 +1943,16 @@ static int create_listener_in_netns(const char *ns_path, uint16_t port) {
 }
 
 typedef struct {
-    const char *path;
+    char path[96];
     int fd;
     dev_t dev;
     ino_t ino;
+    int seen;
 } CockpitNetnsWatcher;
 
 static void cockpit_refresh_netns(CockpitNetnsWatcher *w) {
     struct stat st;
-    if (stat(w->path, &st) == 0) {
+    if (w->path[0] && stat(w->path, &st) == 0) {
         if (w->fd < 0 || st.st_dev != w->dev || st.st_ino != w->ino) {
             if (w->fd >= 0) {
                 close(w->fd);
@@ -1974,6 +1973,56 @@ static void cockpit_refresh_netns(CockpitNetnsWatcher *w) {
         w->fd = -1;
         w->dev = 0;
         w->ino = 0;
+    }
+}
+
+static void cockpit_refresh_all_netns(CockpitNetnsWatcher watchers[MAX_NETNS_WATCHERS]) {
+    for (int i = 0; i < MAX_NETNS_WATCHERS; i++) watchers[i].seen = 0;
+
+    DIR *d = opendir(NETNS_DIR);
+    if (d) {
+        struct dirent *de;
+        while ((de = readdir(d)) != NULL) {
+            if (strncmp(de->d_name, "chromium", 8) != 0) continue;
+            size_t nlen = strlen(de->d_name);
+            if (nlen == 0 || nlen >= 70 || strchr(de->d_name, '/') != NULL || strstr(de->d_name, "..") != NULL) continue;
+            char full[96];
+            int plen = snprintf(full, sizeof(full), "%s/%s", NETNS_DIR, de->d_name);
+            if (plen <= 0 || (size_t)plen >= sizeof(full)) continue;
+
+            int slot = -1;
+            int free_slot = -1;
+            for (int i = 0; i < MAX_NETNS_WATCHERS; i++) {
+                if (watchers[i].path[0] && strcmp(watchers[i].path, full) == 0) {
+                    slot = i;
+                    break;
+                }
+                if (free_slot < 0 && watchers[i].path[0] == '\0' && watchers[i].fd < 0) {
+                    free_slot = i;
+                }
+            }
+            if (slot < 0) {
+                if (free_slot < 0) continue;
+                slot = free_slot;
+                snprintf(watchers[slot].path, sizeof(watchers[slot].path), "%s", full);
+                watchers[slot].fd = -1;
+                watchers[slot].dev = 0;
+                watchers[slot].ino = 0;
+            }
+            watchers[slot].seen = 1;
+            cockpit_refresh_netns(&watchers[slot]);
+        }
+        closedir(d);
+    }
+
+    for (int i = 0; i < MAX_NETNS_WATCHERS; i++) {
+        if (!watchers[i].seen && (watchers[i].fd >= 0 || watchers[i].path[0])) {
+            if (watchers[i].fd >= 0) close(watchers[i].fd);
+            watchers[i].fd = -1;
+            watchers[i].dev = 0;
+            watchers[i].ino = 0;
+            watchers[i].path[0] = '\0';
+        }
     }
 }
 
@@ -2012,26 +2061,32 @@ int main(int argc, char **argv) {
         return 1;
     }
 
-    CockpitNetnsWatcher watchers[4] = {
-        { NETNS_INET, -1, 0, 0 },
-        { NETNS_NOINET, -1, 0, 0 },
-        { NETNS_CARD_INET, -1, 0, 0 },
-        { NETNS_CARD_NOINET, -1, 0, 0 }
-    };
-    for (int i = 0; i < 4; i++) cockpit_refresh_netns(&watchers[i]);
+    CockpitNetnsWatcher watchers[MAX_NETNS_WATCHERS];
+    for (int i = 0; i < MAX_NETNS_WATCHERS; i++) {
+        watchers[i].path[0] = '\0';
+        watchers[i].fd = -1;
+        watchers[i].dev = 0;
+        watchers[i].ino = 0;
+        watchers[i].seen = 0;
+    }
+    cockpit_refresh_all_netns(watchers);
 
     reload_auth_config();
     write_heartbeat();
-    time_t last_hb = time(NULL);
-    fprintf(stderr, "[cockpit-d v%s] listening on host 127.0.0.1:%d (watching chromium & chromium-card netns, pid=%d uid=%d)\n",
+    time_t last_hb = time(NULL), last_ns_scan = time(NULL);
+    fprintf(stderr, "[cockpit-d v%s] listening on host 127.0.0.1:%d (dynamically watching /var/run/netns/chromium*, pid=%d uid=%d)\n",
             COCKPIT_VERSION, COCKPIT_PORT, (int)getpid(), (int)getuid());
     fflush(stderr);
 
     while (g_running) {
-        for (int i = 0; i < 4; i++) cockpit_refresh_netns(&watchers[i]);
+        time_t loop_now = time(NULL);
+        if (loop_now != last_ns_scan) {
+            last_ns_scan = loop_now;
+            cockpit_refresh_all_netns(watchers);
+        }
 
-        struct pollfd pfds[5 + MAX_PTYS];
-        int pty_map[5 + MAX_PTYS];
+        struct pollfd pfds[1 + MAX_NETNS_WATCHERS + MAX_PTYS];
+        int pty_map[1 + MAX_NETNS_WATCHERS + MAX_PTYS];
         int nfds = 0;
 
         pfds[nfds].fd = hfd;
@@ -2040,7 +2095,7 @@ int main(int argc, char **argv) {
         pty_map[nfds] = -1;
         nfds++;
 
-        for (int i = 0; i < 4; i++) {
+        for (int i = 0; i < MAX_NETNS_WATCHERS; i++) {
             if (watchers[i].fd >= 0) {
                 pfds[nfds].fd = watchers[i].fd;
                 pfds[nfds].events = POLLIN;
@@ -2091,7 +2146,7 @@ int main(int argc, char **argv) {
     }
 
     for (int i = 0; i < MAX_PTYS; i++) pty_close_slot(i);
-    for (int i = 0; i < 4; i++) {
+    for (int i = 0; i < MAX_NETNS_WATCHERS; i++) {
         if (watchers[i].fd >= 0) close(watchers[i].fd);
     }
     close(hfd);

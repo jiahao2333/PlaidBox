@@ -4,14 +4,17 @@
         "url": "http://127.0.0.1:49508/",
         "platforms": [
             "ice",
-            "infoz"
+            "infoz",
+            "krk2e"
         ],
         "useBrowserDeepLink": false,
         "allowedUrls": [
             "^http[s]*://localhost:49508/.*",
             "^http[s]*://127\\.0\\.0\\.1:49508/.*",
             "^http[s]*://localhost:49520/.*",
-            "^http[s]*://127\\.0\\.0\\.1:49520/.*"
+            "^http[s]*://127\\.0\\.0\\.1:49520/.*",
+            "^http[s]*://localhost:29941/.*",
+            "^http[s]*://127\\.0\\.0\\.1:29941/.*"
         ],
         "showLoading": false,
         "iconImage": "./icon.png",

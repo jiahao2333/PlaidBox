@@ -114,9 +114,40 @@ tesla_popup() {
     local msg="$1" color="${2:-#34d399}"
     [ -n "$msg" ] || return 0
     command -v dbus-send >/dev/null 2>&1 || return 0
-    dbus-send --system --dest=com.tesla.CenterDisplayDbus --type=method_call \
-        /CenterDisplayDbus com.tesla.CenterDisplayDbus.displayMessage \
-        "string:${msg}" "string:${color}" >/dev/null 2>&1 || true
+    local cache="/run/appstore/dbus_popup_arity"
+    local arity=""
+    [ -r "$cache" ] && arity="$(cat "$cache" 2>/dev/null | tr -d ' \r\n' || true)"
+    if [ "$arity" = "2" ]; then
+        if dbus-send --system --dest=com.tesla.CenterDisplayDbus --type=method_call \
+            --print-reply --reply-timeout=1200 /CenterDisplayDbus \
+            com.tesla.CenterDisplayDbus.displayMessage \
+            "string:${msg}" "string:${color}" >/dev/null 2>&1; then
+            return 0
+        fi
+        if dbus-send --system --dest=com.tesla.CenterDisplayDbus --type=method_call \
+            --print-reply --reply-timeout=1200 /CenterDisplayDbus \
+            com.tesla.CenterDisplayDbus.displayMessage \
+            "string:${msg}" "string:${color}" "string:popup" >/dev/null 2>&1; then
+            mkdir -p /run/appstore 2>/dev/null && printf '3\n' > "$cache" 2>/dev/null || true
+            return 0
+        fi
+    else
+        if dbus-send --system --dest=com.tesla.CenterDisplayDbus --type=method_call \
+            --print-reply --reply-timeout=1200 /CenterDisplayDbus \
+            com.tesla.CenterDisplayDbus.displayMessage \
+            "string:${msg}" "string:${color}" "string:popup" >/dev/null 2>&1; then
+            mkdir -p /run/appstore 2>/dev/null && printf '3\n' > "$cache" 2>/dev/null || true
+            return 0
+        fi
+        if dbus-send --system --dest=com.tesla.CenterDisplayDbus --type=method_call \
+            --print-reply --reply-timeout=1200 /CenterDisplayDbus \
+            com.tesla.CenterDisplayDbus.displayMessage \
+            "string:${msg}" "string:${color}" >/dev/null 2>&1; then
+            mkdir -p /run/appstore 2>/dev/null && printf '2\n' > "$cache" 2>/dev/null || true
+            return 0
+        fi
+    fi
+    return 0
 }
 
 read_dv() {

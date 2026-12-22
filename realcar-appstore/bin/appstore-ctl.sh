@@ -109,7 +109,7 @@ jq() {
 }
 
 STORE_DIR="${APPSTORE_DIR:-/opt/games/usr/appstore}"
-CUR_VER="$(cat "$STORE_DIR/current_version" 2>/dev/null | tr -d ' \r\n' || echo "2.9.1")"
+CUR_VER="$(cat "$STORE_DIR/current_version" 2>/dev/null | tr -d ' \r\n' || echo "2.9.2")"
 REL_DIR="$STORE_DIR/releases/$CUR_VER"
 RUN_DIR="/run/appstore"
 STATE_LOCK="$RUN_DIR/state.lock"
@@ -1029,6 +1029,87 @@ generate_bridge_js() {
 EOF
 }
 
+detect_tesla_webapp_http_port() {
+    local sv_dir="${PLAIDBOX_TEST_SV_DIR:-/etc/sv}"
+    local port="" f=""
+    for f in "$sv_dir/chromium-webapp-http/run" "$sv_dir/chromium1-webapp-http/run"; do
+        if [ -r "$f" ]; then
+            port="$(sed -nE 's/^[[:space:]]*LISTENING_PORT=["'\'']?([0-9]+).*/\1/p' "$f" 2>/dev/null | head -n1 || true)"
+            if [[ "$port" =~ ^[0-9]+$ ]] && [ "$port" -gt 1024 ] && [ "$port" -lt 65535 ]; then
+                printf '%s' "$port"
+                return 0
+            fi
+        fi
+    done
+    if [ -r "$sv_dir/chromium/run" ]; then
+        port="$(sed -nE 's/.*CHROMIUM_CONFIG_STARTING_URL="http:\/\/(localhost|127\.0\.0\.1):([0-9]+).*/\2/p' "$sv_dir/chromium/run" 2>/dev/null | head -n1 || true)"
+        if [[ "$port" =~ ^[0-9]+$ ]] && [ "$port" -gt 1024 ] && [ "$port" -lt 65535 ]; then
+            printf '%s' "$port"
+            return 0
+        fi
+    fi
+    printf '49508'
+}
+
+adapt_webapp_for_firmware() {
+    local dst="$1" bn="$2"
+    local lport
+    lport="$(detect_tesla_webapp_http_port)"
+
+    if [ -f "$dst/config" ]; then
+        sed -i -E \
+            -e "s#^export CHROMIUM_CONFIG_LOCAL_HTTP_DIRECTORY=.*#export CHROMIUM_CONFIG_LOCAL_HTTP_DIRECTORY=\"/usr/tesla/UI/assets/web-apps/${bn}/http\"#g" \
+            -e "s#http://(127\.0\.0\.1|localhost):(49508|29941)/index\.html#http://127.0.0.1:${lport}/#g" \
+            -e "s#http://(127\.0\.0\.1|localhost):(49508|29941)#http://127.0.0.1:${lport}#g" \
+            "$dst/config"
+    fi
+
+    if [ -f "$dst/webapp.json" ]; then
+        local wtmp="${dst}/webapp.json.tmp.$$"
+        if jq --arg id "$bn" --arg port "$lport" '
+            if (.[$id] | type) == "object" then
+                .[$id] |= (
+                    (if (.url | type) == "string" then
+                        .url |= (
+                            split("http://127.0.0.1:49508/index.html") | join("http://127.0.0.1:" + $port + "/")
+                            | split("http://localhost:49508/index.html") | join("http://127.0.0.1:" + $port + "/")
+                            | split("http://127.0.0.1:29941/index.html") | join("http://127.0.0.1:" + $port + "/")
+                            | split("http://localhost:29941/index.html") | join("http://127.0.0.1:" + $port + "/")
+                            | split("http://127.0.0.1:49508") | join("http://127.0.0.1:" + $port)
+                            | split("http://localhost:49508") | join("http://127.0.0.1:" + $port)
+                            | split("http://127.0.0.1:29941") | join("http://127.0.0.1:" + $port)
+                            | split("http://localhost:29941") | join("http://127.0.0.1:" + $port)
+                        )
+                    else . end)
+                    | .platforms = (((.platforms // ["ice", "infoz"]) + ["ice", "infoz", "krk2e"]) | unique)
+                    | .allowedUrls = (((.allowedUrls // []) + [
+                        ("^http[s]*://localhost:" + $port + "/.*"),
+                        ("^http[s]*://127\\.0\\.0\\.1:" + $port + "/.*"),
+                        "^http[s]*://localhost:49508/.*",
+                        "^http[s]*://127\\.0\\.0\\.1:49508/.*",
+                        "^http[s]*://localhost:29941/.*",
+                        "^http[s]*://127\\.0\\.0\\.1:29941/.*"
+                    ]) | unique)
+                )
+            else . end
+        ' "$dst/webapp.json" > "$wtmp" 2>/dev/null && [ -s "$wtmp" ]; then
+            mv -f "$wtmp" "$dst/webapp.json"
+        else
+            rm -f "$wtmp" 2>/dev/null || true
+        fi
+    fi
+
+    # Hot-upgrade already-installed tesla.toolbox helper.sh popup arity on 2026.26+ without forcing app reinstall
+    if [ "$bn" = "tesla.toolbox" ]; then
+        local hpath
+        for hpath in "$STORE_DIR/webapps/tesla.toolbox/backend/helper.sh" "$dst/backend/helper.sh"; do
+            if [ -f "$hpath" ] && grep -q 'com.tesla.CenterDisplayDbus.displayMessage' "$hpath" 2>/dev/null && ! grep -q 'string:popup' "$hpath" 2>/dev/null; then
+                sed -i 's|dbus-send --system --dest=com.tesla.CenterDisplayDbus --type=method_call \\|dbus-send --system --dest=com.tesla.CenterDisplayDbus --type=method_call --print-reply --reply-timeout=1200 /CenterDisplayDbus com.tesla.CenterDisplayDbus.displayMessage "string:${msg}" "string:${color}" "string:popup" >/dev/null 2>\&1 || dbus-send --system --dest=com.tesla.CenterDisplayDbus --type=method_call \\|' "$hpath" 2>/dev/null || true
+            fi
+        done
+    fi
+}
+
 sync_webapps() {
     mkdir -p "$RUN_DIR/merged-webapps"
     if [ -d "$REL_DIR/webapps/appstore.hub" ]; then
@@ -1081,12 +1162,7 @@ sync_webapps() {
 
         local dst="$RUN_DIR/merged-webapps/$bn"
         chmod -R u+w "$dst" 2>/dev/null || true
-        if [ -f "$dst/config" ]; then
-            sed -i \
-                -e "s|^export CHROMIUM_CONFIG_LOCAL_HTTP_DIRECTORY=.*|export CHROMIUM_CONFIG_LOCAL_HTTP_DIRECTORY=\"/usr/tesla/UI/assets/web-apps/${bn}/http\"|g" \
-                -e "s|http://127.0.0.1:49508/index.html|http://127.0.0.1:49508/|g" \
-                "$dst/config"
-        fi
+        adapt_webapp_for_firmware "$dst" "$bn"
 
         # Enforce granted permission_level for non-core WebApps
         if [ "$bn" != "appstore.hub" ]; then
@@ -1168,12 +1244,7 @@ sync_single_webapp() {
         rm -rf "$dst"
         cp -a "$src" "$dst"
         chmod -R u+w "$dst" 2>/dev/null || true
-        if [ -f "$dst/config" ]; then
-            sed -i \
-                -e "s|^export CHROMIUM_CONFIG_LOCAL_HTTP_DIRECTORY=.*|export CHROMIUM_CONFIG_LOCAL_HTTP_DIRECTORY=\"/usr/tesla/UI/assets/web-apps/${bn}/http\"|g" \
-                -e "s|http://127.0.0.1:49508/index.html|http://127.0.0.1:49508/|g" \
-                "$dst/config"
-        fi
+        adapt_webapp_for_firmware "$dst" "$bn"
         if [ "$bn" != "appstore.hub" ]; then
             local meta level has_net
             meta="$(jq -c --arg id "$bn" '.[$id] // {}' "$INSTALLED_FILE")"
@@ -4902,9 +4973,40 @@ cmd_popup() {
     local color="${2:-#e2e8f0}"
     [ -n "$msg" ] || return 0
     command -v dbus-send >/dev/null 2>&1 || return 0
-    dbus-send --system --dest=com.tesla.CenterDisplayDbus --type=method_call \
-        /CenterDisplayDbus com.tesla.CenterDisplayDbus.displayMessage \
-        "string:${msg}" "string:${color}" >/dev/null 2>&1 || true
+    local cache="/run/appstore/dbus_popup_arity"
+    local arity=""
+    [ -r "$cache" ] && arity="$(cat "$cache" 2>/dev/null | tr -d ' \r\n' || true)"
+    if [ "$arity" = "2" ]; then
+        if dbus-send --system --dest=com.tesla.CenterDisplayDbus --type=method_call \
+            --print-reply --reply-timeout=1200 /CenterDisplayDbus \
+            com.tesla.CenterDisplayDbus.displayMessage \
+            "string:${msg}" "string:${color}" >/dev/null 2>&1; then
+            return 0
+        fi
+        if dbus-send --system --dest=com.tesla.CenterDisplayDbus --type=method_call \
+            --print-reply --reply-timeout=1200 /CenterDisplayDbus \
+            com.tesla.CenterDisplayDbus.displayMessage \
+            "string:${msg}" "string:${color}" "string:popup" >/dev/null 2>&1; then
+            mkdir -p /run/appstore 2>/dev/null && printf '3\n' > "$cache" 2>/dev/null || true
+            return 0
+        fi
+    else
+        if dbus-send --system --dest=com.tesla.CenterDisplayDbus --type=method_call \
+            --print-reply --reply-timeout=1200 /CenterDisplayDbus \
+            com.tesla.CenterDisplayDbus.displayMessage \
+            "string:${msg}" "string:${color}" "string:popup" >/dev/null 2>&1; then
+            mkdir -p /run/appstore 2>/dev/null && printf '3\n' > "$cache" 2>/dev/null || true
+            return 0
+        fi
+        if dbus-send --system --dest=com.tesla.CenterDisplayDbus --type=method_call \
+            --print-reply --reply-timeout=1200 /CenterDisplayDbus \
+            com.tesla.CenterDisplayDbus.displayMessage \
+            "string:${msg}" "string:${color}" >/dev/null 2>&1; then
+            mkdir -p /run/appstore 2>/dev/null && printf '2\n' > "$cache" 2>/dev/null || true
+            return 0
+        fi
+    fi
+    return 0
 }
 
 cmd_reload_ui() {
@@ -4988,9 +5090,10 @@ cmd_status_json() {
         fi
     fi
 
-    local autostart_json ui_theme_json
+    local autostart_json ui_theme_json webapp_port
     autostart_json="$(cat "$AUTOSTART_FILE" 2>/dev/null || echo '{"enabled":true,"max_crashes":2,"crash_count":0,"safe_mode_tripped":false}')"
     ui_theme_json="$(get_ui_theme_json)"
+    webapp_port="$(detect_tesla_webapp_http_port)"
 
     jq -n \
         --arg ver "$CUR_VER" \
@@ -5005,6 +5108,7 @@ cmd_status_json() {
         --argjson free_mb "${free_mb:-0}" \
         --argjson daemon_up "$daemon_up" \
         --argjson sb_up "$sb_up" \
+        --argjson webapp_port "${webapp_port:-49508}" \
         --argjson mounts "$mounts_json" \
         --argjson running_services "$running_svcs" \
         --argjson self_update "$self_update_json" \
@@ -5028,6 +5132,7 @@ cmd_status_json() {
             storage_free_mb: $free_mb,
             daemon_running: $daemon_up,
             statusbar_running: $sb_up,
+            webapp_http_port: $webapp_port,
             active_mounts: $mounts,
             running_services: $running_services,
             self_update: $self_update,

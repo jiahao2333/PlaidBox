@@ -5,7 +5,7 @@
 //! `127.0.0.1:<port>`, and passes the listening FD back over an anonymous
 //! `AF_UNIX` `SCM_RIGHTS` socketpair.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ffi::CString;
 use std::io;
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, TcpListener as StdTcpListener};
@@ -255,9 +255,31 @@ pub fn spawn_multi_netns_acceptor(
     tokio::spawn(async move {
         let mut active: HashMap<String, (u64, u64, tokio::task::JoinHandle<()>)> = HashMap::new();
         loop {
-            for ns_path in WATCHED_NETNS {
-                let key = ns_path.to_string();
-                match std::fs::metadata(Path::new(ns_path)) {
+            let mut candidates: HashSet<String> = WATCHED_NETNS.iter().map(|s| s.to_string()).collect();
+            if let Ok(entries) = std::fs::read_dir("/var/run/netns") {
+                for entry in entries.flatten() {
+                    if let Some(name) = entry.file_name().to_str() {
+                        if name.starts_with("chromium") {
+                            candidates.insert(format!("/var/run/netns/{name}"));
+                        }
+                    }
+                }
+            }
+
+            let stale_keys: Vec<String> = active
+                .keys()
+                .filter(|k| !candidates.contains(*k) || !Path::new(k).exists())
+                .cloned()
+                .collect();
+            for sk in stale_keys {
+                if let Some((_, _, old)) = active.remove(&sk) {
+                    old.abort();
+                }
+            }
+
+            for ns_path in candidates {
+                let key = ns_path.clone();
+                match std::fs::metadata(Path::new(&ns_path)) {
                     Ok(meta) => {
                         let sig = (meta.dev(), meta.ino());
                         let needs_bind = match active.get(&key) {

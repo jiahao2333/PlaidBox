@@ -17,7 +17,7 @@
     "subtitle_off": "CarPlay 后台引擎已暂停（0 占用）",
     "default_enabled": true
   },
-  "version": "1.0.0",
+  "version": "1.0.1",
   "glyph": "CP",
   "color": "linear-gradient(135deg,#10b981,#059669)",
   "permission_level": "L4",
@@ -36,7 +36,7 @@
     "allowed_domains": [],
     "cgroup_memory_mb": 512
   },
-  "changelog": "v1.0.0 首发纯软件离线 MFi 原生 CarPlay：内置 100% 静态纯 Rust carplay-d 引擎，支持零盒子 USB 有线直连（nusb + 用户态 USBMUX/NCM）、无线蓝牙/热点与局域网无框桥接、原生无顶栏 60fps WebCodecs 满屏、双指缩放地图、大灯日夜联动与三通道 MFi 证书导入。",
+  "changelog": "v1.0.1 全面适配 2026.26+ 固件：carplay-d 升级为动态扫描 /var/run/netns/chromium* 全命名空间监听 (:49530，自动兼容 chromium1 等新沙箱) 与多端口 WebApp 适配。",
   "compatibility": {
     "platforms": [
       "infoz"

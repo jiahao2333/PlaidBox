@@ -497,11 +497,13 @@ def cmd_init_webapp(args: argparse.Namespace) -> None:
             app_id: {
                 "title": title_ascii,
                 "url": "http://127.0.0.1:49508/",
-                "platforms": ["ice", "infoz"],
+                "platforms": ["ice", "infoz", "krk2e"],
                 "useBrowserDeepLink": False,
                 "allowedUrls": [
                     "^http[s]*://localhost:49508/.*",
                     "^http[s]*://127\\.0\\.0\\.1:49508/.*",
+                    "^http[s]*://localhost:29941/.*",
+                    "^http[s]*://127\\.0\\.0\\.1:29941/.*",
                 ],
                 "showLoading": False,
                 "iconImage": "./icon.png",
