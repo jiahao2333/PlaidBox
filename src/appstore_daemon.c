@@ -42,7 +42,7 @@
 #include <unistd.h>
 
 #ifndef APPSTORE_VERSION
-#define APPSTORE_VERSION "2.9.0"
+#define APPSTORE_VERSION "2.9.1"
 #endif
 
 #define APPSTORE_PORT 49509

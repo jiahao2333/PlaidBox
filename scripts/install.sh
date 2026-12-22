@@ -1,5 +1,5 @@
 #!/bin/bash
-# PlaidBox Tesla INFOZ / MCU2 Unified Zero-Patch Installer & Post-Reboot Reactivator (v2.9.0)
+# PlaidBox Tesla INFOZ / MCU2 Unified Zero-Patch Installer & Post-Reboot Reactivator (v2.9.1)
 # Same single command handles:
 #   - Not installed yet      -> Full signed online install
 #   - Installed & rebooted   -> Instant zero-download reactivation (~3s)
@@ -153,11 +153,179 @@ plaidbox_cleanup() {
 plaidbox_on_err() {
     local rc="$?"
     local ln="${1:-?}"
-    echo "[ERROR] 安装/激活在行 $ln 异常中断 (exit=$rc)。" >&2
+    local cmd="${2:-}"
+    local hint=""
+    case "$rc" in
+        28) hint="（网络连接/下载超时，建议重试或切换热点）" ;;
+        7)  hint="（无法连接到服务器，请检查车机网络）" ;;
+        35) hint="（TLS/HTTPS 握手异常，建议重试）" ;;
+        56) hint="（网络传输中断，建议重试）" ;;
+    esac
+    echo "[ERROR] 安装/激活在行 $ln 异常中断 (exit=$rc)${hint}: ${cmd}" >&2
     if [ "${PLAIDBOX_ERR_SENT:-0}" -eq 0 ]; then
         PLAIDBOX_ERR_SENT=1
-        tesla_popup_send "[错误] PlaidBox 安装/激活在行 $ln 中断 (code=$rc)，请查看 SSH 终端详情" "#ef4444"
+        tesla_popup_send "[错误] PlaidBox 安装/激活中断 (code=$rc)${hint}，请重试或查看 SSH 详情" "#ef4444"
     fi
+}
+
+PLAIDBOX_CF_RESOLVE=()
+PLAIDBOX_CF_IP_ACTIVE=""
+PLAIDBOX_CF_MS=""
+
+plaidbox_cf_is_public_ipv4() {
+    local ip="${1:-}"
+    [[ "$ip" =~ ^([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})$ ]] || return 1
+    local a="${BASH_REMATCH[1]}" b="${BASH_REMATCH[2]}" c="${BASH_REMATCH[3]}" d="${BASH_REMATCH[4]}"
+    [ "$a" -le 255 ] && [ "$b" -le 255 ] && [ "$c" -le 255 ] && [ "$d" -le 255 ] || return 1
+    [ "$a" -eq 0 ] || [ "$a" -eq 10 ] || [ "$a" -eq 127 ] || [ "$a" -ge 224 ] && return 1
+    [ "$a" -eq 169 ] && [ "$b" -eq 254 ] && return 1
+    [ "$a" -eq 192 ] && [ "$b" -eq 168 ] && return 1
+    [ "$a" -eq 198 ] && { [ "$b" -eq 18 ] || [ "$b" -eq 19 ]; } && return 1
+    [ "$a" -eq 172 ] && [ "$b" -ge 16 ] && [ "$b" -le 31 ] && return 1
+    [ "$a" -eq 100 ] && [ "$b" -ge 64 ] && [ "$b" -le 127 ] && return 1
+    return 0
+}
+
+plaidbox_select_cf_ip() {
+    local base_url="${1:-}" exclude_ip="${2:-}"
+    PLAIDBOX_CF_RESOLVE=()
+    PLAIDBOX_CF_IP_ACTIVE=""
+    PLAIDBOX_CF_MS=""
+    [ "${PLAIDBOX_NO_CF_PREFER:-0}" != "1" ] || return 0
+    [[ "$base_url" == https://* ]] || return 0
+    local rest="${base_url#https://}"
+    local hostport="${rest%%/*}"
+    hostport="${hostport%%\?*}"
+    local host="${hostport%%:*}"
+    if [[ "$hostport" == *:* ]] && [ "${hostport#*:}" != "443" ]; then return 0; fi
+    host="$(printf '%s' "$host" | tr '[:upper:]' '[:lower:]')"
+    if [ -z "$host" ] || [ "$host" = "localhost" ] || [[ "$host" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+        return 0
+    fi
+    if [ -n "${PLAIDBOX_CF_IP:-}" ] && [ "${PLAIDBOX_CF_IP}" != "$exclude_ip" ] && plaidbox_cf_is_public_ipv4 "$PLAIDBOX_CF_IP"; then
+        PLAIDBOX_CF_IP_ACTIVE="$PLAIDBOX_CF_IP"
+        PLAIDBOX_CF_RESOLVE=("--resolve" "${host}:443:${PLAIDBOX_CF_IP}")
+        return 0
+    fi
+
+    local rdir
+    rdir="$(mktemp -d "${PLAIDBOX_INSTALL_TMP:-/tmp}/cfrace.XXXXXX")"
+    local -a cands=()
+    [ "$exclude_ip" != "DIRECT" ] && cands+=("DIRECT")
+    if command -v getent >/dev/null 2>&1; then
+        local dom dip added dup ex
+        for dom in cf.090227.xyz cloudflare.182682.xyz freeyx.cloudflare88.eu.org; do
+            added=0
+            while read -r dip _; do
+                if plaidbox_cf_is_public_ipv4 "$dip" && [ "$dip" != "$exclude_ip" ]; then
+                    dup=0
+                    for ex in "${cands[@]}"; do [ "$ex" = "$dip" ] && dup=1 && break; done
+                    if [ "$dup" -eq 0 ]; then
+                        cands+=("$dip")
+                        added=$((added + 1))
+                        [ "$added" -ge 2 ] && break
+                    fi
+                fi
+            done < <(timeout 1.5 getent ahostsv4 "$dom" 2>/dev/null || true)
+        done
+    fi
+    local ip dup ex
+    for ip in 172.64.32.1 104.21.80.1 172.67.160.1 188.114.97.3 162.159.135.42 104.18.16.1 104.19.144.1 104.21.32.1 172.64.80.1 188.114.96.3; do
+        [ "$ip" = "$exclude_ip" ] && continue
+        dup=0
+        for ex in "${cands[@]}"; do [ "$ex" = "$ip" ] && dup=1 && break; done
+        [ "$dup" -eq 0 ] && cands+=("$ip")
+    done
+
+    local -a pids=()
+    local idx=0 cand
+    for cand in "${cands[@]}"; do
+        idx=$((idx + 1))
+        (
+            exec </dev/null 7>&- 8>&- 9>&- 2>/dev/null || true
+            local bfile="$rdir/body.$idx" meta="" code="" ttot=""
+            if [ "$cand" = "DIRECT" ]; then
+                meta="$(curl -4 -fsS --connect-timeout 2 --max-time 3 -o "$bfile" -w '%{http_code}|%{time_total}' "https://${host}/health" 2>/dev/null || true)"
+            else
+                meta="$(curl -4 -fsS --connect-timeout 2 --max-time 3 --resolve "${host}:443:${cand}" -o "$bfile" -w '%{http_code}|%{time_total}' "https://${host}/health" 2>/dev/null || true)"
+            fi
+            code="${meta%%|*}"
+            ttot="${meta#*|}"
+            if [ "$code" = "200" ] && grep -q '"plaidbox-server"' "$bfile" 2>/dev/null; then
+                local ms
+                ms="$(awk -v t="$ttot" 'BEGIN{printf "%06d", int(t*1000+0.5)}' 2>/dev/null || echo 009999)"
+                printf '%s|%s\n' "$ms" "$cand" > "$rdir/ok.$idx"
+            fi
+        ) &
+        pids+=("$!")
+    done
+
+    local tick=0 ok_cnt=0 alive=0 p
+    while [ "$tick" -lt 20 ]; do
+        sleep 0.15
+        tick=$((tick + 1))
+        ok_cnt=0
+        for _ in "$rdir"/ok.*; do [ -f "$_" ] && ok_cnt=$((ok_cnt + 1)); done
+        alive=0
+        for p in "${pids[@]}"; do kill -0 "$p" 2>/dev/null && alive=$((alive + 1)); done
+        [ "$alive" -eq 0 ] && break
+        if [ "$tick" -ge 4 ] && [ "$ok_cnt" -ge 3 ]; then break; fi
+    done
+    for p in "${pids[@]}"; do kill "$p" 2>/dev/null || true; done
+    for p in "${pids[@]}"; do wait "$p" 2>/dev/null || true; done
+
+    local best_line=""
+    best_line="$(cat "$rdir"/ok.* 2>/dev/null | sort -n | head -n1 || true)"
+    rm -rf "$rdir" 2>/dev/null || true
+    if [ -n "$best_line" ]; then
+        local winner="${best_line#*|}"
+        local ms_raw="${best_line%%|*}"
+        PLAIDBOX_CF_MS="$((10#${ms_raw:-0}))"
+        if mkdir -p /run/appstore 2>/dev/null; then
+            printf '%s|%s|%s\n' "$host" "$winner" "$(date +%s)" > /run/appstore/cf_best_ip 2>/dev/null || true
+        fi
+        if [ "$winner" != "DIRECT" ]; then
+            PLAIDBOX_CF_IP_ACTIVE="$winner"
+            PLAIDBOX_CF_RESOLVE=("--resolve" "${host}:443:${winner}")
+        fi
+    fi
+}
+
+plaidbox_download_resumable() {
+    local url="$1" dst="$2" allow_resume="${3:-1}" base_url="${4:-$BASE_URL}"
+    local try=1 rc=0
+    for try in 1 2 3 4; do
+        local -a args=(-fSL --http1.1 --connect-timeout 10 --max-time 75 --speed-time 15 --speed-limit 1024 -o "$dst")
+        if [ "${#PLAIDBOX_CF_RESOLVE[@]}" -gt 0 ]; then
+            args+=("${PLAIDBOX_CF_RESOLVE[@]}")
+        fi
+        if [ "$allow_resume" -eq 1 ] && [ -s "$dst" ]; then
+            args+=(-C -)
+        fi
+        rc=0
+        curl "${args[@]}" "$url" || rc=$?
+        if [ "$rc" -eq 0 ] && [ -s "$dst" ]; then
+            return 0
+        fi
+        if [ "$rc" -eq 33 ] || [ "$allow_resume" -eq 0 ]; then
+            rm -f "$dst" 2>/dev/null || true
+        fi
+        if [ "$try" -lt 4 ]; then
+            local next_try=$((try + 1))
+            local failed_ip="$PLAIDBOX_CF_IP_ACTIVE"
+            rm -f /run/appstore/cf_best_ip 2>/dev/null || true
+            if [ "$try" -lt 3 ]; then
+                echo "    [重试] 下载波动 (code=$rc)，正在重新优选 CF 节点 (${next_try}/4)..."
+                plaidbox_select_cf_ip "$base_url" "$failed_ip" || true
+            else
+                echo "    [重试] 尝试直连默认 DNS 兜底 (${next_try}/4)..."
+                PLAIDBOX_CF_RESOLVE=()
+                PLAIDBOX_CF_IP_ACTIVE=""
+            fi
+            tesla_popup_send "[1/5] 网络波动 (code=$rc)，已切换优选节点续传 (${next_try}/4)..." "#fbbf24"
+        fi
+    done
+    return "${rc:-28}"
 }
 
 escape_restricted_cgroup() {
@@ -226,7 +394,7 @@ run_ctl_enable() {
 }
 
 trap plaidbox_cleanup EXIT
-trap 'plaidbox_on_err $LINENO' ERR
+trap 'plaidbox_on_err $LINENO "${BASH_COMMAND:-}"' ERR
 
 main() {
     escape_restricted_cgroup
@@ -238,7 +406,7 @@ main() {
     fi
     local BASE_URL="${PLAIDBOX_SERVER_URL:-https://plaidbox.lolis.in}"
     local STORE_DIR="${APPSTORE_DIR:-/opt/games/usr/appstore}"
-    local TARGET_VER="2.9.0"
+    local TARGET_VER="2.9.1"
     local NO_RELOAD=0
     local FORCE_RELOAD=0
     local FORCE_REINSTALL=0
@@ -266,7 +434,7 @@ main() {
     done
 
     echo "============================================================"
-    echo "  PlaidBox 车机零补丁应用商店 · 安装/重激活二合一 (v2.9.0)"
+    echo "  PlaidBox 车机零补丁应用商店 · 安装/重激活二合一 (v2.9.1)"
     echo "  Server: $BASE_URL | Popup: $PLAIDBOX_POPUP_ACTIVE"
     echo "============================================================"
 
@@ -405,9 +573,9 @@ main() {
     # ============================================================
     # MODE C: Fresh Install or Version Upgrade
     # ============================================================
-    local MODE_TITLE="全新在线安装 PlaidBox (v2.9.0)"
+    local MODE_TITLE="全新在线安装 PlaidBox (v2.9.1)"
     if [ "$HAS_INSTALL" -eq 1 ]; then
-        MODE_TITLE="在线平滑升级 PlaidBox (v$LOCAL_VER → v2.9.0)"
+        MODE_TITLE="在线平滑升级 PlaidBox (v$LOCAL_VER → v2.9.1)"
     fi
     echo "==> [$MODE_TITLE]"
     tesla_popup_send "$MODE_TITLE" "#60a5fa"
@@ -434,16 +602,22 @@ MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEASa/OVDEZJuKYEFm+2A810yCRafu
 -----END PUBLIC KEY-----
 __PLAIDBOX_PUB_EOF__
 
-    local BUNDLE_URL="$BASE_URL/official-v2/installer/plaidbox-infoz-cn-v2.9.0.tar.gz"
-    local SIG_URL="$BASE_URL/official-v2/installer/plaidbox-infoz-cn-v2.9.0.tar.gz.sig"
+    local BUNDLE_URL="$BASE_URL/official-v2/installer/plaidbox-infoz-cn-v2.9.1.tar.gz"
+    local SIG_URL="$BASE_URL/official-v2/installer/plaidbox-infoz-cn-v2.9.1.tar.gz.sig"
     local BUNDLE_TGZ="$TMP_DIR/bundle.tar.gz"
     local SIG_B64="$TMP_DIR/bundle.tar.gz.sig"
     local SIG_BIN="$TMP_DIR/bundle.sig"
 
-    echo "==> [1/5] 下载官方签名安装包..."
-    tesla_popup_send "[1/5] 正在从官方服务器拉取签名安装包 (v2.9.0)..." "#e2e8f0"
-    curl -fSL --connect-timeout 15 --retry 2 -o "$BUNDLE_TGZ" "$BUNDLE_URL"
-    curl -fsSL --connect-timeout 15 --retry 2 -o "$SIG_B64" "$SIG_URL"
+    echo "==> [1/5] 并发优选最快 Cloudflare 节点并下载官方签名安装包..."
+    tesla_popup_send "[1/5] 正在优选高速节点并拉取签名安装包 (v2.9.1)..." "#e2e8f0"
+    plaidbox_select_cf_ip "$BASE_URL" || true
+    if [ -n "$PLAIDBOX_CF_IP_ACTIVE" ]; then
+        echo "    [CF 优选] 已选定最快边缘节点: ${PLAIDBOX_CF_IP_ACTIVE} (${PLAIDBOX_CF_MS:-?}ms)"
+    else
+        echo "    [CF 优选] 使用默认直连线路 (${PLAIDBOX_CF_MS:-?}ms)"
+    fi
+    plaidbox_download_resumable "$BUNDLE_URL" "$BUNDLE_TGZ" 1 "$BASE_URL"
+    plaidbox_download_resumable "$SIG_URL" "$SIG_B64" 0 "$BASE_URL"
     local KB_SIZE
     KB_SIZE="$(( ($(wc -c < "$BUNDLE_TGZ" 2>/dev/null || echo 0) + 1023) / 1024 ))"
     tesla_popup_send "[1/5] ✓ 安装包下载完成 (${KB_SIZE} KB)" "#34d399"

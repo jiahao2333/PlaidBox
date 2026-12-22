@@ -109,7 +109,7 @@ jq() {
 }
 
 STORE_DIR="${APPSTORE_DIR:-/opt/games/usr/appstore}"
-CUR_VER="$(cat "$STORE_DIR/current_version" 2>/dev/null | tr -d ' \r\n' || echo "2.9.0")"
+CUR_VER="$(cat "$STORE_DIR/current_version" 2>/dev/null | tr -d ' \r\n' || echo "2.9.1")"
 REL_DIR="$STORE_DIR/releases/$CUR_VER"
 RUN_DIR="/run/appstore"
 STATE_LOCK="$RUN_DIR/state.lock"
@@ -386,7 +386,7 @@ verify_ecdsa_sig() {
     local pub_pem="$1" data_file="$2" sig_b64_file="$3"
     local sig_bin
     sig_bin="$(mktemp /run/appstore/sig.XXXXXX)"
-    if ! openssl base64 -d -A -in "$sig_b64_file" -out "$sig_bin" 2>/dev/null; then
+    if ! tr -d ' \t\r\n' < "$sig_b64_file" | openssl base64 -d -A -out "$sig_bin" 2>/dev/null; then
         rm -f "$sig_bin"
         return 1
     fi
@@ -460,6 +460,200 @@ plaidbox_client_hdr() {
     printf 'X-PlaidBox-Client: PlaidBox/%s; platform=%s; model=%s; fw=%s' "${CUR_VER:-2.8.9}" "$plat" "$vmod" "$fwv"
 }
 
+CF_BEST_IP_CACHE="/run/appstore/cf_best_ip"
+CF_CURL_OPTS=()
+CF_ACTIVE_IP=""
+
+cf_extract_https_host() {
+    local url="${1:-}"
+    [[ "$url" == https://* ]] || return 1
+    local rest="${url#https://}"
+    local hostport="${rest%%/*}"
+    hostport="${hostport%%\?*}"
+    local host="${hostport%%:*}"
+    local port=""
+    if [[ "$hostport" == *:* ]]; then
+        port="${hostport#*:}"
+        [ "$port" = "443" ] || return 1
+    fi
+    host="$(printf '%s' "$host" | tr '[:upper:]' '[:lower:]')"
+    [ -n "$host" ] || return 1
+    # Reject localhost, IPv4 literals, and IPv6 literals
+    if [ "$host" = "localhost" ] || [[ "$host" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]] || [[ "$host" == *[* ]]; then
+        return 1
+    fi
+    printf '%s' "$host"
+}
+
+cf_is_public_ipv4() {
+    local ip="${1:-}"
+    [[ "$ip" =~ ^([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})$ ]] || return 1
+    local a="${BASH_REMATCH[1]}" b="${BASH_REMATCH[2]}" c="${BASH_REMATCH[3]}" d="${BASH_REMATCH[4]}"
+    [ "$a" -le 255 ] && [ "$b" -le 255 ] && [ "$c" -le 255 ] && [ "$d" -le 255 ] || return 1
+    [ "$a" -eq 0 ] || [ "$a" -eq 10 ] || [ "$a" -eq 127 ] || [ "$a" -ge 224 ] && return 1
+    [ "$a" -eq 169 ] && [ "$b" -eq 254 ] && return 1
+    [ "$a" -eq 192 ] && [ "$b" -eq 168 ] && return 1
+    [ "$a" -eq 198 ] && { [ "$b" -eq 18 ] || [ "$b" -eq 19 ]; } && return 1
+    [ "$a" -eq 172 ] && [ "$b" -ge 16 ] && [ "$b" -le 31 ] && return 1
+    [ "$a" -eq 100 ] && [ "$b" -ge 64 ] && [ "$b" -le 127 ] && return 1
+    return 0
+}
+
+cf_official_host() {
+    local off_url=""
+    if [ -f "$SOURCES_FILE" ]; then
+        off_url="$(jq -r '.sources[] | select(.id == "official") | .url // empty' "$SOURCES_FILE" 2>/dev/null | head -n1 || true)"
+    fi
+    if [ -z "$off_url" ] && [ -n "${PLAIDBOX_SERVER_URL:-}" ]; then
+        off_url="$PLAIDBOX_SERVER_URL"
+    fi
+    [ -n "$off_url" ] || return 1
+    cf_extract_https_host "$off_url"
+}
+
+cf_invalidate_cache() {
+    rm -f "$CF_BEST_IP_CACHE" 2>/dev/null || true
+}
+
+cf_select_best_ip() {
+    local host="${1:-}" exclude_ip="${2:-}"
+    [ -n "$host" ] || return 0
+    [ "${PLAIDBOX_NO_CF_PREFER:-0}" != "1" ] || return 0
+    if [ -n "${PLAIDBOX_CF_IP:-}" ]; then
+        if [ "${PLAIDBOX_CF_IP}" != "$exclude_ip" ] && cf_is_public_ipv4 "$PLAIDBOX_CF_IP"; then
+            printf '%s' "$PLAIDBOX_CF_IP"
+        fi
+        return 0
+    fi
+
+    local off_host=""
+    off_host="$(cf_official_host 2>/dev/null || true)"
+    if [ -z "$off_host" ] || [ "$host" != "$off_host" ]; then
+        return 0
+    fi
+
+    local now
+    now="$(date +%s)"
+    if [ -r "$CF_BEST_IP_CACHE" ]; then
+        local c_host="" c_ip="" c_ts=0
+        IFS='|' read -r c_host c_ip c_ts < "$CF_BEST_IP_CACHE" 2>/dev/null || true
+        if [ "$c_host" = "$host" ] && [ -n "$c_ip" ] && [ "$c_ip" != "$exclude_ip" ] && [[ "$c_ts" =~ ^[0-9]+$ ]]; then
+            if [ $((now - c_ts)) -lt 600 ]; then
+                [ "$c_ip" != "DIRECT" ] && printf '%s' "$c_ip"
+                return 0
+            fi
+        fi
+    fi
+
+    mkdir -p "$RUN_DIR" 2>/dev/null || true
+    local rdir
+    rdir="$(mktemp -d "${RUN_DIR}/cfrace.XXXXXX" 2>/dev/null || mktemp -d /tmp/pbcfrace.XXXXXX)"
+
+    local -a cands=()
+    if [ "$exclude_ip" != "DIRECT" ]; then
+        cands+=("DIRECT")
+    fi
+
+    # Optional dynamic CF preferred domains (strictly filtered for public IPv4)
+    if command -v getent >/dev/null 2>&1; then
+        local dom dip added
+        for dom in cf.090227.xyz cloudflare.182682.xyz freeyx.cloudflare88.eu.org; do
+            added=0
+            while read -r dip _; do
+                if cf_is_public_ipv4 "$dip" && [ "$dip" != "$exclude_ip" ]; then
+                    local dup=0 ex
+                    for ex in "${cands[@]}"; do [ "$ex" = "$dip" ] && dup=1 && break; done
+                    if [ "$dup" -eq 0 ]; then
+                        cands+=("$dip")
+                        added=$((added + 1))
+                        [ "$added" -ge 2 ] && break
+                    fi
+                fi
+            done < <(timeout 1.5 getent ahostsv4 "$dom" 2>/dev/null || true)
+        done
+    fi
+
+    # Empirically verified multi-subnet Cloudflare Anycast pool (HTTP 200 on Tunnel /health)
+    local ip dup ex
+    for ip in 172.64.32.1 104.21.80.1 172.67.160.1 188.114.97.3 162.159.135.42 104.18.16.1 104.19.144.1 104.21.32.1 172.64.80.1 188.114.96.3; do
+        [ "$ip" = "$exclude_ip" ] && continue
+        dup=0
+        for ex in "${cands[@]}"; do [ "$ex" = "$ip" ] && dup=1 && break; done
+        [ "$dup" -eq 0 ] && cands+=("$ip")
+    done
+
+    local -a pids=()
+    local idx=0 cand
+    for cand in "${cands[@]}"; do
+        idx=$((idx + 1))
+        (
+            exec </dev/null 7>&- 8>&- 9>&- 2>/dev/null || true
+            local bfile="$rdir/body.$idx" meta="" code="" ttot=""
+            if [ "$cand" = "DIRECT" ]; then
+                meta="$(curl -4 -fsS --connect-timeout 2 --max-time 3 -o "$bfile" -w '%{http_code}|%{time_total}' "https://${host}/health" 2>/dev/null || true)"
+            else
+                meta="$(curl -4 -fsS --connect-timeout 2 --max-time 3 --resolve "${host}:443:${cand}" -o "$bfile" -w '%{http_code}|%{time_total}' "https://${host}/health" 2>/dev/null || true)"
+            fi
+            code="${meta%%|*}"
+            ttot="${meta#*|}"
+            if [ "$code" = "200" ] && grep -q '"plaidbox-server"' "$bfile" 2>/dev/null; then
+                local ms
+                ms="$(awk -v t="$ttot" 'BEGIN{printf "%06d", int(t*1000+0.5)}' 2>/dev/null || echo 009999)"
+                printf '%s|%s\n' "$ms" "$cand" > "$rdir/ok.$idx"
+            fi
+        ) &
+        pids+=("$!")
+    done
+
+    local tick=0 ok_cnt=0 alive=0 p
+    while [ "$tick" -lt 20 ]; do
+        sleep 0.15
+        tick=$((tick + 1))
+        ok_cnt=0
+        for _ in "$rdir"/ok.*; do
+            [ -f "$_" ] && ok_cnt=$((ok_cnt + 1))
+        done
+        alive=0
+        for p in "${pids[@]}"; do
+            if kill -0 "$p" 2>/dev/null; then alive=$((alive + 1)); fi
+        done
+        if [ "$alive" -eq 0 ]; then break; fi
+        if [ "$tick" -ge 4 ] && [ "$ok_cnt" -ge 3 ]; then break; fi
+    done
+
+    for p in "${pids[@]}"; do
+        kill "$p" 2>/dev/null || true
+    done
+    for p in "${pids[@]}"; do
+        wait "$p" 2>/dev/null || true
+    done
+
+    local best_line="" winner=""
+    best_line="$(cat "$rdir"/ok.* 2>/dev/null | sort -n | head -n1 || true)"
+    rm -rf "$rdir" 2>/dev/null || true
+    if [ -n "$best_line" ]; then
+        winner="${best_line#*|}"
+        printf '%s|%s|%s\n' "$host" "$winner" "$(date +%s)" > "${CF_BEST_IP_CACHE}.tmp.$$" 2>/dev/null \
+            && mv -f "${CF_BEST_IP_CACHE}.tmp.$$" "$CF_BEST_IP_CACHE" 2>/dev/null || true
+        [ "$winner" != "DIRECT" ] && printf '%s' "$winner"
+    fi
+}
+
+cf_prepare_curl_opts() {
+    local url="${1:-}" exclude_ip="${2:-}"
+    CF_CURL_OPTS=()
+    CF_ACTIVE_IP=""
+    local host=""
+    host="$(cf_extract_https_host "$url" 2>/dev/null || true)"
+    [ -n "$host" ] || return 0
+    local best=""
+    best="$(cf_select_best_ip "$host" "$exclude_ip" 2>/dev/null || true)"
+    if [ -n "$best" ] && cf_is_public_ipv4 "$best"; then
+        CF_ACTIVE_IP="$best"
+        CF_CURL_OPTS=("--resolve" "${host}:443:${best}")
+    fi
+}
+
 fetch_url_to_file() {
     local url="$1" dst="$2" max_sz="${3:-5242880}" hdr_override="${4:-}"
     if [[ "$url" == file://* ]]; then
@@ -470,7 +664,40 @@ fetch_url_to_file() {
     fi
     local chdr="$hdr_override"
     if [ -z "$chdr" ]; then chdr="$(plaidbox_client_hdr)"; fi
-    curl -fsSL --connect-timeout 6 --max-time 15 --retry 1 --retry-delay 1 --max-filesize "$max_sz" -H "$chdr" -o "$dst" "$url" 2>/dev/null
+    cf_prepare_curl_opts "$url"
+    local rc=0
+    if curl -fsSL --http1.1 --connect-timeout 8 --max-time 45 --retry 1 --retry-delay 1 --max-filesize "$max_sz" \
+        "${CF_CURL_OPTS[@]}" -H "$chdr" -o "$dst" "$url" 2>/dev/null; then
+        return 0
+    else
+        rc=$?
+    fi
+    # Retry once with a fresh preferred CF node (supports -C - resume for partial > 4KB archives)
+    local failed_ip="$CF_ACTIVE_IP"
+    cf_invalidate_cache
+    cf_prepare_curl_opts "$url" "$failed_ip"
+    local -a resume_opt=()
+    if [ -s "$dst" ]; then
+        local dsz
+        dsz="$(wc -c < "$dst" 2>/dev/null | tr -d ' \r\n' || echo 0)"
+        if [ "${dsz:-0}" -gt 4096 ] && [ "$rc" -ne 33 ]; then
+            resume_opt=("-C" "-")
+        else
+            rm -f "$dst" 2>/dev/null || true
+        fi
+    fi
+    if curl -fsSL --http1.1 --connect-timeout 10 --max-time 60 --max-filesize "$max_sz" \
+        "${CF_CURL_OPTS[@]}" "${resume_opt[@]}" -H "$chdr" -o "$dst" "$url" 2>/dev/null; then
+        return 0
+    else
+        rc=$?
+    fi
+    if [ "$rc" -eq 33 ]; then
+        rm -f "$dst" 2>/dev/null || true
+        curl -fsSL --http1.1 --connect-timeout 10 --max-time 60 --max-filesize "$max_sz" \
+            "${CF_CURL_OPTS[@]}" -H "$chdr" -o "$dst" "$url" 2>/dev/null && return 0
+    fi
+    return 1
 }
 
 emit_source_patch() {
@@ -529,8 +756,9 @@ sync_one_source() {
         local cur_etag hcode
         cur_etag="$(cat "$cached_etag" 2>/dev/null | tr -d '\r\n' || true)"
         if [ -n "$cur_etag" ]; then
-            hcode="$(curl -sSL --connect-timeout 5 --max-time 12 --max-filesize 5242880 \
-                -H "$client_hdr" -H "If-None-Match: $cur_etag" \
+            cf_prepare_curl_opts "$url"
+            hcode="$(curl -sSL --http1.1 --connect-timeout 6 --max-time 15 --max-filesize 5242880 \
+                "${CF_CURL_OPTS[@]}" -H "$client_hdr" -H "If-None-Match: $cur_etag" \
                 -D "$hdr_tmp" -w '%{http_code}' -o "$idx_tmp" "$url" 2>/dev/null || echo 000)"
             if [ "$hcode" = "304" ]; then
                 # Check if any icon is missing; only fetch missing icons
@@ -564,17 +792,27 @@ sync_one_source() {
         fi
     fi
 
-    # Cold/fallback fetch: reuse a single TLS/HTTP2 connection for index.json + index.json.sig
+    # Cold/fallback fetch: reuse a single TLS connection for index.json + index.json.sig (with CF preferred IP)
     if [ "$got_idx" -ne 1 ]; then
         if [[ "$url" == http://* || "$url" == https://* ]]; then
-            local c_rc=0
-            curl -fsSL --connect-timeout 5 --max-time 15 --retry 1 --retry-delay 1 --max-filesize 5242880 \
-                -H "$client_hdr" -D "$hdr_tmp" -o "$idx_tmp" "$url" \
-                --next -sSL --connect-timeout 5 --max-time 10 --max-filesize 4096 \
-                -H "$client_hdr" -o "$sig_tmp" "${url}.sig" 2>/dev/null || c_rc=$?
-            if [ -s "$idx_tmp" ] && jq -e '.schema == "tesla-appstore-index/v2"' "$idx_tmp" >/dev/null 2>&1; then
-                got_idx=1
-            fi
+            cf_prepare_curl_opts "$url"
+            local c_rc=0 sync_try=0
+            for sync_try in 1 2; do
+                c_rc=0
+                curl -fsSL --http1.1 --connect-timeout 6 --max-time 18 --max-filesize 5242880 \
+                    "${CF_CURL_OPTS[@]}" -H "$client_hdr" -D "$hdr_tmp" -o "$idx_tmp" "$url" \
+                    --next -sSL --http1.1 --connect-timeout 6 --max-time 12 --max-filesize 4096 \
+                    "${CF_CURL_OPTS[@]}" -H "$client_hdr" -o "$sig_tmp" "${url}.sig" 2>/dev/null || c_rc=$?
+                if [ -s "$idx_tmp" ] && jq -e '.schema == "tesla-appstore-index/v2"' "$idx_tmp" >/dev/null 2>&1; then
+                    got_idx=1
+                    break
+                fi
+                if [ "$sync_try" -eq 1 ]; then
+                    local failed_ip="$CF_ACTIVE_IP"
+                    cf_invalidate_cache
+                    cf_prepare_curl_opts "$url" "$failed_ip"
+                fi
+            done
         elif [ "$url" != "builtin://official" ] && fetch_url_to_file "$url" "$idx_tmp" 5242880 "$client_hdr"; then
             got_idx=1
             fetch_url_to_file "${url}.sig" "$sig_tmp" 4096 "$client_hdr" || true
@@ -3305,8 +3543,9 @@ cmd_job_worker_install() {
 
     # Probe Content-Length via HEAD if catalog omitted size_bytes
     if [ "${total_sz:-0}" -le 0 ] && [[ "$purl" == http* ]]; then
+        cf_prepare_curl_opts "$purl"
         local cl
-        cl="$(curl -fsSI --connect-timeout 3 --max-time 4 "$purl" 2>/dev/null | awk 'tolower($1)=="content-length:" {gsub(/\r/,"",$2); print $2; exit}' || true)"
+        cl="$(curl -fsSI --http1.1 --connect-timeout 4 --max-time 6 "${CF_CURL_OPTS[@]}" "$purl" 2>/dev/null | awk 'tolower($1)=="content-length:" {gsub(/\r/,"",$2); print $2; exit}' || true)"
         if [[ "$cl" =~ ^[0-9]+$ ]] && [ "$cl" -gt 0 ]; then
             total_sz="$cl"
         fi
@@ -3340,45 +3579,78 @@ cmd_job_worker_install() {
     else
         local chdr
         chdr="$(plaidbox_client_hdr)"
-        local curl_args=(-fsSL --connect-timeout 10 --max-time 600 --retry 1 --max-filesize 268435456 -H "$chdr" -o "$part_file")
-        if [ -n "$rate_limit" ]; then
-            curl_args+=(--limit-rate "$rate_limit")
-        fi
-        curl "${curl_args[@]}" "$purl" >/dev/null 2>&1 &
-        local cpid=$!
-        local tick=0
-        while kill -0 "$cpid" 2>/dev/null; do
-            sleep 0.25
-            tick=$((tick + 1))
-            cur_bytes=0
-            if [ -f "$part_file" ]; then
-                cur_bytes="$(wc -c < "$part_file" 2>/dev/null | tr -d ' \r\n' || echo 0)"
-                if [ -z "$cur_bytes" ]; then cur_bytes=0; fi
+        cf_prepare_curl_opts "$purl"
+        local dl_try=1 dl_rc=1 dl_msg="正在下载安装包..."
+        for dl_try in 1 2 3; do
+            local -a curl_args=(-fsSL --http1.1 --connect-timeout 10 --max-time 300 --speed-time 15 --speed-limit 1024 --max-filesize 268435456 -H "$chdr" -o "$part_file")
+            if [ "${#CF_CURL_OPTS[@]}" -gt 0 ]; then
+                curl_args+=("${CF_CURL_OPTS[@]}")
             fi
-            cur_ms="$(now_uptime_ms)"
-            dt_ms=$((cur_ms - prev_ms))
-            dbytes=$((cur_bytes - prev_bytes))
-            if [ "$dt_ms" -ge 100 ] && [ "$dbytes" -gt 0 ]; then
-                spd=$((dbytes * 1000 / dt_ms))
-                prev_ms="$cur_ms"
-                prev_bytes="$cur_bytes"
-            elif [ "$cur_bytes" -gt 0 ]; then
-                local tot_ms=$((cur_ms - start_ms))
-                if [ "$tot_ms" -gt 0 ]; then spd=$((cur_bytes * 1000 / tot_ms)); fi
+            if [ -s "$part_file" ]; then
+                curl_args+=(-C -)
             fi
-            if [ "${total_sz:-0}" -gt 0 ]; then
-                pct=$((2 + (cur_bytes * 86 / total_sz)))
-                if [ "$pct" -lt 2 ]; then pct=2; fi
-                if [ "$pct" -gt 88 ]; then pct=88; fi
-            else
-                pct=$((10 + tick * 3))
-                if [ "$pct" -gt 82 ]; then pct=82; fi
+            if [ -n "$rate_limit" ]; then
+                curl_args+=(--limit-rate "$rate_limit")
             fi
-            write_job_json "$jid" "$app_id" "$sid" "$pver" "downloading" "正在下载" "$pct" "$cur_bytes" "${total_sz:-0}" "$spd" false null "正在下载安装包..." "$started_at" 0
+            if [ "$dl_try" -gt 1 ]; then
+                dl_msg="网络波动，已切换优选节点断点续传 (${dl_try}/3)..."
+            elif [ -n "$CF_ACTIVE_IP" ]; then
+                dl_msg="正在通过优选节点下载安装包..."
+            fi
+            curl "${curl_args[@]}" "$purl" >/dev/null 2>&1 &
+            local cpid=$!
+            local tick=0
+            while kill -0 "$cpid" 2>/dev/null; do
+                sleep 0.25
+                tick=$((tick + 1))
+                cur_bytes=0
+                if [ -f "$part_file" ]; then
+                    cur_bytes="$(wc -c < "$part_file" 2>/dev/null | tr -d ' \r\n' || echo 0)"
+                    if [ -z "$cur_bytes" ]; then cur_bytes=0; fi
+                fi
+                cur_ms="$(now_uptime_ms)"
+                dt_ms=$((cur_ms - prev_ms))
+                dbytes=$((cur_bytes - prev_bytes))
+                if [ "$dt_ms" -ge 100 ] && [ "$dbytes" -gt 0 ]; then
+                    spd=$((dbytes * 1000 / dt_ms))
+                    prev_ms="$cur_ms"
+                    prev_bytes="$cur_bytes"
+                elif [ "$cur_bytes" -gt 0 ]; then
+                    local tot_ms=$((cur_ms - start_ms))
+                    if [ "$tot_ms" -gt 0 ]; then spd=$((cur_bytes * 1000 / tot_ms)); fi
+                fi
+                if [ "${total_sz:-0}" -gt 0 ]; then
+                    pct=$((2 + (cur_bytes * 86 / total_sz)))
+                    if [ "$pct" -lt 2 ]; then pct=2; fi
+                    if [ "$pct" -gt 88 ]; then pct=88; fi
+                else
+                    pct=$((10 + tick * 3))
+                    if [ "$pct" -gt 82 ]; then pct=82; fi
+                fi
+                write_job_json "$jid" "$app_id" "$sid" "$pver" "downloading" "正在下载" "$pct" "$cur_bytes" "${total_sz:-0}" "$spd" false null "$dl_msg" "$started_at" 0
+            done
+            dl_rc=0
+            wait "$cpid" 2>/dev/null || dl_rc=$?
+            if [ "$dl_rc" -eq 0 ] && [ -s "$part_file" ]; then
+                dl_ok=1
+                break
+            fi
+            if [ "$dl_rc" -eq 33 ]; then
+                rm -f "$part_file" 2>/dev/null || true
+            fi
+            if [ "$dl_try" -lt 3 ]; then
+                local next_try=$((dl_try + 1))
+                local failed_ip="$CF_ACTIVE_IP"
+                cf_invalidate_cache
+                if [ "$dl_try" -eq 1 ]; then
+                    cf_prepare_curl_opts "$purl" "$failed_ip"
+                else
+                    CF_CURL_OPTS=()
+                    CF_ACTIVE_IP=""
+                fi
+                write_job_json "$jid" "$app_id" "$sid" "$pver" "downloading" "切换优选重试" "$pct" "$cur_bytes" "${total_sz:-0}" 0 false null "网络波动，已切换优选节点断点续传 (${next_try}/3)..." "$started_at" 0
+            fi
         done
-        if wait "$cpid" 2>/dev/null && [ -s "$part_file" ]; then
-            dl_ok=1
-        fi
     fi
 
     if [ "$dl_ok" -ne 1 ]; then
@@ -4922,7 +5194,8 @@ send_error_report_now() {
 
     local chdr resp=""
     chdr="$(plaidbox_client_hdr 2>/dev/null || echo "PlaidBox/${CUR_VER}")"
-    if resp="$(curl -fsSL --connect-timeout 4 --max-time 8 -X POST \
+    cf_prepare_curl_opts "$endpoint"
+    if resp="$(curl -fsSL --http1.1 --connect-timeout 5 --max-time 10 "${CF_CURL_OPTS[@]}" -X POST \
         -H "Content-Type: application/json" \
         -H "X-PlaidBox-Client: $chdr" \
         --data-binary "$payload" \
