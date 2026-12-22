@@ -17,7 +17,7 @@
     "subtitle_off": "CarPlay 后台引擎已暂停（0 占用）",
     "default_enabled": true
   },
-  "version": "1.0.2",
+  "version": "1.0.3",
   "glyph": "CP",
   "color": "linear-gradient(135deg,#10b981,#059669)",
   "permission_level": "L4",
@@ -36,7 +36,7 @@
     "allowed_domains": [],
     "cgroup_memory_mb": 512
   },
-  "changelog": "v1.0.2 修复实车三大交互问题：① carplay-d 新增 CORS/Private-Network OPTIONS 预检中间件，彻底修复所有 JSON POST 按钮（扫码上传/切换连接方式/设置保存等）无响应；② 扫码上传自动放行/回收 :49531 车机防火墙、优先展示 wlan0 Wi-Fi 局域网地址并修复 qrcode-generator 矢量二维码渲染与多网卡切换；③ 新增车机内置触屏文件浏览器 + Base64 备用导入，彻底绕过特斯拉 Chromium 禁用 <input type=file>（管理员已禁止），并以车内 Toast 替代被拦截的 alert 弹窗；④ 守护脚本改用内容字节比对 (cmp -s) 确保版本升级必替换二进制。",
+  "changelog": "v1.0.3 深度修复实车无线/有线/缓存三大问题：① 修复特斯拉 WebApp Chromium 128MB 磁盘缓存导致升级后仍加载旧版 HTML（白条二维码与被禁用的文件弹窗）的问题，升级自动清缓存并附带 ?v=1.0.3 与前端自检热刷新；② 无线模式自动为 wlan+ 放行车机 iptables/ip6tables (UDP 5353 / TCP 7000:7010 / 32768:65535)，补全 Bonjour IPv4+IPv6 双栈绑定、CarPlayLinks 触控挂载、AirPlay 配对持久化与 Wi-Fi 热点切换自动重绑；③ 新增车机 USB 总线实时诊断（直观区分中控纯充电口与副驾手套箱数据口）、自动授权 Apple USB 设备与一键「重置手套箱 USB 供电」。",
   "compatibility": {
     "platforms": [
       "infoz"

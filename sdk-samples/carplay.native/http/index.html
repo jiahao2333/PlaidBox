@@ -229,6 +229,14 @@
     color: #fff; font-size: 13px; font-weight: 700; display: none; align-items: center; gap: 10px;
   }
   .selftest-banner.show { display: flex; }
+  .usb-diag-box {
+    background: rgba(245,158,11,0.12); border: 1px solid rgba(245,158,11,0.42);
+    border-radius: 12px; padding: 10px 12px; font-size: 12.5px; line-height: 1.5; color: #fde68a;
+  }
+  .usb-diag-box.ok {
+    background: rgba(16,185,129,0.12); border-color: rgba(16,185,129,0.45); color: #a7f3d0;
+  }
+  .usb-dev-tags { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 6px; }
 </style>
 </head>
 <body>
@@ -329,7 +337,7 @@
         </div>
       </div>
 
-      <h3 style="margin-top:6px">② 连接方式（第一步有线 + 第二步无线）</h3>
+      <h3 style="margin-top:6px">② 连接方式（第一步有线 + 第二步无线）<span class="badge warn" id="airplay-pair-badge">待首次配对</span></h3>
       <div class="row" id="mode-btns">
         <button class="btn sm" data-mode="auto" onclick="setMode('auto')">自动（有线 + 无线）</button>
         <button class="btn sm" data-mode="wired" onclick="setMode('wired')">仅 USB 有线直连</button>
@@ -337,8 +345,8 @@
         <button class="btn sm" data-mode="lan_relay" onclick="setMode('lan_relay')">局域网桥接</button>
       </div>
       <div class="hint" id="conn-guide">
-        • <b>有线零盒子</b>：将 iPhone 用数据线插入<b>副驾手套箱 USB-A 口</b>，首次解锁手机点「信任此电脑」即刻 60fps 全屏。<br>
-        • <b>无线 CarPlay</b>：原车蓝牙保持连接（音频/Siri/方向盘切歌走原车蓝牙），点击右上角「高级设置」配置手机热点或免驱串口蓝牙引导。
+        • <b>有线零盒子（必插副驾手套箱）</b>：2022+ Model 3/Y 中控扶手箱与后排所有 Type-C 口均为<b>纯充电口（物理无数据线）</b>！请拔下<b>副驾手套箱</b>内的 U 盘（或用带独立供电的 USB 3.0 分线器），用支持数据传输的 USB-A 数据线插入<b>副驾手套箱 USB-A 口</b>，解锁 iPhone 点「信任此电脑」即刻 60fps 全屏。<br>
+        • <b>无线同网自动回连（已自动放行 wlan0 防火墙）</b>：苹果 iOS 规定首次配对仅扫描蓝牙或 USB（不扫描纯 Wi-Fi 新车机）。<b>先用副驾手套箱数据线成功连接一次</b>（上方变为「AirPlay 已配对」）后，车机连 iPhone 个人热点（勾选行驶中保持连接）即可通过 Bonjour 自动触发同网回连；或插入免驱串口蓝牙棒 / 使用局域网桥接。
       </div>
       <div class="hint" id="hw-probe-line" style="color:#a7f3d0"></div>
     </div>
@@ -349,7 +357,12 @@
         <span class="badge" id="stat-codec">Codec: --</span>
         <span class="badge" id="stat-fps">FPS: 0</span>
         <span class="badge" id="stat-decode">解码: 自动</span>
+        <button class="btn sm" onclick="recoverUsbPower()">重置手套箱 USB 供电</button>
         <button class="btn sm" onclick="sendAction('restart')">重启会话</button>
+      </div>
+      <div class="usb-diag-box" id="usb-diag-box">
+        <div id="usb-diag-text">正在扫描车机 USB 总线拓扑...</div>
+        <div class="usb-dev-tags" id="usb-dev-tags"></div>
       </div>
       <div class="log-box" id="log-box">等待本地守护进程响应...</div>
     </div>
@@ -843,15 +856,34 @@
     });
   }
 
+  const UI_VERSION = '1.0.3';
+
   async function pollStatus() {
     try {
       const st = await apiFetch('/api/status');
       lastStatus = st;
       if (!prefsDraft) prefsDraft = Object.assign({}, st.prefs);
 
-      document.getElementById('hdr-ver').textContent = 'carplay-d v' + st.version + ' · netns=' + (st.netns.attached_netns.length + 1);
+      if (st.version && st.version !== UI_VERSION && sessionStorage.getItem('pb_cp_reloaded') !== st.version) {
+        sessionStorage.setItem('pb_cp_reloaded', st.version);
+        window.location.replace(window.location.pathname + '?v=' + encodeURIComponent(st.version) + '&_t=' + Date.now());
+        return;
+      }
+
+      document.getElementById('hdr-ver').textContent = 'UI v' + UI_VERSION + ' · carplay-d v' + st.version + ' · netns=' + (st.netns.attached_netns.length + 1);
       document.getElementById('idle-phase-text').textContent = st.phase_zh;
       document.getElementById('idle-dot').className = 'dot ' + (st.video.stream_active ? 'ok' : (st.mfi.ready ? 'blue' : ''));
+
+      const pairBadge = document.getElementById('airplay-pair-badge');
+      if (pairBadge) {
+        if (st.airplay_paired) {
+          pairBadge.textContent = 'AirPlay 已配对（支持同网回连）';
+          pairBadge.className = 'badge ok';
+        } else {
+          pairBadge.textContent = '待首次有线/蓝牙配对';
+          pairBadge.className = 'badge warn';
+        }
+      }
 
       const mfiBadge = document.getElementById('mfi-badge');
       if (st.mfi.ready) {
@@ -888,8 +920,26 @@
         selectedQrIndex = 0;
       }
 
-      document.getElementById('usb-badge').textContent =
-        st.usb_iphones.length > 0 ? ('USB: ' + st.usb_iphones[0]) : 'USB: 未检测到 iPhone';
+      const usbBadge = document.getElementById('usb-badge');
+      usbBadge.textContent = st.usb_iphones.length > 0 ? ('USB: ' + st.usb_iphones[0]) : 'USB: 未检测到 iPhone';
+      usbBadge.className = 'badge' + (st.usb_iphones.length > 0 ? ' ok' : ' warn');
+
+      const diagBox = document.getElementById('usb-diag-box');
+      const diagTxt = document.getElementById('usb-diag-text');
+      const devTags = document.getElementById('usb-dev-tags');
+      if (diagBox && diagTxt && devTags) {
+        diagBox.classList.toggle('ok', st.usb_iphones.length > 0);
+        diagTxt.textContent = st.usb_diagnosis_zh || '等待 USB 总线状态...';
+        devTags.innerHTML = '';
+        (st.usb_bus_devices || []).forEach((d) => {
+          const sp = document.createElement('span');
+          sp.className = 'badge' + (d.is_apple ? ' ok' : (d.is_internal ? '' : ' blue'));
+          sp.textContent = (d.is_apple ? '📱 ' : (d.is_internal ? '🔧内置 ' : (d.is_storage ? '💾U盘 ' : '🔌外设 '))) +
+            d.vid_pid + ' ' + d.product + ' (' + d.speed + ')';
+          devTags.appendChild(sp);
+        });
+      }
+
       document.getElementById('hw-probe-line').textContent =
         '车机硬件探测：' + st.wireless_probe.summary_zh +
         (st.wireless_probe.wlan_ip ? (' · wlan IP ' + st.wireless_probe.wlan_ip) : '');
@@ -1254,6 +1304,21 @@
       }
     } catch (e) {
       showToast(e.message || 'Base64 导入失败', 'err');
+    }
+  };
+
+  window.recoverUsbPower = async () => {
+    showToast('正在重置手套箱 USB 供电并重枚举总线...', '');
+    try {
+      const r = await apiFetch('/api/usb/recover', { method: 'POST' });
+      if (r && r.ok) {
+        showToast(r.message || '手套箱 USB 供电已重置并重启监听', 'ok');
+      } else {
+        showToast('USB 恢复失败：' + ((r && r.error) || '未知错误'), 'err');
+      }
+      pollStatus();
+    } catch (e) {
+      showToast(e.message || 'USB 恢复请求失败', 'err');
     }
   };
 

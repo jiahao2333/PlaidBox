@@ -29,13 +29,15 @@ use axum::response::{IntoResponse, Json};
 use axum::routing::{get, post};
 use base64::Engine as _;
 use cars_airplay::{
-    AirPlayIdentity, AirPlaySession, AirPlaySessionListener, CarPlayMediaEngine, MediaSink, PairingStore,
+    AirPlayIdentity, AirPlayMediaHandler, AirPlaySession, AirPlaySessionListener, CarPlayMediaEngine, MediaSink,
+    PairingStore,
 };
 use cars_core::Closeable;
 use cars_core::net::{OsNetStack, ScopedAddress};
 use cars_crypto::OsRandom;
 use cars_iap2::Iap2WirelessSecurity;
 use cars_session::carplay::config::CarPlayConfig;
+use cars_session::carplay::link::{CarPlayLinks, reporting_feedback};
 use cars_session::data::feed::NoPhoneDataTap;
 use cars_session::discovery::bonjour::DesktopBonjour;
 use cars_session::listener::AirPlayListener;
@@ -148,6 +150,18 @@ impl CarPlayPrefs {
 }
 
 #[derive(Clone, Debug, Serialize)]
+struct UsbBusDevice {
+    bus_dev: String,
+    vid_pid: String,
+    product: String,
+    speed: String,
+    authorized: bool,
+    is_apple: bool,
+    is_internal: bool,
+    is_storage: bool,
+}
+
+#[derive(Clone, Debug, Serialize)]
 struct StatusResponse {
     ok: bool,
     version: String,
@@ -155,6 +169,7 @@ struct StatusResponse {
     phase_zh: String,
     connected_transport: String,
     selftest_running: bool,
+    airplay_paired: bool,
     mfi: MfiStatus,
     qr_portal: QrPortalStatus,
     video: VideoStatsSnapshot,
@@ -163,6 +178,9 @@ struct StatusResponse {
     lan_relay: UpstreamRelayStatus,
     netns: NetnsStatus,
     usb_iphones: Vec<String>,
+    usb_bus_devices: Vec<UsbBusDevice>,
+    usb_power_disabled: bool,
+    usb_diagnosis_zh: String,
     logs: Vec<String>,
 }
 
@@ -220,6 +238,7 @@ struct AppState {
     pairings: Arc<PairingStore>,
     host_ids: HostIds,
     last_iphone: LastIphone,
+    last_wlan_ip: Mutex<Option<String>>,
     night_mode: AtomicBool,
 }
 
@@ -315,6 +334,7 @@ impl AppState {
         *self.active_link.write() = None;
         *self.connected_transport.write() = "none".to_owned();
         self.sink.clear_stream();
+        set_wireless_firewall(false);
 
         let prefs = self.prefs.read().clone();
         if prefs.mode == "lan_relay" {
@@ -402,7 +422,9 @@ impl AppState {
 
         // Step 2: Pure-software Wireless CarPlay (`auto` or `wireless`)
         if prefs.mode == "auto" || prefs.mode == "wireless" {
+            set_wireless_firewall(true);
             let probe = probe_tesla_wireless();
+            *self.last_wlan_ip.lock() = probe.wlan_ip.clone();
             // 2A: If BlueZ D-Bus is ready AND Wi-Fi SSID is known, start full WirelessBootstrap (BT iAP2 + AirPlay :7000)
             if probe.bluez_dbus_ready && cfg.wifi.is_some() {
                 let st_weak_log = Arc::downgrade(self);
@@ -469,28 +491,60 @@ impl AppState {
                 }));
                 wb.start();
                 sup.wireless = Some(wb);
-                self.log("Step 2 无线 CarPlay 引擎已启动 (BlueZ iAP2 + mDNS + AirPlay :7000)");
+                self.log("Step 2 无线 CarPlay 引擎已启动 (BlueZ iAP2 + mDNS + AirPlay :7000 + wlan0 防火墙已放行)");
             } else if let Some(wlan_ip) = probe.wlan_ip.as_deref().and_then(|s| s.parse::<IpAddr>().ok()) {
-                // 2B: Same-LAN / iPhone Personal Hotspot passive AirPlay :7000 + mDNS responder
+                // 2B: Same-LAN / iPhone Personal Hotspot AirPlay :7000 + Bonjour (_airplay._tcp & _carplay-ctrl._tcp)
                 if let Ok(mut air_play) = CarPlayConfig::air_play(&cfg) {
                     air_play.disable_audio_output = prefs.tesla_bt_audio_bypass;
                     air_play.microphone = !prefs.tesla_bt_audio_bypass;
                     air_play.microphone_opus = !prefs.tesla_bt_audio_bypass;
                     let os = OsNetStack::shared();
-                    let bind = ScopedAddress::unscoped(wlan_ip);
-                    let listener_cb = Arc::new(DaemonAirPlayListener {
+                    let binds = collect_wlan_bind_addrs(probe.wlan_iface.as_deref(), wlan_ip);
+
+                    let st_link_weak = Arc::downgrade(self);
+                    let sink_kf = self.sink.clone();
+                    let links = Arc::new(CarPlayLinks::new(
+                        Arc::new(move |_| sink_kf.request_keyframe()),
+                        Arc::new(move |lnk| {
+                            if let Some(st) = st_link_weak.upgrade() {
+                                let active = lnk.is_some();
+                                if let Some(l) = &lnk {
+                                    let _ = l.night_mode(st.night_mode.load(Ordering::Acquire));
+                                }
+                                *st.active_link.write() = lnk;
+                                if active {
+                                    *st.connected_transport.write() = "wireless_lan".to_owned();
+                                    st.set_phase("STREAMING", "无线同网 CarPlay 60fps 投屏中（原车蓝牙音频直通）");
+                                    st.log("[无线同网] CarPlay 会话已上线");
+                                } else if *st.connected_transport.read() == "wireless_lan" {
+                                    *st.connected_transport.write() = "none".to_owned();
+                                    st.set_phase("WAIT_CABLE", "无线 CarPlay 会话已断开，等待重新连接...");
+                                }
+                            }
+                        }),
+                    ));
+
+                    let listener_cb = Arc::new(DaemonLanAirPlayListener {
                         state: Arc::downgrade(self),
-                        transport: "wireless_lan",
+                        links: links.clone(),
                     });
-                    let media = CarPlayMediaEngine::new(self.sink.clone() as Arc<dyn MediaSink>, !prefs.tesla_bt_audio_bypass);
+                    let base_media =
+                        CarPlayMediaEngine::new(self.sink.clone() as Arc<dyn MediaSink>, !prefs.tesla_bt_audio_bypass);
+                    let links_fb = links.clone();
+                    let media: Arc<dyn AirPlayMediaHandler> = reporting_feedback(
+                        base_media as Arc<dyn AirPlayMediaHandler>,
+                        Arc::new(move |session| links_fb.heard(session)),
+                    );
+
                     let id = self.identity.clone();
                     let pr = self.pairings.clone();
                     let mf = mfi_auth.clone();
                     let ap_clone = air_play.clone();
                     let os_clone = os.clone();
+                    let st_err_weak = Arc::downgrade(self);
                     let l = AirPlayListener::new(
                         os.clone(),
-                        vec![bind],
+                        binds.clone(),
                         CarPlayConfig::PORT,
                         Arc::new(move |conn| {
                             AirPlaySession::new(
@@ -505,31 +559,282 @@ impl AppState {
                                 Arc::new(OsRandom),
                             )
                         }),
-                        Arc::new(|_| {}),
-                    );
-                    if let Ok(bound_port) = l.start() {
-                        if let Ok(mdns) = cars_platform::mdns() {
-                            let bonjour = DesktopBonjour::new(
-                                air_play,
-                                self.identity.clone(),
-                                vec![bind],
-                                cars_core::no_diag(),
-                                mdns,
-                                os,
-                            );
-                            if bonjour.start().is_ok() {
-                                sup.lan_bonjour = Some(Box::new(bonjour));
+                        Arc::new(move |e| {
+                            if let Some(st) = st_err_weak.upgrade() {
+                                st.log(format!("[无线 AirPlay 监听错误] {e}"));
                             }
+                        }),
+                    );
+                    match l.start() {
+                        Ok(bound_port) => {
+                            air_play.port = bound_port;
+                            let bonjour_log_weak = Arc::downgrade(self);
+                            let bonjour_diag: cars_core::Diag = Arc::new(move |m| {
+                                if let Some(st) = bonjour_log_weak.upgrade() {
+                                    st.log(format!("[无线 Bonjour] {m}"));
+                                }
+                            });
+                            if let Ok(mdns) = cars_platform::mdns() {
+                                let bonjour = DesktopBonjour::new(
+                                    air_play,
+                                    self.identity.clone(),
+                                    binds.clone(),
+                                    bonjour_diag,
+                                    mdns,
+                                    os,
+                                );
+                                match bonjour.start() {
+                                    Ok(()) => {
+                                        sup.lan_bonjour = Some(Box::new(bonjour));
+                                    }
+                                    Err(e) => {
+                                        self.log(format!("[无线 Bonjour] 启动失败: {e}"));
+                                    }
+                                }
+                            }
+                            sup.lan_mdns_listener = Some(l);
+                            let addr_desc: Vec<String> = binds.iter().map(|a| a.address().to_string()).collect();
+                            self.log(format!(
+                                "Step 2 无线同网 AirPlay+Bonjour 已就绪 ([{}] :{bound_port}，wlan0 防火墙已放行 5353/7000/高端口)",
+                                addr_desc.join(", ")
+                            ));
                         }
-                        sup.lan_mdns_listener = Some(l);
-                        self.log(format!(
-                            "Step 2 无线同网 AirPlay 监听已就绪 ({wlan_ip}:{bound_port} + mDNS _airplay._tcp)"
-                        ));
+                        Err(e) => {
+                            self.log(format!("[无线 AirPlay] 监听 {wlan_ip}:7000 失败: {e}"));
+                        }
                     }
                 }
             }
         }
     }
+}
+
+struct DaemonLanAirPlayListener {
+    state: std::sync::Weak<AppState>,
+    links: Arc<CarPlayLinks>,
+}
+
+impl AirPlaySessionListener for DaemonLanAirPlayListener {
+    fn on_session_active(&self, session: &Arc<AirPlaySession>) {
+        self.links.active(session);
+    }
+
+    fn on_session_ended(&self, session: &Arc<AirPlaySession>) {
+        if let Some(st) = self.state.upgrade() {
+            st.sink.clear_stream();
+        }
+        self.links.ended(session);
+    }
+
+    fn on_debug_log(&self, message: &str) {
+        if let Some(st) = self.state.upgrade() {
+            st.log(format!("[无线 AirPlay] {message}"));
+        }
+    }
+
+    fn on_transport_error(&self, message: &str) {
+        if let Some(st) = self.state.upgrade() {
+            st.log(format!("[无线 AirPlay 错误] {message}"));
+        }
+    }
+}
+
+fn set_wireless_firewall(open: bool) {
+    for bin in ["iptables", "ip6tables"] {
+        for _ in 0..4 {
+            let ok = std::process::Command::new(bin)
+                .args(["-D", "INPUT", "-i", "wlan+", "-j", "CARPLAY_WLAN_IN"])
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false);
+            if !ok {
+                break;
+            }
+        }
+        let _ = std::process::Command::new(bin).args(["-F", "CARPLAY_WLAN_IN"]).status();
+        let _ = std::process::Command::new(bin).args(["-X", "CARPLAY_WLAN_IN"]).status();
+        if open {
+            let _ = std::process::Command::new(bin).args(["-N", "CARPLAY_WLAN_IN"]).status();
+            let _ = std::process::Command::new(bin)
+                .args(["-A", "CARPLAY_WLAN_IN", "-p", "udp", "--dport", "5353", "-j", "ACCEPT"])
+                .status();
+            let _ = std::process::Command::new(bin)
+                .args(["-A", "CARPLAY_WLAN_IN", "-p", "tcp", "--dport", "7000:7010", "-j", "ACCEPT"])
+                .status();
+            let _ = std::process::Command::new(bin)
+                .args(["-A", "CARPLAY_WLAN_IN", "-p", "tcp", "--dport", "32768:65535", "-j", "ACCEPT"])
+                .status();
+            let _ = std::process::Command::new(bin)
+                .args(["-A", "CARPLAY_WLAN_IN", "-p", "udp", "--dport", "32768:65535", "-j", "ACCEPT"])
+                .status();
+            let _ = std::process::Command::new(bin)
+                .args(["-I", "INPUT", "1", "-i", "wlan+", "-j", "CARPLAY_WLAN_IN"])
+                .status();
+        }
+    }
+}
+
+fn collect_wlan_bind_addrs(wlan_iface: Option<&str>, fallback_ip: IpAddr) -> Vec<ScopedAddress> {
+    let mut out = Vec::new();
+    let mut seen_v4 = false;
+    if let (Some(target_if), Ok(nics)) = (wlan_iface, cars_platform::pc_network().interfaces()) {
+        for nic in nics {
+            if nic.name != target_if {
+                continue;
+            }
+            for addr in nic.addresses {
+                if addr.is_loopback() || addr.is_unspecified() || addr.is_multicast() {
+                    continue;
+                }
+                match addr {
+                    IpAddr::V4(v4) if !v4.is_link_local() => {
+                        seen_v4 = true;
+                        out.push(ScopedAddress::unscoped(IpAddr::V4(v4)));
+                    }
+                    IpAddr::V6(v6) => {
+                        let scope = if (v6.segments()[0] & 0xffc0) == 0xfe80 {
+                            nic.index
+                        } else {
+                            0
+                        };
+                        out.push(ScopedAddress::new(IpAddr::V6(v6), scope));
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    if !seen_v4 {
+        out.insert(0, ScopedAddress::unscoped(fallback_ip));
+    }
+    out
+}
+
+fn read_sys_attr(dir: &Path, name: &str) -> String {
+    fs::read_to_string(dir.join(name))
+        .map(|s| s.trim().to_owned())
+        .unwrap_or_default()
+}
+
+fn inspect_usb_bus() -> (Vec<UsbBusDevice>, bool, String) {
+    let mut devs = Vec::new();
+    if let Ok(rd) = fs::read_dir("/sys/bus/usb/devices") {
+        for entry in rd.flatten() {
+            let fname = entry.file_name().to_string_lossy().to_string();
+            if !fname.as_bytes().first().is_some_and(|b| b.is_ascii_digit()) || fname.contains(':') {
+                continue;
+            }
+            let p = entry.path();
+            let vid = read_sys_attr(&p, "idVendor").to_ascii_lowercase();
+            let pid = read_sys_attr(&p, "idProduct").to_ascii_lowercase();
+            if vid.is_empty() || pid.is_empty() {
+                continue;
+            }
+            let mut auth_s = read_sys_attr(&p, "authorized");
+            let is_apple = vid == "05ac";
+            if is_apple && auth_s == "0" {
+                if fs::write(p.join("authorized"), "1").is_ok() {
+                    auth_s = "1".to_owned();
+                }
+            }
+            let busnum = read_sys_attr(&p, "busnum");
+            let devnum = read_sys_attr(&p, "devnum");
+            let bus_dev = if !busnum.is_empty() && !devnum.is_empty() {
+                format!("{busnum}:{devnum} ({fname})")
+            } else {
+                fname.clone()
+            };
+            let prod = read_sys_attr(&p, "product");
+            let mfg = read_sys_attr(&p, "manufacturer");
+            let product = match (mfg.is_empty(), prod.is_empty()) {
+                (false, false) if !prod.to_ascii_lowercase().starts_with(&mfg.to_ascii_lowercase()) => {
+                    format!("{mfg} {prod}")
+                }
+                (_, false) => prod,
+                (false, true) => mfg,
+                (true, true) => format!("{vid}:{pid}"),
+            };
+            let speed = read_sys_attr(&p, "speed");
+            let mut is_storage = false;
+            if let Ok(sub) = fs::read_dir(&p) {
+                for se in sub.flatten() {
+                    let sname = se.file_name().to_string_lossy().to_string();
+                    if sname.starts_with(&fname) && sname.contains(':') {
+                        if read_sys_attr(&se.path(), "bInterfaceClass").eq_ignore_ascii_case("08") {
+                            is_storage = true;
+                        }
+                    }
+                }
+            }
+            let is_internal = vid == "064b" && pid == "0007";
+            devs.push(UsbBusDevice {
+                bus_dev,
+                vid_pid: format!("{vid}:{pid}"),
+                product,
+                speed: if speed.is_empty() { "?".to_owned() } else { format!("{speed}M") },
+                authorized: auth_s != "0",
+                is_apple,
+                is_internal,
+                is_storage,
+            });
+        }
+    }
+    devs.sort_by(|a, b| b.is_apple.cmp(&a.is_apple).then(a.is_internal.cmp(&b.is_internal)).then(a.bus_dev.cmp(&b.bus_dev)));
+
+    let usb_power_disabled = Path::new("/var/etc/usb_power_disabled").exists();
+    let apple = devs.iter().find(|d| d.is_apple);
+    let ext_non_apple: Vec<&UsbBusDevice> = devs.iter().filter(|d| !d.is_internal && !d.is_apple).collect();
+
+    let diag = if let Some(ip) = apple {
+        format!(
+            "已检测到 iPhone ({}, {}, {})：正在执行有线 Lockdown/iAP2 握手（请确保手机已解锁并点「信任此电脑」）。",
+            ip.vid_pid, ip.product, ip.speed
+        )
+    } else if usb_power_disabled {
+        "检测到车机 /var/etc/usb_power_disabled 标志生效（手套箱 USB 供电被关闭）！请点击右侧「重置手套箱 USB 供电」恢复。".to_owned()
+    } else if !ext_non_apple.is_empty() {
+        let names: Vec<String> = ext_non_apple.iter().map(|d| format!("{} ({})", d.product, d.vid_pid)).collect();
+        format!(
+            "检测到手套箱总线当前连接着：{}，尚未发现 iPhone。⚠️ 特斯拉中控扶手箱与后排所有 Type-C 口均为【纯充电口、无数据线】；请将 iPhone 用数据线插入【副驾手套箱 USB-A 口】（或带供电 USB 集线器）。",
+            names.join("、")
+        )
+    } else {
+        "当前车机 USB 总线无任何外接设备（仅主板内置 064b:0007）。⚠️ 特斯拉 2022+ Model 3/Y 中控扶手箱与后排所有 Type-C 口均为【纯充电口、物理无数据线】！请拔下【副驾手套箱】内的 U 盘，用可传输数据的 USB-A 数据线将 iPhone 插入【副驾手套箱 USB-A 口】；若插手套箱仍无反应，请换一根数据线或点击「重置手套箱 USB 供电」。".to_owned()
+    };
+
+    (devs, usb_power_disabled, diag)
+}
+
+fn load_or_create_pairing_store(path: PathBuf) -> Arc<PairingStore> {
+    let file_lock = Arc::new(Mutex::new(()));
+    let mut initial: std::collections::HashMap<String, String> = fs::read_to_string(&path)
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default();
+
+    let hook_path = path.clone();
+    let hook_lock = file_lock.clone();
+    let store = Arc::new(PairingStore::new(Some(Arc::new(move |id: &str, pk: &[u8]| {
+        let _g = hook_lock.lock();
+        let mut map: std::collections::HashMap<String, String> = fs::read_to_string(&hook_path)
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default();
+        map.insert(id.to_owned(), hex::encode(pk));
+        if let Some(parent) = hook_path.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        if let Ok(s) = serde_json::to_string_pretty(&map) {
+            let _ = fs::write(&hook_path, s);
+        }
+    }))));
+
+    for (id, pk_hex) in initial.drain() {
+        if let Ok(pk) = hex::decode(&pk_hex) {
+            store.save(&id, &pk);
+        }
+    }
+    store
 }
 
 struct DaemonAirPlayListener {
@@ -735,6 +1040,7 @@ fn write_heartbeat_and_statusbar(st: &AppState) {
 
 async fn api_status(State(st): State<Arc<AppState>>) -> Json<StatusResponse> {
     let (phase, phase_zh) = st.phase.read().clone();
+    let (usb_bus_devices, usb_power_disabled, usb_diagnosis_zh) = inspect_usb_bus();
     Json(StatusResponse {
         ok: true,
         version: VERSION.to_owned(),
@@ -742,6 +1048,7 @@ async fn api_status(State(st): State<Arc<AppState>>) -> Json<StatusResponse> {
         phase_zh,
         connected_transport: st.connected_transport.read().clone(),
         selftest_running: st.selftest.is_running(),
+        airplay_paired: !st.pairings.is_empty(),
         mfi: st.mfi.status(),
         qr_portal: st.mfi.qr_portal_status(),
         video: st.sink.stats(),
@@ -750,8 +1057,60 @@ async fn api_status(State(st): State<Arc<AppState>>) -> Json<StatusResponse> {
         lan_relay: st.lan_relay.status(),
         netns: st.netns_status.read().clone(),
         usb_iphones: list_usb_iphones(),
+        usb_bus_devices,
+        usb_power_disabled,
+        usb_diagnosis_zh,
         logs: st.logs.lock().iter().cloned().collect(),
     })
+}
+
+async fn api_usb_recover(State(st): State<Arc<AppState>>) -> Json<serde_json::Value> {
+    let notes = tokio::task::spawn_blocking(|| {
+        let mut msgs = Vec::new();
+        if Path::new("/var/etc/usb_power_disabled").exists() {
+            let _ = fs::remove_file("/var/etc/usb_power_disabled");
+            msgs.push("已清除 usb_power_disabled 标志".to_owned());
+        }
+        if Path::new("/usr/bin/usb-power").exists() {
+            let on_ok = std::process::Command::new("/usr/bin/usb-power")
+                .arg("on")
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false);
+            let boost_ok = std::process::Command::new("/usr/bin/usb-power")
+                .arg("boost")
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false);
+            msgs.push(format!("usb-power on={on_ok} boost={boost_ok}"));
+        } else {
+            msgs.push("未发现 /usr/bin/usb-power（跳过硬件供电命令）".to_owned());
+        }
+        for udev in ["/bin/udevadm", "/sbin/udevadm", "/usr/bin/udevadm"] {
+            if Path::new(udev).exists() {
+                let _ = std::process::Command::new(udev)
+                    .args(["trigger", "--subsystem-match=usb", "--action=change"])
+                    .status();
+                msgs.push("已触发 udev USB 重枚举".to_owned());
+                break;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(800));
+        msgs.join("；")
+    })
+    .await
+    .unwrap_or_else(|e| format!("执行异常: {e}"));
+
+    st.log(format!("[有线 USB] 已执行手套箱 USB 供电恢复与总线重枚举 ({notes})"));
+    st.restart_supervisors();
+    let (usb_bus_devices, usb_power_disabled, usb_diagnosis_zh) = inspect_usb_bus();
+    Json(serde_json::json!({
+        "ok": true,
+        "message": format!("已执行手套箱 USB 恢复：{notes}"),
+        "usb_bus_devices": usb_bus_devices,
+        "usb_power_disabled": usb_power_disabled,
+        "usb_diagnosis_zh": usb_diagnosis_zh,
+    }))
 }
 
 async fn api_mfi_status(State(st): State<Arc<AppState>>) -> Json<serde_json::Value> {
@@ -1156,7 +1515,7 @@ async fn async_main() {
 
     let identity = load_or_create_airplay_identity(&data_dir.join("airplay_identity.json"));
     let host_ids = load_or_create_host_ids(&data_dir.join("lockdown_host_ids.json"));
-    let pairings = Arc::new(PairingStore::new(None));
+    let pairings = load_or_create_pairing_store(data_dir.join("airplay_pairings.json"));
     let netns_status = Arc::new(RwLock::new(NetnsStatus::default()));
     let bt = TeslaBluezBluetooth::new(tokio::runtime::Handle::current());
 
@@ -1179,6 +1538,7 @@ async fn async_main() {
         pairings,
         host_ids,
         last_iphone: Arc::new(Mutex::new(None)),
+        last_wlan_ip: Mutex::new(None),
         night_mode: AtomicBool::new(true),
     });
 
@@ -1197,18 +1557,38 @@ async fn async_main() {
     state.restart_supervisors();
     write_heartbeat_and_statusbar(&state);
 
-    // Heartbeat & statusbar capsule loop
+    // Heartbeat, statusbar capsule & dynamic Wi-Fi hotspot IP watcher loop
     let st_hb = state.clone();
     tokio::spawn(async move {
         loop {
             tokio::time::sleep(Duration::from_secs(3)).await;
             write_heartbeat_and_statusbar(&st_hb);
+            let mode = st_hb.prefs.read().mode.clone();
+            if (mode == "auto" || mode == "wireless")
+                && st_hb.mfi.status().ready
+                && !st_hb.selftest.is_running()
+                && *st_hb.connected_transport.read() == "none"
+            {
+                let (_, cur_ip) = bt_tesla::detect_wlan_interface();
+                let changed = {
+                    let prev = st_hb.last_wlan_ip.lock();
+                    *prev != cur_ip
+                };
+                if changed {
+                    st_hb.log(format!(
+                        "[无线] 检测到车机 Wi-Fi 地址变更为 {}，自动重绑无线 AirPlay 与 Bonjour...",
+                        cur_ip.as_deref().unwrap_or("未连接")
+                    ));
+                    st_hb.restart_supervisors();
+                }
+            }
         }
     });
 
     let app = Router::new()
         .route("/ws", get(ws_handler))
         .route("/api/status", get(api_status))
+        .route("/api/usb/recover", post(api_usb_recover))
         .route("/api/mfi/status", get(api_mfi_status))
         .route("/api/mfi/scan-usb", post(api_mfi_scan_usb))
         .route("/api/mfi/upload", post(api_mfi_upload))
@@ -1237,6 +1617,7 @@ async fn async_main() {
         _ = tokio::signal::ctrl_c() => {}
     }
     state.mfi.stop_qr_portal();
+    set_wireless_firewall(false);
     state.selftest.stop();
     state.lan_relay.stop();
     state.supervisors.lock().stop_all();
