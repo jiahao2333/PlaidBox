@@ -42,7 +42,7 @@
 #include <unistd.h>
 
 #ifndef COCKPIT_VERSION
-#define COCKPIT_VERSION "2.0.6"
+#define COCKPIT_VERSION "2.0.7"
 #endif
 
 #define COCKPIT_PORT     49520
@@ -436,6 +436,9 @@ static int is_l4_granted(void) {
 
 static int is_l3_readable_path(const char *p) {
     if (!p || p[0] != '/') return 0;
+    if (strcmp(p, "/mnt/usb") == 0 || strncmp(p, "/mnt/usb/", 9) == 0) return 1;
+    if (strcmp(p, "/mnt/media") == 0 || strncmp(p, "/mnt/media/", 11) == 0) return 1;
+    if (strcmp(p, "/mnt/lightshow") == 0 || strncmp(p, "/mnt/lightshow/", 15) == 0) return 1;
     if (strcmp(p, "/media") == 0 || strncmp(p, "/media/", 7) == 0) return 1;
     if (strcmp(p, "/opt/games/usr") == 0 || strncmp(p, "/opt/games/usr/", 15) == 0) return 1;
     if (strcmp(p, "/opt/games/var") == 0 || strncmp(p, "/opt/games/var/", 15) == 0) return 1;
@@ -487,7 +490,8 @@ static int is_protected_delete_path(const char *p) {
     static const char *PROTS[] = {
         "/", "/opt", "/opt/games", "/opt/games/usr", "/opt/games/usr/appstore",
         "/opt/games/var", "/var", "/var/log", "/run", "/run/appstore",
-        "/usr", "/etc", "/bin", "/sbin", "/lib", "/lib64", "/dev", "/proc", "/sys", "/media", "/tmp"
+        "/usr", "/etc", "/bin", "/sbin", "/lib", "/lib64", "/dev", "/proc", "/sys",
+        "/mnt", "/mnt/usb", "/mnt/media", "/mnt/lightshow", "/media", "/tmp"
     };
     for (size_t i = 0; i < sizeof(PROTS) / sizeof(PROTS[0]); i++) {
         if (strcmp(p, PROTS[i]) == 0) return 1;
@@ -856,10 +860,52 @@ static int cmp_dir_entry(const void *a, const void *b) {
     return strcasecmp(ea->name, eb->name);
 }
 
+/* Detect live Tesla USB mountpoint (/mnt/usb on 2025/2026 INFOZ, /mnt/media, /media fallback).
+ * Strictly avoids sscanf/strtol/strtoul to stay GLIBC<=2.34 clean. */
+static void detect_primary_usb_dir(char *out, size_t cap) {
+    if (!out || cap < 8) return;
+    out[0] = '\0';
+    FILE *fp = fopen("/proc/mounts", "r");
+    if (fp) {
+        char line[1024];
+        while (fgets(line, sizeof(line), fp) != NULL) {
+            char *sp1 = strchr(line, ' ');
+            if (!sp1) continue;
+            *sp1 = '\0';
+            char *mp = sp1 + 1;
+            char *sp2 = strchr(mp, ' ');
+            if (!sp2) continue;
+            *sp2 = '\0';
+            if (strncmp(line, "/dev/sd", 7) != 0) continue;
+            if (strncmp(mp, "/mnt/", 5) != 0 && strncmp(mp, "/media/", 7) != 0 &&
+                strncmp(mp, "/run/media/", 11) != 0) continue;
+            if (strstr(mp, "dashcam-ecryptfs") != NULL) continue;
+            struct stat st;
+            if (stat(mp, &st) == 0 && S_ISDIR(st.st_mode)) {
+                snprintf(out, cap, "%s", mp);
+                fclose(fp);
+                return;
+            }
+        }
+        fclose(fp);
+    }
+    static const char *CANDS[] = { "/mnt/usb", "/mnt/media", "/mnt/lightshow", "/media" };
+    for (size_t i = 0; i < sizeof(CANDS) / sizeof(CANDS[0]); i++) {
+        struct stat st;
+        if (stat(CANDS[i], &st) == 0 && S_ISDIR(st.st_mode)) {
+            snprintf(out, cap, "%s", CANDS[i]);
+            return;
+        }
+    }
+    snprintf(out, cap, "/mnt/usb");
+}
+
 /* ---------- API Handlers ---------- */
 static void handle_fs_mounts(int cfd) {
-    static const struct { const char *id; const char *label; const char *path; } BMS[] = {
-        { "media", "U 盘与外设", "/media" },
+    char usb_dir[256];
+    detect_primary_usb_dir(usb_dir, sizeof(usb_dir));
+    struct { const char *id; const char *label; const char *path; } BMS[] = {
+        { "media", "U 盘与外设", usb_dir },
         { "usr",   "商店与应用", "/opt/games/usr/appstore" },
         { "var",   "应用数据区", "/opt/games/var" },
         { "log",   "系统运行日志", "/var/log" },
@@ -910,7 +956,7 @@ static void handle_fs_list(int cfd, const char *req_path) {
     if (!raw[0]) snprintf(raw, sizeof(raw), "/opt/games/usr/appstore");
     if (!sanitize_abs_path(raw, clean, sizeof(clean))) { send_err(cfd, 400, "Bad Request", "无效路径"); return; }
     if (!is_l4_granted() && !is_l3_readable_path(clean)) {
-        send_err(cfd, 403, "Forbidden", "当前为 L3 只读权限，仅允许浏览 /media、/opt/games/{usr,var}、/run/appstore、/var/log");
+        send_err(cfd, 403, "Forbidden", "当前为 L3 只读权限，仅允许浏览 /mnt/usb、/mnt/media、/media、/opt/games/{usr,var}、/run/appstore、/var/log");
         return;
     }
 
@@ -1254,32 +1300,49 @@ static void handle_fs_op(int cfd, const char *body) {
         char srcs[32][512];
         int cnt = extract_json_str_array(body, "sources", srcs, 32);
         if (cnt <= 0) { send_err(cfd, 400, "Bad Request", "未选择要导出的文件"); return; }
-        /* Find writable USB mount under /media */
+        /* Find writable USB mount (/mnt/usb, /mnt/media subdirs, /mnt/lightshow, /media subdirs, /media) */
         char usb_dst[560] = "";
-        DIR *md = opendir("/media");
-        if (md) {
-            struct dirent *ent;
-            while ((ent = readdir(md)) != NULL) {
-                if (ent->d_name[0] == '.') continue;
-                char cand[512];
-                snprintf(cand, sizeof(cand), "/media/%s", ent->d_name);
+        char primary_usb[256];
+        detect_primary_usb_dir(primary_usb, sizeof(primary_usb));
+        struct stat pst;
+        if (primary_usb[0] && stat(primary_usb, &pst) == 0 && S_ISDIR(pst.st_mode) && path_is_writable_fs(primary_usb)) {
+            snprintf(usb_dst, sizeof(usb_dst), "%s/PlaidBox-Export", primary_usb);
+            mkdir(usb_dst, 0755);
+        }
+        if (!usb_dst[0]) {
+            static const char *USB_PARENTS[] = { "/mnt/media", "/media" };
+            for (size_t pi = 0; pi < sizeof(USB_PARENTS) / sizeof(USB_PARENTS[0]) && !usb_dst[0]; pi++) {
+                DIR *md = opendir(USB_PARENTS[pi]);
+                if (!md) continue;
+                struct dirent *ent;
+                while ((ent = readdir(md)) != NULL) {
+                    if (ent->d_name[0] == '.') continue;
+                    char cand[512];
+                    snprintf(cand, sizeof(cand), "%s/%s", USB_PARENTS[pi], ent->d_name);
+                    struct stat st;
+                    if (stat(cand, &st) == 0 && S_ISDIR(st.st_mode) && path_is_writable_fs(cand)) {
+                        snprintf(usb_dst, sizeof(usb_dst), "%s/PlaidBox-Export", cand);
+                        mkdir(usb_dst, 0755);
+                        break;
+                    }
+                }
+                closedir(md);
+            }
+        }
+        if (!usb_dst[0]) {
+            static const char *DIRECT_USBS[] = { "/mnt/usb", "/mnt/lightshow", "/media" };
+            for (size_t di = 0; di < sizeof(DIRECT_USBS) / sizeof(DIRECT_USBS[0]); di++) {
                 struct stat st;
-                if (stat(cand, &st) == 0 && S_ISDIR(st.st_mode) && path_is_writable_fs(cand)) {
-                    snprintf(usb_dst, sizeof(usb_dst), "%s/PlaidBox-Export", cand);
+                if (stat(DIRECT_USBS[di], &st) == 0 && S_ISDIR(st.st_mode) && path_is_writable_fs(DIRECT_USBS[di])) {
+                    snprintf(usb_dst, sizeof(usb_dst), "%s/PlaidBox-Export", DIRECT_USBS[di]);
                     mkdir(usb_dst, 0755);
                     break;
                 }
             }
-            closedir(md);
         }
         if (!usb_dst[0]) {
-            if (path_is_writable_fs("/media")) {
-                snprintf(usb_dst, sizeof(usb_dst), "/media/PlaidBox-Export");
-                mkdir(usb_dst, 0755);
-            } else {
-                send_err(cfd, 400, "Bad Request", "未检测到可写 U 盘挂载点 (/media)，请插入手套箱 U 盘后重试");
-                return;
-            }
+            send_err(cfd, 400, "Bad Request", "未检测到可写 U 盘挂载点 (/mnt/usb 或 /media)，请插入手套箱 U 盘后重试");
+            return;
         }
         for (int i = 0; i < cnt; i++) {
             char cs[512];

@@ -3,7 +3,7 @@
   "app_id": "carplay.native",
   "name": "PlaidBox 原生 CarPlay",
   "launcher_title_ascii": "CarPlay",
-  "summary": "纯软件离线 MFi 零盒子 Apple CarPlay：支持手套箱 USB 数据线直连（免盒子/免热点）、原生车机音响直出与左滚轮调音量、P/D 挡分辨率自动零黑边满铺、内置 /dev/vhci 免驱 USB 蓝牙棒无线 CarPlay 与局域网桥接，60fps WebCodecs 硬解防 D 挡卡顿。",
+  "summary": "纯软件离线 MFi 零盒子 Apple CarPlay：支持手套箱 USB 数据线直连（免盒子/免热点）、原生车机音响直出与左滚轮调音量、固定 1920×1080 60fps WebCodecs 硬解防 D 挡卡顿、内置 /dev/vhci 免驱 USB 蓝牙棒无线 CarPlay 与局域网桥接。",
   "category": "tools",
   "type": "webapp",
   "surfaces": [
@@ -17,7 +17,7 @@
     "subtitle_off": "CarPlay 后台引擎已暂停（0 占用）",
     "default_enabled": true
   },
-  "version": "1.0.4",
+  "version": "1.0.5",
   "glyph": "CP",
   "color": "linear-gradient(135deg,#10b981,#059669)",
   "permission_level": "L4",
@@ -36,7 +36,7 @@
     "allowed_domains": [],
     "cgroup_memory_mb": 512
   },
-  "changelog": "v1.0.4 实车深度优化音频、D 挡画面与无线方案：① 修复有线 CarPlay 声音从手机出且方向盘左滚轮无法调音量的问题：默认启用 CarPlay 原生车机音响通道（WebSocket 0x03 音频流 + WebCodecs AAC-LC/Opus + LPCM WebAudio 实时解码直出车机音响，支持媒体/导航双通道混音），同时设置 appAudioBehavior=1 与 allowBackgroundAudioWhenDismissed=true 避免打开窗口时暂停原车蓝牙，并移除左滚轮拦截，恢复原厂方向盘左滚轮精准调节音量；② 修复挂 D 挡后画面变小、上下黑边大的问题：接入 ResizeObserver 自动监听车机 P 挡全屏与 D 挡右侧地图区切换，比例变化超过 12% 时自动向 iPhone 重协商 CarPlay 原生分辨率（零黑边铺满整个右侧区域），并新增 3 种画面比例策略（自动满铺 / 锁定行车右侧比例免重连 / 锁定 16:9）；③ 无线 CarPlay 内置纯 Rust 用户态 USB->/dev/vhci 蓝牙 HCI 桥接，插入 ¥15 免驱 USB 蓝牙棒（如 CSR8510）即可自动拉起隔离 BlueZ 完成 iOS 蓝牙 RFCOMM 无线引导，并在界面如实说明 iOS 无线协议限制。",
+  "changelog": "v1.0.5 稳定性与实车兼容性专项修复：① 彻底移除 D 挡画面自适应重连逻辑，锁定标准 1920×1080 16:9 分辨率（解决换挡或缩放触发重建会话及 1920×1200 超出 H.264 宏块规范问题）；② 深度修复无线 Bonjour mDNS 端口 5353 Address in use (os error 98) 冲突：自动探测车机 Chromium 占用 5353 端口的 UID 并通过线程级 setresuid 共享绑定 SO_REUSEPORT，同时在纯有线未配对模式下避免无谓拉起无线广播；③ 修复有线 USB 热插拔/USB3→USB2 回退导致的 USB device is no longer attached 误报错（新增 2.5 秒自动重捕获并将重试间隔由 5 秒缩短至 1 秒），移除状态轮询对非蓝牙 USB 设备的 usbfs 打开操作，并将内置 Quectel LTE 模块 (2c7c:*) 正确识别为内置设备；④ 全面适配 2025/2026 固件手套箱 U 盘挂载路径 /mnt/usb 与 /mnt/media，本地选择与一键扫描 U 盘优先直达 /mnt/usb。",
   "compatibility": {
     "platforms": [
       "infoz"

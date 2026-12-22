@@ -799,20 +799,26 @@ case "$CMD" in
         ;;
     import-usb-keys)
         imported=0
-        while IFS= read -r kf; do
-            [ -f "$kf" ] || continue
-            while IFS= read -r kline || [ -n "$kline" ]; do
-                kline="$(printf '%s' "$kline" | tr -d '\r' | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
-                if [[ "$kline" =~ ^(ssh-ed25519|ssh-rsa|ecdsa-sha2-nistp[0-9]+)[[:space:]]+[A-Za-z0-9+/=]{20,} ]]; then
-                    if ! grep -Fxq "$kline" "$KEYS_FILE" 2>/dev/null; then
-                        printf '%s\n' "$kline" >> "$KEYS_FILE"
-                        imported=$((imported + 1))
+        usb_roots=()
+        for ur in /mnt/usb /mnt/media /mnt/lightshow /media /run/media; do
+            [ -d "$ur" ] && usb_roots+=("$ur")
+        done
+        if [ "${#usb_roots[@]}" -gt 0 ]; then
+            while IFS= read -r kf; do
+                [ -f "$kf" ] || continue
+                while IFS= read -r kline || [ -n "$kline" ]; do
+                    kline="$(printf '%s' "$kline" | tr -d '\r' | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
+                    if [[ "$kline" =~ ^(ssh-ed25519|ssh-rsa|ecdsa-sha2-nistp[0-9]+)[[:space:]]+[A-Za-z0-9+/=]{20,} ]]; then
+                        if ! grep -Fxq "$kline" "$KEYS_FILE" 2>/dev/null; then
+                            printf '%s\n' "$kline" >> "$KEYS_FILE"
+                            imported=$((imported + 1))
+                        fi
                     fi
-                fi
-            done < "$kf"
-        done < <(find /media -maxdepth 3 -type f \( -name 'authorized_keys' -o -name '*.pub' \) 2>/dev/null || true)
+                done < "$kf"
+            done < <(find "${usb_roots[@]}" -maxdepth 3 \( -name TeslaCam -o -name SavedClips -o -name SentryClips -o -name RecentClips -o -name dashcam-ecryptfs \) -prune -o -type f \( -name 'authorized_keys' -o -name '*.pub' \) -print 2>/dev/null || true)
+        fi
         chmod 600 "$KEYS_FILE" 2>/dev/null || true
-        emit_full_status "$(if [ "$imported" -gt 0 ]; then echo "已从 U 盘成功导入 ${imported} 把 SSH 公钥"; else echo "未在 /media 外接 U 盘中发现新的 *.pub 或 authorized_keys 公钥"; fi)"
+        emit_full_status "$(if [ "$imported" -gt 0 ]; then echo "已从 U 盘成功导入 ${imported} 把 SSH 公钥"; else echo "未在手套箱 U 盘 (/mnt/usb 或 /media) 中发现新的 *.pub 或 authorized_keys 公钥"; fi)"
         ;;
     add-key-b64)
         kline="$(printf '%s' "$ARG" | openssl base64 -d -A 2>/dev/null | tr -d '\r\n' | sed 's/^[[:space:]]*//;s/[[:space:]]*$//' || true)"
@@ -976,13 +982,14 @@ case "$CMD" in
         if [ "$ok_shot" -eq 1 ]; then
             kb="$(( ($(wc -c < "$local_dst" 2>/dev/null || echo 0) + 1023) / 1024 ))"
             usb_saved=""
-            for ud in /media/*; do
-                if [ -d "$ud" ] && [ -w "$ud" ]; then
-                    mkdir -p "$ud/PlaidBox_Screenshots" 2>/dev/null || true
-                    if cp -f "$local_dst" "$ud/PlaidBox_Screenshots/$fn" 2>/dev/null; then
-                        usb_saved="$ud/PlaidBox_Screenshots/$fn"
-                        break
-                    fi
+            for ud in /mnt/usb /mnt/media/* /mnt/lightshow /media/* /media; do
+                [ -d "$ud" ] && [ -w "$ud" ] || continue
+                fst="$(df -PT "$ud" 2>/dev/null | awk 'NR==2{print $2}' || true)"
+                [ "$fst" = "tmpfs" ] && continue
+                mkdir -p "$ud/PlaidBox_Screenshots" 2>/dev/null || true
+                if cp -f "$local_dst" "$ud/PlaidBox_Screenshots/$fn" 2>/dev/null; then
+                    usb_saved="$ud/PlaidBox_Screenshots/$fn"
+                    break
                 fi
             done
             if [ -n "$usb_saved" ]; then

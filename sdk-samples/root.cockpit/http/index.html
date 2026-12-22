@@ -448,11 +448,11 @@ const B = window.TeslaAppStoreBridge || null;
 const DEFAULT_SNIPPETS = [
   { label: '查零补丁挂载', cmd: 'mount | grep appstore' },
   { label: '查网络与 ZeroTier', cmd: 'ip -4 addr show' },
-  { label: '查磁盘剩余空间', cmd: 'df -h / /opt/games/usr /opt/games/var /media' },
+  { label: '查磁盘剩余空间', cmd: 'df -h / /opt/games/usr /opt/games/var /mnt/usb /media 2>/dev/null || df -h / /opt/games/usr /opt/games/var' },
   { label: '商店守护日志', cmd: 'tail -n 40 /var/log/appstore-daemon.log' },
   { label: '实时追踪顶栏日志', cmd: 'tail -f /var/log/appstore-statusbar.log' },
   { label: '查活跃相关进程', cmd: 'ps | grep -E "appstore|statusbar|cockpit|zerotier"' },
-  { label: '导出全部日志到U盘', cmd: 'tar -czf /media/plaidbox-logs.tar.gz /var/log/appstore-*.log && sync && ls -lh /media/plaidbox-logs.tar.gz' },
+  { label: '导出全部日志到U盘', cmd: 'U=/mnt/usb; [ -d "$U" ] || U=/media; tar -czf "$U/plaidbox-logs.tar.gz" /var/log/appstore-*.log && sync && ls -lh "$U/plaidbox-logs.tar.gz"' },
   { label: '测宿主机连通性', cmd: 'ping -c 3 192.168.90.2' }
 ];
 
@@ -676,7 +676,7 @@ async function refreshMounts() {
 function renderBookmarks() {
   const icons = { media: 'usb', usr: 'pkg', var: 'data', log: 'log', run: 'bolt', root: 'lock' };
   const list = state.mounts.length ? state.mounts : [
-    { id: 'media', label: 'U 盘与外设', path: '/media', rw: false, free_bytes: 0 },
+    { id: 'media', label: 'U 盘与外设', path: '/mnt/usb', rw: false, free_bytes: 0 },
     { id: 'usr', label: '商店与应用', path: '/opt/games/usr/appstore', rw: true, free_bytes: 0 },
     { id: 'var', label: '应用数据区', path: '/opt/games/var', rw: true, free_bytes: 0 },
     { id: 'log', label: '系统运行日志', path: '/var/log', rw: true, free_bytes: 0 },

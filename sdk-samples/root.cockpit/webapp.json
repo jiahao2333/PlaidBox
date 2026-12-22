@@ -1,7 +1,7 @@
 {
     "root.cockpit": {
         "title": "Root Cockpit",
-        "url": "http://127.0.0.1:49508/",
+        "url": "http://127.0.0.1:49508/?v=2.0.7",
         "platforms": [
             "ice",
             "infoz",

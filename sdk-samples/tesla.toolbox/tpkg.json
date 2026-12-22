@@ -17,7 +17,7 @@
     "subtitle_off": "车主 SSH 服务已停止",
     "default_enabled": true
   },
-  "version": "1.0.2",
+  "version": "1.0.3",
   "min_store_version": "2.8.0",
   "glyph": "TB",
   "color": "linear-gradient(135deg,#e11d48,#2563eb)",
@@ -58,5 +58,5 @@
       "portrait"
     ]
   },
-  "changelog": "v1.0.2 全面适配 2026.26+ 固件：双签名自动探测 D-Bus 原厂弹窗 (sss/popup 与 ss 兼容) 并支持 2025/2026+ 多端口 WebApp 自动适配。"
+  "changelog": "v1.0.3 全面适配 2025/2026 固件手套箱 U 盘挂载路径 /mnt/usb（兼容 /mnt/media、/mnt/lightshow 与 /media）：SSH 公钥一键 U 盘导入自动跳过哨兵视频目录秒速扫描，1920×1200 无损截屏自动存入 /mnt/usb/PlaidBox_Screenshots/。"
 }

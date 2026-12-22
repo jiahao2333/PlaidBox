@@ -173,35 +173,62 @@ pub fn probe_tesla_wireless() -> TeslaWirelessProbe {
     }
 }
 
+fn read_usb_sys_attr(dir: &Path, name: &str) -> String {
+    fs::read_to_string(dir.join(name))
+        .map(|s| s.trim().to_ascii_lowercase())
+        .unwrap_or_default()
+}
+
 fn detect_usb_bt_dongles() -> Vec<String> {
-    let Ok(host) = cars_platform::usb_host() else {
-        return Vec::new();
-    };
-    let Ok(devs) = host.devices() else {
+    let Ok(rd) = fs::read_dir("/sys/bus/usb/devices") else {
         return Vec::new();
     };
     let mut out = Vec::new();
-    for d in devs {
-        if d.vendor_id == 0x05ac || (d.vendor_id == 0x064b && d.product_id == 0x0007) {
+    for entry in rd.flatten() {
+        let fname = entry.file_name().to_string_lossy().to_string();
+        if !fname.as_bytes().first().is_some_and(|b| b.is_ascii_digit()) || fname.contains(':') {
             continue;
         }
-        let mut is_bt = d.device_class == 0xe0;
+        let p = entry.path();
+        let vid = read_usb_sys_attr(&p, "idVendor");
+        let pid = read_usb_sys_attr(&p, "idProduct");
+        if vid.is_empty() || pid.is_empty() {
+            continue;
+        }
+        if vid == "05ac" || (vid == "064b" && pid == "0007") || vid == "2c7c" || vid == "1d6b" {
+            continue;
+        }
+        let dev_cls = read_usb_sys_attr(&p, "bDeviceClass");
+        let mut is_bt = dev_cls == "e0";
         if !is_bt {
-            if let Ok(h) = host.open(&d) {
-                if let Ok(cfgs) = h.configurations() {
-                    is_bt = cfgs.iter().any(|c| {
-                        c.interfaces
-                            .iter()
-                            .any(|i| i.class == 0xe0 && i.subclass == 0x01 && i.protocol == 0x01)
-                    });
+            if let Ok(sub) = fs::read_dir(&p) {
+                for se in sub.flatten() {
+                    let sname = se.file_name().to_string_lossy().to_string();
+                    if sname.starts_with(&fname) && sname.contains(':') {
+                        let sp = se.path();
+                        if read_usb_sys_attr(&sp, "bInterfaceClass") == "e0"
+                            && read_usb_sys_attr(&sp, "bInterfaceSubClass") == "01"
+                            && read_usb_sys_attr(&sp, "bInterfaceProtocol") == "01"
+                        {
+                            is_bt = true;
+                            break;
+                        }
+                    }
                 }
-                h.close();
             }
         }
         if is_bt {
-            out.push(format!("{:04x}:{:04x} ({})", d.vendor_id, d.product_id, d.key));
+            let busnum = read_usb_sys_attr(&p, "busnum");
+            let devnum = read_usb_sys_attr(&p, "devnum");
+            let key = if !busnum.is_empty() && !devnum.is_empty() {
+                format!("{busnum}:{devnum}")
+            } else {
+                fname
+            };
+            out.push(format!("{vid}:{pid} ({key})"));
         }
     }
+    out.sort();
     out
 }
 
@@ -219,7 +246,12 @@ pub fn ensure_usb_vhci_bridge() -> Result<String, String> {
 
     let mut chosen = None;
     for d in devs {
-        if d.vendor_id == 0x05ac || (d.vendor_id == 0x064b && d.product_id == 0x0007) {
+        if d.vendor_id == 0x05ac
+            || (d.vendor_id == 0x064b && d.product_id == 0x0007)
+            || d.vendor_id == 0x2c7c
+            || d.vendor_id == 0x1d6b
+            || d.device_class == 0x09
+        {
             continue;
         }
         let Ok(h) = host.open(&d) else { continue };

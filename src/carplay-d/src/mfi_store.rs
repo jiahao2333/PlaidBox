@@ -272,18 +272,29 @@ impl MfiStore {
         Ok(self.status())
     }
 
-    /// Scans `/media/*` (up to depth 3) for `identity.pk8` + `certificate.p7b` and imports the first valid pair.
+    /// Scans mounted Tesla USB paths (`/mnt/usb`, `/mnt/media`, `/media`, `/run/media`, plus `/proc/mounts` USB mounts)
+    /// up to depth 3 for `identity.pk8` + `certificate.p7b` and imports the first valid pair.
     pub fn scan_usb_and_import(&self) -> Result<(String, MfiStatus), String> {
-        let roots = ["/media", "/mnt", "/run/media"];
-        let mut candidates: Vec<(PathBuf, PathBuf)> = Vec::new();
-        for root in roots {
-            let p = Path::new(root);
-            if p.is_dir() {
-                collect_mfi_dirs(p, 0, 3, &mut candidates);
+        let usb_mounts = discover_usb_mounts();
+        let mut scan_roots: Vec<PathBuf> = usb_mounts.iter().map(|(_, p)| p.clone()).collect();
+        for extra in ["/mnt/usb", "/mnt/media", "/mnt/lightshow", "/media", "/run/media", "/mnt"] {
+            let pb = PathBuf::from(extra);
+            if pb.is_dir() && !scan_roots.iter().any(|x| x == &pb) {
+                scan_roots.push(pb);
             }
         }
+        let mut candidates: Vec<(PathBuf, PathBuf)> = Vec::new();
+        for p in &scan_roots {
+            collect_mfi_dirs(p, 0, 3, &mut candidates);
+        }
         if candidates.is_empty() {
-            return Err("未在 U 盘 (/media/*) 找到 identity.pk8 与 certificate.p7b（请放到 U 盘根目录或 offline-mfi/ 文件夹）".to_owned());
+            if let Some((_, first_usb)) = usb_mounts.first() {
+                return Err(format!(
+                    "未在手套箱 U 盘 ({}) 找到 identity.pk8 与 certificate.p7b（请放到 U 盘根目录或 offline-mfi/ 文件夹）",
+                    first_usb.display()
+                ));
+            }
+            return Err("未检测到已挂载的手套箱 U 盘 (/mnt/usb 或 /media)，请确认 U 盘已插入或改用「手机扫码上传」".to_owned());
         }
         let mut last_err = String::new();
         for (k, c) in candidates {
@@ -376,22 +387,40 @@ impl MfiStore {
     }
 
     pub fn list_local_fs(raw_path: Option<&str>) -> Result<serde_json::Value, String> {
-        let quick_defs: [(&str, &str); 5] = [
-            ("U盘 (/media)", "/media"),
-            ("挂载盘 (/mnt)", "/mnt"),
+        let mut quick_roots = Vec::new();
+        let mut seen_canon: Vec<PathBuf> = Vec::new();
+        let mut default_dir: Option<PathBuf> = None;
+
+        for (label, pb) in discover_usb_mounts() {
+            if let Ok(c) = fs::canonicalize(&pb) {
+                if !seen_canon.contains(&c) {
+                    if default_dir.is_none() {
+                        default_dir = Some(c.clone());
+                    }
+                    seen_canon.push(c);
+                    quick_roots.push(serde_json::json!({ "label": label, "path": pb.display().to_string() }));
+                }
+            }
+        }
+
+        let static_defs: [(&str, &str); 4] = [
+            ("挂载目录 (/mnt)", "/mnt"),
             ("持久化区 (/opt/games/usr)", "/opt/games/usr"),
             ("应用数据 (/opt/games/var)", "/opt/games/var"),
             ("临时目录 (/tmp)", "/tmp"),
         ];
-        let mut quick_roots = Vec::new();
-        let mut default_dir: Option<PathBuf> = None;
-        for (label, p) in quick_defs {
+        for (label, p) in static_defs {
             let pb = PathBuf::from(p);
             if pb.is_dir() {
-                if default_dir.is_none() {
-                    default_dir = Some(pb.clone());
+                if let Ok(c) = fs::canonicalize(&pb) {
+                    if !seen_canon.contains(&c) {
+                        if default_dir.is_none() {
+                            default_dir = Some(c.clone());
+                        }
+                        seen_canon.push(c);
+                        quick_roots.push(serde_json::json!({ "label": label, "path": p }));
+                    }
                 }
-                quick_roots.push(serde_json::json!({ "label": label, "path": p }));
             }
         }
         let target = match raw_path.map(str::trim).filter(|s| !s.is_empty()) {
@@ -501,6 +530,61 @@ impl MfiStore {
     }
 }
 
+fn discover_usb_mounts() -> Vec<(String, PathBuf)> {
+    let mut out: Vec<(String, PathBuf)> = Vec::new();
+    let mut seen: Vec<PathBuf> = Vec::new();
+    let mut push_unique = |label: String, pb: PathBuf| {
+        if !pb.is_dir() {
+            return;
+        }
+        let Ok(c) = fs::canonicalize(&pb) else { return };
+        if seen.contains(&c) {
+            return;
+        }
+        seen.push(c);
+        out.push((label, pb));
+    };
+
+    if let Ok(mounts) = fs::read_to_string("/proc/mounts") {
+        for line in mounts.lines() {
+            let mut cols = line.split_whitespace();
+            let (Some(dev), Some(mp), Some(fstype)) = (cols.next(), cols.next(), cols.next()) else {
+                continue;
+            };
+            let is_usb_mp = mp.starts_with("/mnt/") || mp.starts_with("/media/") || mp.starts_with("/run/media/");
+            if !is_usb_mp || mp.contains("dashcam-ecryptfs") {
+                continue;
+            }
+            let is_usb_dev = dev.starts_with("/dev/sd")
+                || fstype.eq_ignore_ascii_case("exfat")
+                || fstype.eq_ignore_ascii_case("vfat")
+                || fstype.eq_ignore_ascii_case("ntfs")
+                || fstype.eq_ignore_ascii_case("ntfs3");
+            if is_usb_dev {
+                let label = if mp == "/mnt/usb" {
+                    "手套箱 U 盘 (/mnt/usb)".to_owned()
+                } else if mp.starts_with("/mnt/media") {
+                    format!("媒体 U 盘 ({mp})")
+                } else {
+                    format!("U 盘 ({mp})")
+                };
+                push_unique(label, PathBuf::from(mp));
+            }
+        }
+    }
+
+    for (label, p) in [
+        ("手套箱 U 盘 (/mnt/usb)", "/mnt/usb"),
+        ("媒体 U 盘 (/mnt/media)", "/mnt/media"),
+        ("灯光秀 U 盘 (/mnt/lightshow)", "/mnt/lightshow"),
+        ("U 盘 (/media)", "/media"),
+        ("外设 (/run/media)", "/run/media"),
+    ] {
+        push_unique(label.to_owned(), PathBuf::from(p));
+    }
+    out
+}
+
 fn is_allowed_local_path(p: &Path) -> bool {
     const ROOTS: [&str; 6] = ["/media", "/mnt", "/run/media", "/opt/games", "/tmp", "/home"];
     ROOTS.iter().any(|r| p.starts_with(Path::new(r)))
@@ -539,7 +623,14 @@ fn collect_mfi_dirs(dir: &Path, depth: usize, max_depth: usize, out: &mut Vec<(P
         let p = entry.path();
         if p.is_dir() {
             if let Some(name) = p.file_name().and_then(|s| s.to_str()) {
-                if name.starts_with('.') || name == "TeslaCam" || name == "SavedClips" || name == "SentryClips" {
+                if name.starts_with('.')
+                    || name == "TeslaCam"
+                    || name == "SavedClips"
+                    || name == "SentryClips"
+                    || name == "RecentClips"
+                    || name == "TeslaTrackMode"
+                    || name == "dashcam-ecryptfs"
+                {
                     continue;
                 }
             }

@@ -356,7 +356,7 @@
         <button class="btn sm" data-mode="lan_relay" onclick="setMode('lan_relay')">局域网桥接</button>
       </div>
       <div class="hint" id="conn-guide">
-        • <b>有线零盒子（推荐 · 60fps 零黑边 + 车机音响）</b>：请将支持数据传输的 USB-A 数据线插入<b>副驾手套箱 USB-A 口</b>（中控扶手箱与后排 Type-C 均为纯充电口），解锁 iPhone 点「信任此电脑」即可直出车机音响，方向盘左滚轮正常调节音量；挂 D 挡时自动按右侧屏幕比例重协商，零黑边满铺。<br>
+        • <b>有线零盒子（推荐 · 1080p 60fps + 车机音响）</b>：请将支持数据传输的 USB-A 数据线插入<b>副驾手套箱 USB-A 口</b>（中控扶手箱与后排 Type-C 均为纯充电口），解锁 iPhone 点「信任此电脑」即可直出车机音响，方向盘左滚轮正常调节音量；U 盘证书扫描与本地选择已自动优先适配 <code>/mnt/usb</code> 与 <code>/media</code>。<br>
         • <b>无线 CarPlay 说明（iOS 协议限制）</b>：苹果 iOS 要求无线 CarPlay <b>必须通过蓝牙 Classic RFCOMM (iAP2)</b> 由车机下发 Wi-Fi 凭据才会开启同网连接，有线 USB 会话与纯 Wi-Fi 广播都不会触发 iOS 自动同网回连。车机原厂蓝牙被 Tesla 闭源守护进程独占，但本机内核已内置 <code>/dev/vhci</code>——只需在手套箱分线器插一个 <b>¥15 免驱 USB 蓝牙棒（推荐 CSR8510 0a12:0001）</b>，引擎即自动桥接启动独立 BlueZ 无线引导。
       </div>
       <div class="hint" id="hw-probe-line" style="color:#a7f3d0"></div>
@@ -388,13 +388,7 @@
       <button class="btn sm" onclick="closeDrawer()">收起</button>
     </div>
 
-    <div class="sec-title">画面比例与图标密度（P/D 挡自适应）</div>
-    <div class="row">
-      <button class="btn sm layout-opt" data-layout="auto_gear" onclick="pickLayout('auto_gear')">随 P/D 挡自动零黑边满铺</button>
-      <button class="btn sm layout-opt" data-layout="drive_pane" onclick="pickLayout('drive_pane')">锁定行车右侧比例 (换挡免重连)</button>
-      <button class="btn sm layout-opt" data-layout="park_16_9" onclick="pickLayout('park_16_9')">锁定 16:9 宽屏</button>
-    </div>
-    <div class="hint" style="font-size:12px">Model 3/Y 无独立仪表盘，行车 (D 挡) 时车机系统强制保留左侧车速区，CarPlay 在右侧大地图区运行；选「自动零黑边满铺」可在换挡后自动重协商满屏，选「锁定行车右侧比例」可换挡不闪断。</div>
+    <div class="sec-title">画面与图标密度（DPI）</div>
     <div class="row">
       <button class="btn sm dpi-opt" data-mm="175" onclick="pickDpi(175)">4×3 大图标 (175mm)</button>
       <button class="btn sm dpi-opt" data-mm="240" onclick="pickDpi(240)">5×4 标准 (240mm)</button>
@@ -467,7 +461,6 @@
   const selftestBanner = document.getElementById('selftest-banner');
 
   const audioUnlockPill = document.getElementById('audio-unlock-pill');
-  const stageEl = document.getElementById('stage');
 
   let ws = null;
   let decoder = null;
@@ -700,52 +693,6 @@
     }
   }
 
-  // ---- Dynamic P/D Gear Aspect-Ratio Auto-Fit (ResizeObserver -> renegotiate) ----
-  let lastReportedVpW = 0;
-  let lastReportedVpH = 0;
-  let vpResizeTimer = null;
-
-  function computeStageDims() {
-    const rect = (stageEl || canvas).getBoundingClientRect();
-    const dpr = Math.min(window.devicePixelRatio || 1, 2);
-    const w = Math.max(800, Math.round(rect.width * dpr) & ~1);
-    const h = Math.max(480, Math.round(rect.height * dpr) & ~1);
-    return { w, h };
-  }
-
-  function sendViewportUpdate(renegotiate) {
-    const { w, h } = computeStageDims();
-    lastReportedVpW = w;
-    lastReportedVpH = h;
-    sendWsJson({ type: 'viewport', width: w, height: h, renegotiate: !!renegotiate });
-  }
-
-  function onStageResized() {
-    clearTimeout(vpResizeTimer);
-    vpResizeTimer = setTimeout(() => {
-      if (!ws || ws.readyState !== WebSocket.OPEN) return;
-      const { w, h } = computeStageDims();
-      if (w < 400 || h < 300) return;
-      if (lastReportedVpW === 0 || lastReportedVpH === 0) {
-        sendViewportUpdate(false);
-        return;
-      }
-      const prevRatio = lastReportedVpW / lastReportedVpH;
-      const nextRatio = w / h;
-      const ratioDiff = Math.abs(nextRatio - prevRatio) / Math.max(0.01, prevRatio);
-      const layoutMode = (lastStatus && lastStatus.prefs && lastStatus.prefs.layout_mode) || 'auto_gear';
-      const shouldRenegotiate = layoutMode === 'auto_gear' && hasLiveVideo && ratioDiff > 0.12;
-      if (shouldRenegotiate || Math.abs(w - lastReportedVpW) >= 24 || Math.abs(h - lastReportedVpH) >= 24) {
-        sendViewportUpdate(shouldRenegotiate);
-      }
-    }, 750);
-  }
-
-  if (typeof ResizeObserver !== 'undefined' && stageEl) {
-    new ResizeObserver(onStageResized).observe(stageEl);
-  }
-  window.addEventListener('resize', onStageResized);
-
   // Expose diagnostic telemetry for automated QEMU verification
   window.__PLAIDBOX_CARPLAY_DEBUG__ = () => ({
     wsOpen: !!(ws && ws.readyState === 1),
@@ -908,7 +855,6 @@
     ws.binaryType = 'arraybuffer';
     ws.onopen = () => {
       updatePill('引擎已连接 (:49530)', 'blue');
-      sendViewportUpdate(false);
       syncNightMode();
     };
     ws.onmessage = (ev) => {
@@ -1128,7 +1074,7 @@
     });
   }
 
-  const UI_VERSION = '1.0.4';
+  const UI_VERSION = '1.0.5';
 
   async function pollStatus() {
     try {
@@ -1210,7 +1156,7 @@
         (st.usb_bus_devices || []).forEach((d) => {
           const sp = document.createElement('span');
           sp.className = 'badge' + (d.is_apple ? ' ok' : (d.is_internal ? '' : ' blue'));
-          sp.textContent = (d.is_apple ? '📱 ' : (d.is_internal ? '🔧内置 ' : (d.is_storage ? '💾U盘 ' : '🔌外设 '))) +
+          sp.textContent = (d.is_apple ? '📱 ' : (d.is_internal ? '🔧内置 ' : (d.is_hub ? '🔀集线器 ' : (d.is_storage ? '💾U盘 ' : '🔌外设 ')))) +
             d.vid_pid + ' ' + d.product + ' (' + d.speed + ')';
           devTags.appendChild(sp);
         });
@@ -1244,9 +1190,6 @@
 
   function refreshDrawerButtons() {
     if (!prefsDraft) return;
-    document.querySelectorAll('.layout-opt').forEach((b) => {
-      b.classList.toggle('active', b.dataset.layout === (prefsDraft.layout_mode || 'auto_gear'));
-    });
     document.querySelectorAll('.dpi-opt').forEach((b) => {
       b.classList.toggle('active', Number(b.dataset.mm) === Number(prefsDraft.width_mm));
     });
@@ -1285,7 +1228,6 @@
     document.getElementById('drawer-mask').classList.remove('open');
     scheduleDimUi();
   };
-  window.pickLayout = (lm) => { if (prefsDraft) { prefsDraft.layout_mode = lm; refreshDrawerButtons(); } };
   window.pickDpi = (mm) => { if (prefsDraft) { prefsDraft.width_mm = mm; refreshDrawerButtons(); } };
   window.pickFps = (f) => { if (prefsDraft) { prefsDraft.fps = f; refreshDrawerButtons(); } };
   window.toggleHevc = () => { if (prefsDraft) { prefsDraft.hevc = !prefsDraft.hevc; refreshDrawerButtons(); } };
@@ -1313,7 +1255,6 @@
     hevc: false,
     tesla_bt_audio_bypass: false,
     audio_migrated_v104: true,
-    layout_mode: 'auto_gear',
     statusbar_visible: true,
     wifi_ssid: '',
     wifi_passphrase: '',

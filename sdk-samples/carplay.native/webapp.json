@@ -1,7 +1,7 @@
 {
     "carplay.native": {
         "title": "CarPlay",
-        "url": "http://127.0.0.1:49508/?v=1.0.4",
+        "url": "http://127.0.0.1:49508/?v=1.0.5",
         "platforms": [
             "infoz",
             "ice",
