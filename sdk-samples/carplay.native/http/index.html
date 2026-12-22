@@ -229,6 +229,15 @@
     color: #fff; font-size: 13px; font-weight: 700; display: none; align-items: center; gap: 10px;
   }
   .selftest-banner.show { display: flex; }
+  #audio-unlock-pill {
+    position: fixed; top: 14px; left: 50%; transform: translateX(-50%); z-index: 42;
+    padding: 9px 18px; border-radius: 999px;
+    background: rgba(16, 185, 129, 0.92); border: 1px solid rgba(167, 243, 208, 0.8);
+    color: #fff; font-size: 14px; font-weight: 800;
+    box-shadow: 0 10px 28px rgba(0,0,0,0.45); cursor: pointer;
+    display: none; align-items: center; gap: 8px;
+  }
+  #audio-unlock-pill.show { display: flex; }
   .usb-diag-box {
     background: rgba(245,158,11,0.12); border: 1px solid rgba(245,158,11,0.42);
     border-radius: 12px; padding: 10px 12px; font-size: 12.5px; line-height: 1.5; color: #fde68a;
@@ -251,6 +260,8 @@
   <span>[自检模式] 真实 AirPlay ChaCha20 H.264 加密回路推流中</span>
   <button class="btn sm danger" onclick="stopSelfTest()">停止自检</button>
 </div>
+
+<div id="audio-unlock-pill" onclick="ensureAudioReady(true)">🔊 轻触屏幕任意处开启车机音响</div>
 
 <div id="stream-pill"><span class="dot" id="pill-dot"></span><span id="pill-text">连接本地引擎...</span></div>
 
@@ -337,7 +348,7 @@
         </div>
       </div>
 
-      <h3 style="margin-top:6px">② 连接方式（第一步有线 + 第二步无线）<span class="badge warn" id="airplay-pair-badge">待首次配对</span></h3>
+      <h3 style="margin-top:6px">② 连接方式（有线即插即用 + 无线蓝牙棒）<span class="badge warn" id="airplay-pair-badge">有线就绪</span></h3>
       <div class="row" id="mode-btns">
         <button class="btn sm" data-mode="auto" onclick="setMode('auto')">自动（有线 + 无线）</button>
         <button class="btn sm" data-mode="wired" onclick="setMode('wired')">仅 USB 有线直连</button>
@@ -345,8 +356,8 @@
         <button class="btn sm" data-mode="lan_relay" onclick="setMode('lan_relay')">局域网桥接</button>
       </div>
       <div class="hint" id="conn-guide">
-        • <b>有线零盒子（必插副驾手套箱）</b>：2022+ Model 3/Y 中控扶手箱与后排所有 Type-C 口均为<b>纯充电口（物理无数据线）</b>！请拔下<b>副驾手套箱</b>内的 U 盘（或用带独立供电的 USB 3.0 分线器），用支持数据传输的 USB-A 数据线插入<b>副驾手套箱 USB-A 口</b>，解锁 iPhone 点「信任此电脑」即刻 60fps 全屏。<br>
-        • <b>无线同网自动回连（已自动放行 wlan0 防火墙）</b>：苹果 iOS 规定首次配对仅扫描蓝牙或 USB（不扫描纯 Wi-Fi 新车机）。<b>先用副驾手套箱数据线成功连接一次</b>（上方变为「AirPlay 已配对」）后，车机连 iPhone 个人热点（勾选行驶中保持连接）即可通过 Bonjour 自动触发同网回连；或插入免驱串口蓝牙棒 / 使用局域网桥接。
+        • <b>有线零盒子（推荐 · 60fps 零黑边 + 车机音响）</b>：请将支持数据传输的 USB-A 数据线插入<b>副驾手套箱 USB-A 口</b>（中控扶手箱与后排 Type-C 均为纯充电口），解锁 iPhone 点「信任此电脑」即可直出车机音响，方向盘左滚轮正常调节音量；挂 D 挡时自动按右侧屏幕比例重协商，零黑边满铺。<br>
+        • <b>无线 CarPlay 说明（iOS 协议限制）</b>：苹果 iOS 要求无线 CarPlay <b>必须通过蓝牙 Classic RFCOMM (iAP2)</b> 由车机下发 Wi-Fi 凭据才会开启同网连接，有线 USB 会话与纯 Wi-Fi 广播都不会触发 iOS 自动同网回连。车机原厂蓝牙被 Tesla 闭源守护进程独占，但本机内核已内置 <code>/dev/vhci</code>——只需在手套箱分线器插一个 <b>¥15 免驱 USB 蓝牙棒（推荐 CSR8510 0a12:0001）</b>，引擎即自动桥接启动独立 BlueZ 无线引导。
       </div>
       <div class="hint" id="hw-probe-line" style="color:#a7f3d0"></div>
     </div>
@@ -377,7 +388,13 @@
       <button class="btn sm" onclick="closeDrawer()">收起</button>
     </div>
 
-    <div class="sec-title">画面与图标密度（DPI）</div>
+    <div class="sec-title">画面比例与图标密度（P/D 挡自适应）</div>
+    <div class="row">
+      <button class="btn sm layout-opt" data-layout="auto_gear" onclick="pickLayout('auto_gear')">随 P/D 挡自动零黑边满铺</button>
+      <button class="btn sm layout-opt" data-layout="drive_pane" onclick="pickLayout('drive_pane')">锁定行车右侧比例 (换挡免重连)</button>
+      <button class="btn sm layout-opt" data-layout="park_16_9" onclick="pickLayout('park_16_9')">锁定 16:9 宽屏</button>
+    </div>
+    <div class="hint" style="font-size:12px">Model 3/Y 无独立仪表盘，行车 (D 挡) 时车机系统强制保留左侧车速区，CarPlay 在右侧大地图区运行；选「自动零黑边满铺」可在换挡后自动重协商满屏，选「锁定行车右侧比例」可换挡不闪断。</div>
     <div class="row">
       <button class="btn sm dpi-opt" data-mm="175" onclick="pickDpi(175)">4×3 大图标 (175mm)</button>
       <button class="btn sm dpi-opt" data-mm="240" onclick="pickDpi(240)">5×4 标准 (240mm)</button>
@@ -393,7 +410,7 @@
     <div class="sec-title">大灯日夜联动 & 音频通道</div>
     <div class="row">
       <button class="btn sm" id="btn-night-mode" onclick="cycleNightPref()">日夜: 跟随原车大灯</button>
-      <button class="btn sm" id="btn-bt-bypass" onclick="toggleBtBypass()">原车蓝牙音频直通: 开</button>
+      <button class="btn sm" id="btn-bt-bypass" onclick="toggleBtBypass()">音频: 车机原生直出 (左滚轮调音量)</button>
       <button class="btn sm" id="btn-sb-vis" onclick="toggleStatusbar()">顶栏状态胶囊: 开</button>
     </div>
 
@@ -449,6 +466,9 @@
   const pillText = document.getElementById('pill-text');
   const selftestBanner = document.getElementById('selftest-banner');
 
+  const audioUnlockPill = document.getElementById('audio-unlock-pill');
+  const stageEl = document.getElementById('stage');
+
   let ws = null;
   let decoder = null;
   let currentCodecStr = 'avc1.64002a';
@@ -470,6 +490,262 @@
   let prefsDraft = null;
   let lastNightSent = null;
 
+  // ---- CarPlay Native Car-Speaker WebAudio + WebCodecs Audio Pipeline (WS tag 0x03) ----
+  let audioCtx = null;
+  let audioPacketsRx = 0;
+  let audioNextTime = [0, 0]; // [0]=media, [1]=voice/alert
+  const audioDecoders = new Map(); // streamKind -> { key, dec, tsUs }
+  const AAC_RATES = [96000, 88200, 64000, 48000, 44100, 32000, 24000, 22050, 16000, 12000, 11025, 8000, 7350];
+
+  function updateAudioUnlockPill() {
+    if (!audioUnlockPill) return;
+    const needTap = audioPacketsRx > 0 && (!audioCtx || audioCtx.state !== 'running');
+    audioUnlockPill.classList.toggle('show', needTap);
+  }
+
+  window.ensureAudioReady = (fromGesture) => {
+    try {
+      const AC = window.AudioContext || window.webkitAudioContext;
+      if (!AC) return null;
+      if (!audioCtx) {
+        audioCtx = new AC({ latencyHint: 'interactive' });
+        audioCtx.onstatechange = () => updateAudioUnlockPill();
+      }
+      if (audioCtx.state === 'suspended') {
+        audioCtx.resume().then(() => updateAudioUnlockPill()).catch(() => updateAudioUnlockPill());
+      }
+      if (fromGesture && audioCtx.state === 'running') {
+        updateAudioUnlockPill();
+      }
+    } catch (_) {}
+    return audioCtx;
+  };
+
+  ['pointerdown', 'touchstart', 'click'].forEach((evName) => {
+    window.addEventListener(evName, () => window.ensureAudioReady(true), { passive: true, capture: true });
+  });
+
+  function schedulePcmChannels(channelArrays, sampleRate, streamKind) {
+    const ctxAudio = window.ensureAudioReady(false);
+    if (!ctxAudio || ctxAudio.state !== 'running') {
+      updateAudioUnlockPill();
+      return;
+    }
+    const chCount = channelArrays.length;
+    const frames = chCount > 0 ? channelArrays[0].length : 0;
+    if (frames === 0) return;
+    const abuf = ctxAudio.createBuffer(chCount, frames, sampleRate);
+    for (let c = 0; c < chCount; c++) {
+      abuf.copyToChannel(channelArrays[c], c);
+    }
+    const src = ctxAudio.createBufferSource();
+    src.buffer = abuf;
+    src.connect(ctxAudio.destination);
+    const k = streamKind === 1 ? 1 : 0;
+    const now = ctxAudio.currentTime;
+    let startAt = audioNextTime[k];
+    if (startAt < now + 0.004 || startAt > now + 0.45) {
+      startAt = now + 0.035;
+    }
+    src.start(startAt);
+    audioNextTime[k] = startAt + abuf.duration;
+  }
+
+  function outputDecodedAudioData(audioData, streamKind) {
+    try {
+      const frames = audioData.numberOfFrames;
+      const chCount = Math.max(1, Math.min(2, audioData.numberOfChannels || 2));
+      const sr = audioData.sampleRate || 48000;
+      if (frames <= 0) return;
+      const chs = [];
+      let copied = false;
+      try {
+        for (let c = 0; c < chCount; c++) {
+          const out = new Float32Array(frames);
+          audioData.copyTo(out, { planeIndex: c, format: 'f32-planar' });
+          chs.push(out);
+        }
+        copied = true;
+      } catch (_) {
+        chs.length = 0;
+      }
+      if (!copied) {
+        const fmt = audioData.format || 'f32';
+        if (fmt === 'f32-planar') {
+          for (let c = 0; c < chCount; c++) {
+            const out = new Float32Array(frames);
+            audioData.copyTo(out, { planeIndex: c });
+            chs.push(out);
+          }
+        } else if (fmt === 's16-planar') {
+          for (let c = 0; c < chCount; c++) {
+            const tmp = new Int16Array(frames);
+            audioData.copyTo(tmp, { planeIndex: c });
+            const out = new Float32Array(frames);
+            for (let i = 0; i < frames; i++) out[i] = tmp[i] / 32768;
+            chs.push(out);
+          }
+        } else if (fmt === 's16') {
+          const tmp = new Int16Array(frames * chCount);
+          audioData.copyTo(tmp, { planeIndex: 0 });
+          for (let c = 0; c < chCount; c++) {
+            const out = new Float32Array(frames);
+            for (let i = 0; i < frames; i++) out[i] = tmp[i * chCount + c] / 32768;
+            chs.push(out);
+          }
+        } else {
+          const tmp = new Float32Array(frames * chCount);
+          audioData.copyTo(tmp, { planeIndex: 0 });
+          for (let c = 0; c < chCount; c++) {
+            const out = new Float32Array(frames);
+            for (let i = 0; i < frames; i++) out[i] = tmp[i * chCount + c];
+            chs.push(out);
+          }
+        }
+      }
+      schedulePcmChannels(chs, sr, streamKind);
+    } catch (e) {
+      console.warn('[carplay] AudioData schedule error:', e);
+    } finally {
+      try { audioData.close(); } catch (_) {}
+    }
+  }
+
+  function makeAacAsc(sampleRate, channels) {
+    let idx = AAC_RATES.indexOf(sampleRate);
+    if (idx < 0) idx = 3; // 48000Hz default
+    const ch = Math.max(1, Math.min(7, channels));
+    const val = ((2 << 11) | (idx << 7) | (ch << 3)) & 0xffff;
+    return new Uint8Array([(val >> 8) & 0xff, val & 0xff]);
+  }
+
+  function getOrCreateAudioDecoder(streamKind, codecId, sampleRate, channels) {
+    if (typeof AudioDecoder === 'undefined') return null;
+    const key = codecId + ':' + sampleRate + ':' + channels;
+    let slot = audioDecoders.get(streamKind);
+    if (slot && slot.key === key && slot.dec && slot.dec.state === 'configured') {
+      return slot;
+    }
+    if (slot && slot.dec) {
+      try { if (slot.dec.state !== 'closed') slot.dec.close(); } catch (_) {}
+    }
+    const dec = new AudioDecoder({
+      output(audioData) { outputDecodedAudioData(audioData, streamKind); },
+      error(err) {
+        console.warn('[carplay] AudioDecoder error:', err);
+        audioDecoders.delete(streamKind);
+      }
+    });
+    const cfg = codecId === 1
+      ? { codec: 'mp4a.40.2', sampleRate, numberOfChannels: channels, description: makeAacAsc(sampleRate, channels) }
+      : { codec: 'opus', sampleRate, numberOfChannels: channels };
+    dec.configure(cfg);
+    slot = { key, dec, tsUs: 0 };
+    audioDecoders.set(streamKind, slot);
+    return slot;
+  }
+
+  function feedAudioPacket(buf) {
+    if (buf.byteLength <= 8) return;
+    audioPacketsRx++;
+    const view = new DataView(buf);
+    const codecId = view.getUint8(1); // 0=Lpcm, 1=AacLc, 2=Opus
+    const channels = Math.max(1, Math.min(2, view.getUint8(2) || 2));
+    const streamKind = view.getUint8(3) === 1 ? 1 : 0;
+    const sampleRate = view.getUint32(4, false) || 48000;
+    const payload = new Uint8Array(buf, 8);
+    if (payload.byteLength === 0) return;
+
+    const ctxAudio = window.ensureAudioReady(false);
+    if (!ctxAudio || ctxAudio.state !== 'running') {
+      updateAudioUnlockPill();
+      return;
+    }
+
+    if (codecId === 0) {
+      // Big-endian signed 16-bit interleaved LPCM (CarPlay AirPlay RTP L16)
+      const frameBytes = channels * 2;
+      const frames = Math.floor(payload.byteLength / frameBytes);
+      if (frames <= 0) return;
+      const chs = [];
+      for (let c = 0; c < channels; c++) chs.push(new Float32Array(frames));
+      const pView = new DataView(buf, 8, frames * frameBytes);
+      for (let i = 0; i < frames; i++) {
+        for (let c = 0; c < channels; c++) {
+          chs[c][i] = pView.getInt16((i * channels + c) * 2, false) / 32768;
+        }
+      }
+      schedulePcmChannels(chs, sampleRate, streamKind);
+      return;
+    }
+
+    if (codecId === 2 && payload.byteLength < 4) {
+      // Skip Opus DTX filler packets
+      return;
+    }
+
+    try {
+      const slot = getOrCreateAudioDecoder(streamKind, codecId, sampleRate, channels);
+      if (!slot) return;
+      const chunkTs = slot.tsUs;
+      slot.tsUs += codecId === 1 ? Math.round((1024 * 1e6) / sampleRate) : 20000;
+      slot.dec.decode(new EncodedAudioChunk({
+        type: 'key',
+        timestamp: chunkTs,
+        data: payload,
+      }));
+    } catch (e) {
+      console.warn('[carplay] feedAudioPacket error:', e);
+      audioDecoders.delete(streamKind);
+    }
+  }
+
+  // ---- Dynamic P/D Gear Aspect-Ratio Auto-Fit (ResizeObserver -> renegotiate) ----
+  let lastReportedVpW = 0;
+  let lastReportedVpH = 0;
+  let vpResizeTimer = null;
+
+  function computeStageDims() {
+    const rect = (stageEl || canvas).getBoundingClientRect();
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    const w = Math.max(800, Math.round(rect.width * dpr) & ~1);
+    const h = Math.max(480, Math.round(rect.height * dpr) & ~1);
+    return { w, h };
+  }
+
+  function sendViewportUpdate(renegotiate) {
+    const { w, h } = computeStageDims();
+    lastReportedVpW = w;
+    lastReportedVpH = h;
+    sendWsJson({ type: 'viewport', width: w, height: h, renegotiate: !!renegotiate });
+  }
+
+  function onStageResized() {
+    clearTimeout(vpResizeTimer);
+    vpResizeTimer = setTimeout(() => {
+      if (!ws || ws.readyState !== WebSocket.OPEN) return;
+      const { w, h } = computeStageDims();
+      if (w < 400 || h < 300) return;
+      if (lastReportedVpW === 0 || lastReportedVpH === 0) {
+        sendViewportUpdate(false);
+        return;
+      }
+      const prevRatio = lastReportedVpW / lastReportedVpH;
+      const nextRatio = w / h;
+      const ratioDiff = Math.abs(nextRatio - prevRatio) / Math.max(0.01, prevRatio);
+      const layoutMode = (lastStatus && lastStatus.prefs && lastStatus.prefs.layout_mode) || 'auto_gear';
+      const shouldRenegotiate = layoutMode === 'auto_gear' && hasLiveVideo && ratioDiff > 0.12;
+      if (shouldRenegotiate || Math.abs(w - lastReportedVpW) >= 24 || Math.abs(h - lastReportedVpH) >= 24) {
+        sendViewportUpdate(shouldRenegotiate);
+      }
+    }, 750);
+  }
+
+  if (typeof ResizeObserver !== 'undefined' && stageEl) {
+    new ResizeObserver(onStageResized).observe(stageEl);
+  }
+  window.addEventListener('resize', onStageResized);
+
   // Expose diagnostic telemetry for automated QEMU verification
   window.__PLAIDBOX_CARPLAY_DEBUG__ = () => ({
     wsOpen: !!(ws && ws.readyState === 1),
@@ -480,6 +756,8 @@
     canvasHeight: canvas.height,
     hasLiveVideo,
     runtimeForceSoftware,
+    audioPacketsRx,
+    audioCtxState: audioCtx ? audioCtx.state : 'uninitialized',
     phase: lastStatus ? lastStatus.phase : 'INIT',
   });
 
@@ -630,11 +908,7 @@
     ws.binaryType = 'arraybuffer';
     ws.onopen = () => {
       updatePill('引擎已连接 (:49530)', 'blue');
-      const rect = canvas.getBoundingClientRect();
-      const dpr = Math.min(window.devicePixelRatio || 1, 2);
-      const w = Math.max(800, Math.round(rect.width * dpr) & ~1);
-      const h = Math.max(480, Math.round(rect.height * dpr) & ~1);
-      sendWsJson({ type: 'viewport', width: w, height: h });
+      sendViewportUpdate(false);
       syncNightMode();
     };
     ws.onmessage = (ev) => {
@@ -651,6 +925,8 @@
         }
       } else if (arr[0] === 0x02) {
         feedVideoFrame(ev.data);
+      } else if (arr[0] === 0x03) {
+        feedAudioPacket(ev.data);
       }
     };
     ws.onclose = () => {
@@ -751,10 +1027,6 @@
             const isDay = msg.value === true || msg.dayMode === true || msg.isDay === true;
             teslaDarkMode = !isDay;
             syncNightMode();
-          } else if (nm === 'SteerWheelLeftScrolled') {
-            const delta = Number(msg.delta || msg.value || 0);
-            if (delta > 0) sendWsJson({ type: 'key', action: 'knob_right' });
-            else if (delta < 0) sendWsJson({ type: 'key', action: 'knob_left' });
           }
         } catch (_) {}
       };
@@ -856,7 +1128,7 @@
     });
   }
 
-  const UI_VERSION = '1.0.3';
+  const UI_VERSION = '1.0.4';
 
   async function pollStatus() {
     try {
@@ -876,12 +1148,16 @@
 
       const pairBadge = document.getElementById('airplay-pair-badge');
       if (pairBadge) {
-        if (st.airplay_paired) {
-          pairBadge.textContent = 'AirPlay 已配对（支持同网回连）';
+        const hasBt = st.wireless_probe && (st.wireless_probe.isolated_bluez_ready || (st.wireless_probe.usb_bt_dongles && st.wireless_probe.usb_bt_dongles.length > 0));
+        if (hasBt) {
+          pairBadge.textContent = st.wireless_probe.isolated_bluez_ready ? '无线蓝牙引导已就绪 (/dev/vhci)' : '检测到外接 USB 蓝牙棒';
+          pairBadge.className = 'badge ok';
+        } else if (st.usb_iphones && st.usb_iphones.length > 0) {
+          pairBadge.textContent = '有线 CarPlay 已连接';
           pairBadge.className = 'badge ok';
         } else {
-          pairBadge.textContent = '待首次有线/蓝牙配对';
-          pairBadge.className = 'badge warn';
+          pairBadge.textContent = '有线即插即用 · 无线需 USB 蓝牙棒';
+          pairBadge.className = 'badge blue';
         }
       }
 
@@ -968,6 +1244,9 @@
 
   function refreshDrawerButtons() {
     if (!prefsDraft) return;
+    document.querySelectorAll('.layout-opt').forEach((b) => {
+      b.classList.toggle('active', b.dataset.layout === (prefsDraft.layout_mode || 'auto_gear'));
+    });
     document.querySelectorAll('.dpi-opt').forEach((b) => {
       b.classList.toggle('active', Number(b.dataset.mm) === Number(prefsDraft.width_mm));
     });
@@ -976,8 +1255,10 @@
     });
     document.getElementById('btn-hevc').textContent = 'HEVC/H.265: ' + (prefsDraft.hevc ? '开' : '关');
     document.getElementById('btn-hevc').classList.toggle('active', !!prefsDraft.hevc);
-    document.getElementById('btn-bt-bypass').textContent = '原车蓝牙音频直通: ' + (prefsDraft.tesla_bt_audio_bypass ? '开' : '关');
-    document.getElementById('btn-bt-bypass').classList.toggle('active', !!prefsDraft.tesla_bt_audio_bypass);
+    document.getElementById('btn-bt-bypass').textContent = prefsDraft.tesla_bt_audio_bypass
+      ? '音频: 原车蓝牙直通 (需手动连原车蓝牙)'
+      : '音频: 车机原生直出 (左滚轮调音量)';
+    document.getElementById('btn-bt-bypass').classList.toggle('active', !prefsDraft.tesla_bt_audio_bypass);
     document.getElementById('btn-sb-vis').textContent = '顶栏状态胶囊: ' + (prefsDraft.statusbar_visible ? '开' : '关');
     document.getElementById('btn-sb-vis').classList.toggle('active', !!prefsDraft.statusbar_visible);
 
@@ -1004,6 +1285,7 @@
     document.getElementById('drawer-mask').classList.remove('open');
     scheduleDimUi();
   };
+  window.pickLayout = (lm) => { if (prefsDraft) { prefsDraft.layout_mode = lm; refreshDrawerButtons(); } };
   window.pickDpi = (mm) => { if (prefsDraft) { prefsDraft.width_mm = mm; refreshDrawerButtons(); } };
   window.pickFps = (f) => { if (prefsDraft) { prefsDraft.fps = f; refreshDrawerButtons(); } };
   window.toggleHevc = () => { if (prefsDraft) { prefsDraft.hevc = !prefsDraft.hevc; refreshDrawerButtons(); } };
@@ -1029,7 +1311,9 @@
     width_mm: 240,
     fps: 60,
     hevc: false,
-    tesla_bt_audio_bypass: true,
+    tesla_bt_audio_bypass: false,
+    audio_migrated_v104: true,
+    layout_mode: 'auto_gear',
     statusbar_visible: true,
     wifi_ssid: '',
     wifi_passphrase: '',

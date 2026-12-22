@@ -26,8 +26,12 @@ use uuid::Uuid;
 use zbus::zvariant::OwnedValue;
 
 const AF_BLUETOOTH: libc::c_int = 31;
-const BTPROTO_RFCOMM: libc::c_int = 3;
 const BTPROTO_L2CAP: libc::c_int = 0;
+const BTPROTO_HCI: libc::c_int = 1;
+const BTPROTO_RFCOMM: libc::c_int = 3;
+const HCIDEVUP: libc::Ioctl = 0x4004_48c9u32 as libc::Ioctl;
+
+static VHCI_RUNNING: AtomicBool = AtomicBool::new(false);
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -56,7 +60,9 @@ pub struct TeslaWirelessProbe {
     pub tesla_bt_type: String,
     pub oem_btd_running: bool,
     pub bluez_dbus_ready: bool,
+    pub vhci_available: bool,
     pub hci_adapters: Vec<String>,
+    pub usb_bt_dongles: Vec<String>,
     pub serial_bt_ttys: Vec<String>,
     pub wlan_iface: Option<String>,
     pub wlan_ip: Option<String>,
@@ -120,27 +126,34 @@ pub fn probe_tesla_wireless() -> TeslaWirelessProbe {
     let (wlan_iface, wlan_ip) = detect_wlan_interface();
     let wlan_ssid = wlan_iface.as_deref().and_then(detect_wlan_ssid);
     let bluez_dbus_ready = check_bluez_dbus_sync();
+    let vhci_available = Path::new("/dev/vhci").exists();
+    let usb_bt_dongles = detect_usb_bt_dongles();
 
     let summary_zh = if bluez_dbus_ready && !hci_adapters.is_empty() {
         format!(
-            "已就绪：检测到独立内核蓝牙 ({}) 且 BlueZ 在线（不干扰原车 {} 音响蓝牙）",
+            "无线蓝牙引导已就绪：内核 {} + BlueZ 在线（完全隔离，不干扰原车 {} 电话钥匙与音响）",
             hci_adapters.join(","),
             tesla_bt_type
         )
     } else if !hci_adapters.is_empty() {
         format!(
-            "检测到内核蓝牙 ({})，点击「启用无线蓝牙引导」即可隔离启动 BlueZ（不干扰原车 {} 蓝牙）",
+            "检测到内核蓝牙 ({})，点击「启动隔离蓝牙引导」即可激活无线 CarPlay（不干扰原车 {} 蓝牙）",
             hci_adapters.join(","),
             tesla_bt_type
         )
+    } else if !usb_bt_dongles.is_empty() && vhci_available {
+        format!(
+            "检测到免驱 USB 蓝牙接收器 ({})，内置 /dev/vhci 桥接可用，点击「启动隔离蓝牙引导」即可开启无线 CarPlay",
+            usb_bt_dongles.join(",")
+        )
     } else if !serial_bt_ttys.is_empty() {
         format!(
-            "检测到串口外设 ({})，可尝试挂载 H4 蓝牙引导；也可使用同网热点/局域网桥接模式",
+            "检测到串口外设 ({})，可尝试挂载 H4 蓝牙引导；或使用局域网桥接模式",
             serial_bt_ttys.join(",")
         )
     } else {
         format!(
-            "原车蓝牙为 {} 独立通道（保留原车音响/方向盘切歌）；无线支持：1) 车机连 iPhone 热点同网直连 / 2) 插免驱串口蓝牙棒做 1 秒引导 / 3) 局域网 TesAir·AutoPlay 无框全屏桥接",
+            "原车蓝牙 ({}) 专供电话钥匙与原车通话；苹果无线 CarPlay 需蓝牙 RFCOMM 握手（手套箱插 ¥15 CSR8510 免驱 USB 蓝牙接收器即可由内置 /dev/vhci 自动激活无线，或使用局域网桥接）",
             tesla_bt_type
         )
     };
@@ -149,13 +162,233 @@ pub fn probe_tesla_wireless() -> TeslaWirelessProbe {
         tesla_bt_type,
         oem_btd_running,
         bluez_dbus_ready,
+        vhci_available,
         hci_adapters,
+        usb_bt_dongles,
         serial_bt_ttys,
         wlan_iface,
         wlan_ip,
         wlan_ssid,
         summary_zh,
     }
+}
+
+fn detect_usb_bt_dongles() -> Vec<String> {
+    let Ok(host) = cars_platform::usb_host() else {
+        return Vec::new();
+    };
+    let Ok(devs) = host.devices() else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for d in devs {
+        if d.vendor_id == 0x05ac || (d.vendor_id == 0x064b && d.product_id == 0x0007) {
+            continue;
+        }
+        let mut is_bt = d.device_class == 0xe0;
+        if !is_bt {
+            if let Ok(h) = host.open(&d) {
+                if let Ok(cfgs) = h.configurations() {
+                    is_bt = cfgs.iter().any(|c| {
+                        c.interfaces
+                            .iter()
+                            .any(|i| i.class == 0xe0 && i.subclass == 0x01 && i.protocol == 0x01)
+                    });
+                }
+                h.close();
+            }
+        }
+        if is_bt {
+            out.push(format!("{:04x}:{:04x} ({})", d.vendor_id, d.product_id, d.key));
+        }
+    }
+    out
+}
+
+/// Userspace USB Bluetooth HCI (`0xE0/0x01/0x01`, e.g. CSR8510 `0a12:0001`) -> Linux `/dev/vhci` bridge.
+/// Works on Tesla INFOZ OEM kernels where `hci_vhci.ko` is built-in without `btusb.ko`.
+pub fn ensure_usb_vhci_bridge() -> Result<String, String> {
+    if !Path::new("/dev/vhci").exists() {
+        return Err("内核未提供 /dev/vhci".to_owned());
+    }
+    if VHCI_RUNNING.load(Ordering::Acquire) {
+        return Ok("USB-BT /dev/vhci 桥接运行中".to_owned());
+    }
+    let host = cars_platform::usb_host().map_err(|e| format!("无法初始化 USB 主机: {e}"))?;
+    let devs = host.devices().map_err(|e| format!("枚举 USB 设备失败: {e}"))?;
+
+    let mut chosen = None;
+    for d in devs {
+        if d.vendor_id == 0x05ac || (d.vendor_id == 0x064b && d.product_id == 0x0007) {
+            continue;
+        }
+        let Ok(h) = host.open(&d) else { continue };
+        let mut matched_if = None;
+        if let Ok(cfgs) = h.configurations() {
+            for c in cfgs {
+                for iface in c.interfaces {
+                    let is_hci = (iface.class == 0xe0 && iface.subclass == 0x01 && iface.protocol == 0x01)
+                        || (d.device_class == 0xe0 && iface.number == 0 && iface.alternate_setting == 0);
+                    if !is_hci {
+                        continue;
+                    }
+                    let mut ep_evt = None;
+                    let mut ep_acl_in = None;
+                    let mut ep_acl_out = None;
+                    for ep in iface.endpoints {
+                        let xfer = ep.attributes & 0x03;
+                        let is_in = (ep.address & 0x80) != 0;
+                        if xfer == 0x03 && is_in && ep_evt.is_none() {
+                            ep_evt = Some(ep.address);
+                        } else if xfer == 0x02 && is_in && ep_acl_in.is_none() {
+                            ep_acl_in = Some(ep.address);
+                        } else if xfer == 0x02 && !is_in && ep_acl_out.is_none() {
+                            ep_acl_out = Some(ep.address);
+                        }
+                    }
+                    if let (Some(e), Some(bi), Some(bo)) = (ep_evt, ep_acl_in, ep_acl_out) {
+                        matched_if = Some((iface.number, e, bi, bo));
+                        break;
+                    }
+                }
+                if matched_if.is_some() {
+                    break;
+                }
+            }
+        }
+        if let Some((if_num, ep_evt, ep_acl_in, ep_acl_out)) = matched_if {
+            chosen = Some((d, h, if_num, ep_evt, ep_acl_in, ep_acl_out));
+            break;
+        }
+        h.close();
+    }
+
+    let Some((dinfo, dev, if_num, ep_evt, ep_acl_in, ep_acl_out)) = chosen else {
+        return Err("未检测到标准 USB 蓝牙 HCI 接收器 (Class 0xE0/0x01/0x01)".to_owned());
+    };
+
+    let iface = dev
+        .claim_interface(if_num)
+        .map_err(|e| format!("占用 USB 蓝牙接口 #{if_num} 失败: {e}"))?;
+
+    let vhci_path = b"/dev/vhci\0";
+    let fd = unsafe { libc::open(vhci_path.as_ptr().cast(), libc::O_RDWR | libc::O_CLOEXEC) };
+    if fd < 0 {
+        iface.release();
+        dev.close();
+        return Err(format!("打开 /dev/vhci 失败: {}", io::Error::last_os_error()));
+    }
+
+    // Create HCI_PRIMARY virtual controller immediately
+    let create_cmd = [0xffu8, 0x00u8];
+    let wn = unsafe { libc::write(fd, create_cmd.as_ptr().cast(), create_cmd.len()) };
+    if wn != 2 {
+        let err = io::Error::last_os_error();
+        unsafe { libc::close(fd) };
+        iface.release();
+        dev.close();
+        return Err(format!("初始化 /dev/vhci 控制器失败: {err}"));
+    }
+
+    let stop = Arc::new(AtomicBool::new(false));
+    VHCI_RUNNING.store(true, Ordering::Release);
+
+    let stop_tx = stop.clone();
+    let dev_tx = dev.clone();
+    let iface_tx = iface.clone();
+    let _ = std::thread::Builder::new().name("vhci-tx".to_owned()).spawn(move || {
+        let mut buf = [0u8; 2048];
+        while !stop_tx.load(Ordering::Acquire) {
+            let n = unsafe { libc::read(fd, buf.as_mut_ptr().cast(), buf.len()) };
+            if n <= 0 {
+                let err = io::Error::last_os_error();
+                if err.kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                break;
+            }
+            let pkt = &buf[..(n as usize)];
+            match pkt[0] {
+                0xff => {
+                    if pkt.len() >= 4 {
+                        let idx = u16::from_le_bytes([pkt[2], pkt[3]]) as libc::c_int;
+                        let hs = unsafe { libc::socket(AF_BLUETOOTH, libc::SOCK_RAW | libc::SOCK_CLOEXEC, BTPROTO_HCI) };
+                        if hs >= 0 {
+                            let _ = unsafe { libc::ioctl(hs, HCIDEVUP, idx) };
+                            unsafe { libc::close(hs) };
+                        }
+                    }
+                }
+                0x01 if pkt.len() > 1 => {
+                    if dev_tx
+                        .control_out(0x20, 0x00, 0, u16::from(if_num), &pkt[1..], 2000)
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+                0x02 if pkt.len() > 1 => {
+                    if iface_tx.bulk_out(ep_acl_out, &pkt[1..], 2000).is_err() {
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        stop_tx.store(true, Ordering::Release);
+        unsafe { libc::close(fd) };
+        iface_tx.release();
+        dev_tx.close();
+        VHCI_RUNNING.store(false, Ordering::Release);
+    });
+
+    let stop_evt = stop.clone();
+    let iface_evt = iface.clone();
+    let _ = std::thread::Builder::new().name("vhci-evt".to_owned()).spawn(move || {
+        while !stop_evt.load(Ordering::Acquire) {
+            match iface_evt.interrupt_in(ep_evt, 260, 500) {
+                Ok(Some(data)) if !data.is_empty() => {
+                    let mut out = Vec::with_capacity(1 + data.len());
+                    out.push(0x04);
+                    out.extend_from_slice(&data);
+                    let w = unsafe { libc::write(fd, out.as_ptr().cast(), out.len()) };
+                    if w < 0 {
+                        break;
+                    }
+                }
+                Ok(_) => {}
+                Err(_) => break,
+            }
+        }
+        stop_evt.store(true, Ordering::Release);
+    });
+
+    let stop_acl = stop;
+    let iface_acl = iface;
+    let _ = std::thread::Builder::new().name("vhci-acl".to_owned()).spawn(move || {
+        while !stop_acl.load(Ordering::Acquire) {
+            match iface_acl.bulk_in(ep_acl_in, 1028, 500) {
+                Ok(Some(data)) if !data.is_empty() => {
+                    let mut out = Vec::with_capacity(1 + data.len());
+                    out.push(0x02);
+                    out.extend_from_slice(&data);
+                    let w = unsafe { libc::write(fd, out.as_ptr().cast(), out.len()) };
+                    if w < 0 {
+                        break;
+                    }
+                }
+                Ok(_) => {}
+                Err(_) => break,
+            }
+        }
+        stop_acl.store(true, Ordering::Release);
+    });
+
+    std::thread::sleep(Duration::from_millis(500));
+    Ok(format!(
+        "已通过 /dev/vhci 挂载 USB 蓝牙 {:04x}:{:04x}",
+        dinfo.vendor_id, dinfo.product_id
+    ))
 }
 
 pub fn detect_wlan_interface() -> (Option<String>, Option<String>) {
@@ -245,9 +478,14 @@ pub fn ensure_isolated_bluez(uart_tty: Option<&str>) -> Result<String, String> {
         }
     }
 
+    let pre_probe = probe_tesla_wireless();
+    if pre_probe.hci_adapters.is_empty() && !pre_probe.usb_bt_dongles.is_empty() {
+        let _ = ensure_usb_vhci_bridge();
+    }
+
     let probe = probe_tesla_wireless();
     if probe.hci_adapters.is_empty() {
-        return Err("未检测到可用内核蓝牙适配器 (hci*)；当前车辆原车蓝牙由 TCU Synergy 独立接管，无法在不插串口蓝牙棒的情况下启动 BlueZ".to_owned());
+        return Err("未检测到可用内核蓝牙适配器 (hci*)；当前车辆原车蓝牙由特斯拉 btd 独占，请在手套箱插 ¥15 CSR8510 免驱 USB 蓝牙接收器（内置 /dev/vhci 自动驱动）或串口蓝牙棒".to_owned());
     }
 
     if !probe.bluez_dbus_ready {

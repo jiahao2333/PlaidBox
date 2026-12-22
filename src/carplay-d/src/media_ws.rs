@@ -10,12 +10,13 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use bytes::{BufMut, Bytes, BytesMut};
-use cars_airplay::{MediaSink, VideoCodec};
+use cars_airplay::{AudioCodecKind, AudioFormat, AudioStreamId, MediaSink, VideoCodec};
 use parking_lot::{Mutex, RwLock};
 use tokio::sync::broadcast;
 
 pub const WS_TAG_CODEC_CONFIG: u8 = 0x01;
 pub const WS_TAG_VIDEO_FRAME: u8 = 0x02;
+pub const WS_TAG_AUDIO_FRAME: u8 = 0x03;
 
 #[derive(Clone, Debug)]
 pub struct CachedCodec {
@@ -32,6 +33,8 @@ pub struct VideoStatsSnapshot {
     pub keyframes_total: u64,
     pub last_frame_bytes: usize,
     pub has_cached_idr: bool,
+    pub audio_packets_total: u64,
+    pub audio_desc: String,
 }
 
 pub struct WebCodecsMediaSink {
@@ -42,12 +45,14 @@ pub struct WebCodecsMediaSink {
     frames_total: AtomicU64,
     keyframes_total: AtomicU64,
     last_frame_bytes: AtomicU64,
+    audio_packets_total: AtomicU64,
+    audio_desc: RwLock<String>,
     tx: broadcast::Sender<Bytes>,
 }
 
 impl WebCodecsMediaSink {
     pub fn new() -> Arc<Self> {
-        let (tx, _) = broadcast::channel(96);
+        let (tx, _) = broadcast::channel(256);
         Arc::new(Self {
             codec_state: RwLock::new(CachedCodec {
                 codec: VideoCodec::H264,
@@ -60,6 +65,8 @@ impl WebCodecsMediaSink {
             frames_total: AtomicU64::new(0),
             keyframes_total: AtomicU64::new(0),
             last_frame_bytes: AtomicU64::new(0),
+            audio_packets_total: AtomicU64::new(0),
+            audio_desc: RwLock::new(String::new()),
             tx,
         })
     }
@@ -112,6 +119,8 @@ impl WebCodecsMediaSink {
             keyframes_total: self.keyframes_total.load(Ordering::Relaxed),
             last_frame_bytes: self.last_frame_bytes.load(Ordering::Relaxed) as usize,
             has_cached_idr: self.cached_idr.lock().is_some(),
+            audio_packets_total: self.audio_packets_total.load(Ordering::Relaxed),
+            audio_desc: self.audio_desc.read().clone(),
         }
     }
 }
@@ -215,6 +224,46 @@ impl MediaSink for WebCodecsMediaSink {
             *self.cached_idr.lock() = None;
         }
     }
+
+    fn on_audio_started(&self, _id: &AudioStreamId, format: &AudioFormat, _first_sample: u32) {
+        *self.audio_desc.write() = format!(
+            "{:?} {}Hz {}ch ({})",
+            format.codec, format.sample_rate, format.channels, format.audio_type
+        );
+    }
+
+    fn on_audio_rtp(&self, _id: &AudioStreamId, format: &AudioFormat, rtp: &[u8], _sample: u32) {
+        if rtp.len() <= 12 {
+            return;
+        }
+        let csrc_count = usize::from(rtp[0] & 0x0f);
+        let hdr_len = 12 + 4 * csrc_count;
+        if rtp.len() <= hdr_len {
+            return;
+        }
+        let payload = &rtp[hdr_len..];
+        if payload.is_empty() {
+            return;
+        }
+        let codec_id: u8 = match format.codec {
+            AudioCodecKind::Lpcm => 0,
+            AudioCodecKind::AacLc => 1,
+            AudioCodecKind::Opus => 2,
+        };
+        let channels: u8 = format.channels.clamp(1, 2) as u8;
+        let stream_kind: u8 = if format.audio_type == "media" { 0 } else { 1 };
+        let mut buf = BytesMut::with_capacity(8 + payload.len());
+        buf.put_u8(WS_TAG_AUDIO_FRAME);
+        buf.put_u8(codec_id);
+        buf.put_u8(channels);
+        buf.put_u8(stream_kind);
+        buf.put_u32(format.sample_rate);
+        buf.extend_from_slice(payload);
+        self.audio_packets_total.fetch_add(1, Ordering::Relaxed);
+        let _ = self.tx.send(buf.freeze());
+    }
+
+    fn on_audio_stopped(&self, _id: &AudioStreamId) {}
 }
 
 fn build_codec_packet(codec: VideoCodec, codec_str: &str) -> Bytes {

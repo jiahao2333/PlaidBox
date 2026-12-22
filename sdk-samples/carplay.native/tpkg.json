@@ -3,7 +3,7 @@
   "app_id": "carplay.native",
   "name": "PlaidBox 原生 CarPlay",
   "launcher_title_ascii": "CarPlay",
-  "summary": "纯软件离线 MFi 零盒子 Apple CarPlay：支持手套箱 USB 数据线直连（免盒子/免热点）、无线蓝牙/热点同网投屏与局域网桥接；原厂无边框全屏 60fps WebCodecs 硬解（防 D 挡卡顿）、双指缩放地图、随大灯自动深浅色、原车蓝牙音频直通。",
+  "summary": "纯软件离线 MFi 零盒子 Apple CarPlay：支持手套箱 USB 数据线直连（免盒子/免热点）、原生车机音响直出与左滚轮调音量、P/D 挡分辨率自动零黑边满铺、内置 /dev/vhci 免驱 USB 蓝牙棒无线 CarPlay 与局域网桥接，60fps WebCodecs 硬解防 D 挡卡顿。",
   "category": "tools",
   "type": "webapp",
   "surfaces": [
@@ -17,7 +17,7 @@
     "subtitle_off": "CarPlay 后台引擎已暂停（0 占用）",
     "default_enabled": true
   },
-  "version": "1.0.3",
+  "version": "1.0.4",
   "glyph": "CP",
   "color": "linear-gradient(135deg,#10b981,#059669)",
   "permission_level": "L4",
@@ -36,7 +36,7 @@
     "allowed_domains": [],
     "cgroup_memory_mb": 512
   },
-  "changelog": "v1.0.3 深度修复实车无线/有线/缓存三大问题：① 修复特斯拉 WebApp Chromium 128MB 磁盘缓存导致升级后仍加载旧版 HTML（白条二维码与被禁用的文件弹窗）的问题，升级自动清缓存并附带 ?v=1.0.3 与前端自检热刷新；② 无线模式自动为 wlan+ 放行车机 iptables/ip6tables (UDP 5353 / TCP 7000:7010 / 32768:65535)，补全 Bonjour IPv4+IPv6 双栈绑定、CarPlayLinks 触控挂载、AirPlay 配对持久化与 Wi-Fi 热点切换自动重绑；③ 新增车机 USB 总线实时诊断（直观区分中控纯充电口与副驾手套箱数据口）、自动授权 Apple USB 设备与一键「重置手套箱 USB 供电」。",
+  "changelog": "v1.0.4 实车深度优化音频、D 挡画面与无线方案：① 修复有线 CarPlay 声音从手机出且方向盘左滚轮无法调音量的问题：默认启用 CarPlay 原生车机音响通道（WebSocket 0x03 音频流 + WebCodecs AAC-LC/Opus + LPCM WebAudio 实时解码直出车机音响，支持媒体/导航双通道混音），同时设置 appAudioBehavior=1 与 allowBackgroundAudioWhenDismissed=true 避免打开窗口时暂停原车蓝牙，并移除左滚轮拦截，恢复原厂方向盘左滚轮精准调节音量；② 修复挂 D 挡后画面变小、上下黑边大的问题：接入 ResizeObserver 自动监听车机 P 挡全屏与 D 挡右侧地图区切换，比例变化超过 12% 时自动向 iPhone 重协商 CarPlay 原生分辨率（零黑边铺满整个右侧区域），并新增 3 种画面比例策略（自动满铺 / 锁定行车右侧比例免重连 / 锁定 16:9）；③ 无线 CarPlay 内置纯 Rust 用户态 USB->/dev/vhci 蓝牙 HCI 桥接，插入 ¥15 免驱 USB 蓝牙棒（如 CSR8510）即可自动拉起隔离 BlueZ 完成 iOS 蓝牙 RFCOMM 无线引导，并在界面如实说明 iOS 无线协议限制。",
   "compatibility": {
     "platforms": [
       "infoz"

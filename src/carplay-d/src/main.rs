@@ -87,9 +87,15 @@ pub struct CarPlayPrefs {
     pub width_mm: u32,
     #[serde(default)]
     pub hevc: bool,
-    /// true = omit CarPlay audio streams so 100% audio/Siri/wheel stay on Tesla OEM Bluetooth
-    #[serde(default = "def_true")]
+    /// false (default v1.0.4+) = stream CarPlay PCM/AAC/Opus audio via WebAudio to Tesla speakers (left wheel controls volume)
+    /// true = omit CarPlay audio output so audio stays on Tesla OEM Bluetooth (paired with appAudioBehavior=1)
+    #[serde(default)]
     pub tesla_bt_audio_bypass: bool,
+    #[serde(default)]
+    pub audio_migrated_v104: bool,
+    /// "auto_gear" (P 16:9 <-> D right-pane zero-black-bar) | "drive_pane" (fixed 1280x1024) | "park_16_9" (fixed 1920x1080)
+    #[serde(default = "def_layout_mode")]
+    pub layout_mode: String,
     #[serde(default = "def_true")]
     pub statusbar_visible: bool,
     #[serde(default)]
@@ -105,6 +111,7 @@ pub struct CarPlayPrefs {
 }
 
 fn def_mode() -> String { "auto".to_owned() }
+fn def_layout_mode() -> String { "auto_gear".to_owned() }
 fn def_width() -> u32 { 1920 }
 fn def_height() -> u32 { 1080 }
 fn def_fps() -> u32 { 60 }
@@ -120,7 +127,9 @@ impl Default for CarPlayPrefs {
             fps: def_fps(),
             width_mm: def_width_mm(),
             hevc: false,
-            tesla_bt_audio_bypass: true,
+            tesla_bt_audio_bypass: false,
+            audio_migrated_v104: true,
+            layout_mode: def_layout_mode(),
             statusbar_visible: true,
             wifi_ssid: String::new(),
             wifi_passphrase: String::new(),
@@ -133,10 +142,16 @@ impl Default for CarPlayPrefs {
 
 impl CarPlayPrefs {
     fn load(path: &Path) -> Self {
-        fs::read_to_string(path)
+        let mut p: Self = fs::read_to_string(path)
             .ok()
             .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or_default()
+            .unwrap_or_default();
+        if !p.audio_migrated_v104 {
+            p.tesla_bt_audio_bypass = false;
+            p.audio_migrated_v104 = true;
+            p.save(path);
+        }
+        p
     }
 
     fn save(&self, path: &Path) {
@@ -267,10 +282,17 @@ impl AppState {
 
     fn build_session_config(&self) -> SessionConfig {
         let p = self.prefs.read().clone();
-        let w = (p.width.clamp(800, 2560) & !1) as i32;
-        let h = (p.height.clamp(480, 1600) & !1) as i32;
-        let mm_w = p.width_mm.clamp(120, 420) as i32;
-        let mm_h = ((mm_w as f64) * (h as f64) / (w as f64)).round() as i32;
+        let (w, h) = match p.layout_mode.as_str() {
+            "drive_pane" => (1280i32, 1024i32),
+            "park_16_9" => (1920i32, 1080i32),
+            _ => (
+                (p.width.clamp(800, 2560) & !1) as i32,
+                (p.height.clamp(480, 1600) & !1) as i32,
+            ),
+        };
+        let base_mm = p.width_mm.clamp(120, 420) as f64;
+        let mm_w = (base_mm * (w as f64) / 1920.0).round().clamp(125.0, 420.0) as i32;
+        let mm_h = ((mm_w as f64) * (h as f64) / (w as f64)).round().max(80.0) as i32;
         let probe = probe_tesla_wireless();
         let ssid = if !p.wifi_ssid.trim().is_empty() {
             p.wifi_ssid.trim().to_owned()
@@ -299,7 +321,7 @@ impl AppState {
                 width: w,
                 height: h,
                 fps: if p.fps >= 50 { 60 } else { 30 },
-                physical_mm: (mm_w, mm_h.max(70)),
+                physical_mm: (mm_w, mm_h),
                 safe: Insets::default(),
                 rounded_corners: false,
                 dock: Dock::Auto,
@@ -316,7 +338,7 @@ impl AppState {
                 Some(p.iphone_bt_mac.trim().to_owned())
             },
             hevc: p.hevc,
-            microphone: !p.tesla_bt_audio_bypass,
+            microphone: false,
             buffered_music: !p.tesla_bt_audio_bypass,
             speech_without_8_and_16_khz: false,
             right_hand_drive: false,
@@ -496,8 +518,9 @@ impl AppState {
                 // 2B: Same-LAN / iPhone Personal Hotspot AirPlay :7000 + Bonjour (_airplay._tcp & _carplay-ctrl._tcp)
                 if let Ok(mut air_play) = CarPlayConfig::air_play(&cfg) {
                     air_play.disable_audio_output = prefs.tesla_bt_audio_bypass;
-                    air_play.microphone = !prefs.tesla_bt_audio_bypass;
-                    air_play.microphone_opus = !prefs.tesla_bt_audio_bypass;
+                    air_play.main_buffered_audio = !prefs.tesla_bt_audio_bypass;
+                    air_play.microphone = false;
+                    air_play.microphone_opus = false;
                     let os = OsNetStack::shared();
                     let binds = collect_wlan_bind_addrs(probe.wlan_iface.as_deref(), wlan_ip);
 
@@ -528,8 +551,7 @@ impl AppState {
                         state: Arc::downgrade(self),
                         links: links.clone(),
                     });
-                    let base_media =
-                        CarPlayMediaEngine::new(self.sink.clone() as Arc<dyn MediaSink>, !prefs.tesla_bt_audio_bypass);
+                    let base_media = CarPlayMediaEngine::new(self.sink.clone() as Arc<dyn MediaSink>, false);
                     let links_fb = links.clone();
                     let media: Arc<dyn AirPlayMediaHandler> = reporting_feedback(
                         base_media as Arc<dyn AirPlayMediaHandler>,
@@ -1352,7 +1374,14 @@ enum WsClientMsg {
     NightMode { dark: bool },
     Key { action: String },
     RequestKeyframe,
-    Viewport { width: u32, height: u32, fps: Option<u32>, width_mm: Option<u32> },
+    Viewport {
+        width: u32,
+        height: u32,
+        fps: Option<u32>,
+        width_mm: Option<u32>,
+        #[serde(default)]
+        renegotiate: Option<bool>,
+    },
 }
 
 fn dispatch_key_action(st: &AppState, action: &str) {
@@ -1429,16 +1458,49 @@ async fn handle_ws(socket: WebSocket, st: Arc<AppState>) {
                     }
                     WsClientMsg::Key { action } => dispatch_key_action(&st, &action),
                     WsClientMsg::RequestKeyframe => st.sink.request_keyframe(),
-                    WsClientMsg::Viewport { width, height, fps, width_mm } => {
-                        let mut p = st.prefs.write();
+                    WsClientMsg::Viewport {
+                        width,
+                        height,
+                        fps,
+                        width_mm,
+                        renegotiate,
+                    } => {
                         let w = (width.clamp(800, 2560)) & !1;
                         let h = (height.clamp(480, 1600)) & !1;
-                        if w != p.width || h != p.height || fps.is_some_and(|f| f != p.fps) || width_mm.is_some_and(|m| m != p.width_mm) {
-                            p.width = w;
-                            p.height = h;
-                            if let Some(f) = fps { p.fps = f; }
-                            if let Some(m) = width_mm { p.width_mm = m; }
-                            p.save(&st.prefs_path);
+                        let (old_w, old_h, layout_mode, ar_shifted) = {
+                            let mut p = st.prefs.write();
+                            let ow = p.width;
+                            let oh = p.height;
+                            let old_ar = (ow as f64) / (oh.max(1) as f64);
+                            let new_ar = (w as f64) / (h.max(1) as f64);
+                            let shifted = ((new_ar - old_ar).abs() / old_ar.max(0.1)) > 0.12;
+                            if w != p.width
+                                || h != p.height
+                                || fps.is_some_and(|f| f != p.fps)
+                                || width_mm.is_some_and(|m| m != p.width_mm)
+                            {
+                                p.width = w;
+                                p.height = h;
+                                if let Some(f) = fps {
+                                    p.fps = f;
+                                }
+                                if let Some(m) = width_mm {
+                                    p.width_mm = m;
+                                }
+                                p.save(&st.prefs_path);
+                            }
+                            (ow, oh, p.layout_mode.clone(), shifted)
+                        };
+                        if renegotiate == Some(true)
+                            && ar_shifted
+                            && layout_mode == "auto_gear"
+                            && !st.selftest.is_running()
+                            && *st.connected_transport.read() != "none"
+                        {
+                            st.log(format!(
+                                "[画面自适应] 检测到 P/D 挡窗口比例切换 ({old_w}x{old_h} -> {w}x{h})，正在重协商 100% 零黑边满铺分辨率..."
+                            ));
+                            st.restart_supervisors();
                         }
                     }
                 }
@@ -1569,6 +1631,18 @@ async fn async_main() {
                 && !st_hb.selftest.is_running()
                 && *st_hb.connected_transport.read() == "none"
             {
+                let probe_now = probe_tesla_wireless();
+                if !probe_now.usb_bt_dongles.is_empty() && probe_now.hci_adapters.is_empty() && probe_now.vhci_available {
+                    st_hb.log(format!(
+                        "[无线蓝牙] 自动检测到免驱 USB 蓝牙接收器 ({})，正在通过 /dev/vhci 启动隔离 BlueZ...",
+                        probe_now.usb_bt_dongles.join(",")
+                    ));
+                    if let Ok(Ok(msg)) = tokio::task::spawn_blocking(|| ensure_isolated_bluez(None)).await {
+                        st_hb.log(format!("[无线蓝牙] {msg}"));
+                        st_hb.restart_supervisors();
+                        continue;
+                    }
+                }
                 let (_, cur_ip) = bt_tesla::detect_wlan_interface();
                 let changed = {
                     let prev = st_hb.last_wlan_ip.lock();
