@@ -22,8 +22,9 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use axum::Router;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
-use axum::extract::State;
-use axum::http::StatusCode;
+use axum::extract::{Query, Request, State};
+use axum::http::{Method, StatusCode};
+use axum::middleware::Next;
 use axum::response::{IntoResponse, Json};
 use axum::routing::{get, post};
 use base64::Engine as _;
@@ -60,7 +61,7 @@ use crate::netns::{NetnsStatus, spawn_multi_netns_acceptor};
 use crate::selftest::{LiveSelfTest, run_cli_selftest};
 use crate::upstream_relay::{UpstreamRelay, UpstreamRelayStatus};
 
-const VERSION: &str = "1.0.0";
+const VERSION: &str = env!("CARGO_PKG_VERSION");
 const CARPLAY_PORT: u16 = 49530;
 const DATA_DIR: &str = "/opt/games/var/Plugin.carplay.native";
 const SVC_RUN_DIR: &str = "/run/appstore/services/carplay.native";
@@ -790,6 +791,34 @@ async fn api_mfi_upload(State(st): State<Arc<AppState>>, Json(p): Json<UploadMfi
 }
 
 #[derive(Deserialize)]
+struct FsListQuery {
+    path: Option<String>,
+}
+
+async fn api_mfi_fs_list(Query(q): Query<FsListQuery>) -> impl IntoResponse {
+    match MfiStore::list_local_fs(q.path.as_deref()) {
+        Ok(v) => (StatusCode::OK, Json(v)),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(serde_json::json!({"ok": false, "error": e}))),
+    }
+}
+
+#[derive(Deserialize)]
+struct ImportPathsReq {
+    key_path: String,
+    cert_path: String,
+}
+
+async fn api_mfi_import_paths(State(st): State<Arc<AppState>>, Json(req): Json<ImportPathsReq>) -> impl IntoResponse {
+    match st.mfi.import_from_paths(&req.key_path, &req.cert_path) {
+        Ok(mfi) => {
+            st.log(format!("已从车机本地路径导入并验签 MFi 证书 ({})", mfi.key_type));
+            (StatusCode::OK, Json(serde_json::json!({"ok": true, "mfi": mfi})))
+        }
+        Err(e) => (StatusCode::BAD_REQUEST, Json(serde_json::json!({"ok": false, "error": e}))),
+    }
+}
+
+#[derive(Deserialize)]
 struct QrToggleReq {
     enable: bool,
 }
@@ -1183,6 +1212,8 @@ async fn async_main() {
         .route("/api/mfi/status", get(api_mfi_status))
         .route("/api/mfi/scan-usb", post(api_mfi_scan_usb))
         .route("/api/mfi/upload", post(api_mfi_upload))
+        .route("/api/mfi/fs-list", get(api_mfi_fs_list))
+        .route("/api/mfi/import-paths", post(api_mfi_import_paths))
         .route("/api/mfi/qr-portal", post(api_mfi_qr_portal))
         .route("/api/prefs", post(api_prefs_update))
         .route("/api/control", post(api_control))
@@ -1192,7 +1223,7 @@ async fn async_main() {
         .route("/api/bt/enable", post(api_bt_enable))
         .route("/api/bt/scan", post(api_bt_scan))
         .route("/api/bt/pair", post(api_bt_pair))
-        .layer(axum::middleware::map_response(add_cors_headers))
+        .layer(axum::middleware::from_fn(cors_middleware))
         .with_state(state.clone());
 
     let (tx, rx) = mpsc::channel(256);
@@ -1205,17 +1236,39 @@ async fn async_main() {
         _ = serve_multi_netns(app, rx) => {}
         _ = tokio::signal::ctrl_c() => {}
     }
+    state.mfi.stop_qr_portal();
     state.selftest.stop();
     state.lan_relay.stop();
     state.supervisors.lock().stop_all();
     let _ = fs::remove_file(STATUSBAR_FILE);
 }
 
-async fn add_cors_headers(mut resp: axum::response::Response) -> axum::response::Response {
-    use axum::http::header::{ACCESS_CONTROL_ALLOW_HEADERS, ACCESS_CONTROL_ALLOW_METHODS, ACCESS_CONTROL_ALLOW_ORIGIN};
+fn attach_cors_headers(resp: &mut axum::response::Response) {
+    use axum::http::header::{
+        ACCESS_CONTROL_ALLOW_HEADERS, ACCESS_CONTROL_ALLOW_METHODS, ACCESS_CONTROL_ALLOW_ORIGIN,
+        ACCESS_CONTROL_MAX_AGE, HeaderName, HeaderValue,
+    };
     let h = resp.headers_mut();
-    h.insert(ACCESS_CONTROL_ALLOW_ORIGIN, axum::http::HeaderValue::from_static("*"));
-    h.insert(ACCESS_CONTROL_ALLOW_METHODS, axum::http::HeaderValue::from_static("GET, POST, OPTIONS"));
-    h.insert(ACCESS_CONTROL_ALLOW_HEADERS, axum::http::HeaderValue::from_static("Content-Type"));
+    h.insert(ACCESS_CONTROL_ALLOW_ORIGIN, HeaderValue::from_static("*"));
+    h.insert(ACCESS_CONTROL_ALLOW_METHODS, HeaderValue::from_static("GET, POST, OPTIONS"));
+    h.insert(
+        ACCESS_CONTROL_ALLOW_HEADERS,
+        HeaderValue::from_static("Content-Type, Authorization, X-Requested-With"),
+    );
+    h.insert(
+        HeaderName::from_static("access-control-allow-private-network"),
+        HeaderValue::from_static("true"),
+    );
+    h.insert(ACCESS_CONTROL_MAX_AGE, HeaderValue::from_static("86400"));
+}
+
+async fn cors_middleware(req: Request, next: Next) -> axum::response::Response {
+    if req.method() == Method::OPTIONS {
+        let mut resp = StatusCode::NO_CONTENT.into_response();
+        attach_cors_headers(&mut resp);
+        return resp;
+    }
+    let mut resp = next.run(req).await;
+    attach_cors_headers(&mut resp);
     resp
 }

@@ -123,12 +123,74 @@
     font-size: 12px; line-height: 1.5; color: #93c5fd; white-space: pre-wrap;
   }
   #qr-wrap {
-    display: none; align-items: center; gap: 16px;
+    display: none; align-items: flex-start; gap: 16px;
     background: rgba(255,255,255,0.05); border-radius: 14px; padding: 12px 14px;
     border: 1px solid rgba(56,189,248,0.35);
   }
   #qr-wrap.show { display: flex; }
-  #qr-canvas-box { background: #fff; padding: 8px; border-radius: 10px; flex-shrink: 0; }
+  #qr-canvas-box { background: #fff; padding: 8px; border-radius: 10px; flex-shrink: 0; line-height: 0; }
+  #qr-canvas-box svg { display: block; width: 148px; height: 148px; }
+  #qr-url-chips { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
+
+  /* Floating Toast Bar (replaces blocked window.alert in Tesla WebApp Chromium) */
+  #toast-bar {
+    position: fixed; top: 18px; left: 50%; transform: translateX(-50%) translateY(-16px);
+    z-index: 90; max-width: min(760px, 90vw); padding: 12px 20px; border-radius: 14px;
+    background: rgba(15, 23, 42, 0.94); border: 1px solid rgba(56,189,248,0.55);
+    color: #f8fafc; font-size: 14px; font-weight: 700; line-height: 1.45;
+    box-shadow: 0 14px 36px rgba(0,0,0,0.55); backdrop-filter: blur(12px);
+    opacity: 0; pointer-events: none; transition: opacity 0.22s ease, transform 0.22s ease;
+    text-align: center;
+  }
+  #toast-bar.show { opacity: 1; transform: translateX(-50%) translateY(0); }
+  #toast-bar.ok { border-color: rgba(16,185,129,0.75); background: rgba(6, 78, 59, 0.94); color: #ecfdf5; }
+  #toast-bar.warn { border-color: rgba(245,158,11,0.75); background: rgba(120, 53, 15, 0.94); color: #fffbeb; }
+  #toast-bar.err { border-color: rgba(239,68,68,0.8); background: rgba(127, 29, 29, 0.95); color: #fef2f2; }
+
+  /* In-app Touch Local File Browser (bypasses Tesla AllowFileSelectionDialogs=false) */
+  #local-mfi-box {
+    display: none; flex-direction: column; gap: 10px;
+    background: rgba(0,0,0,0.42); border: 1px solid rgba(56,189,248,0.3);
+    border-radius: 14px; padding: 14px;
+  }
+  #local-mfi-box.open { display: flex; }
+  .fs-path-bar {
+    display: flex; align-items: center; justify-content: space-between; gap: 8px;
+    background: rgba(255,255,255,0.05); border-radius: 10px; padding: 8px 12px;
+    font-family: ui-monospace, Menlo, monospace; font-size: 12px; color: #cbd5e1;
+    word-break: break-all;
+  }
+  .fs-auto-banner {
+    display: none; align-items: center; justify-content: space-between; gap: 10px;
+    background: rgba(16,185,129,0.18); border: 1px solid rgba(16,185,129,0.55);
+    border-radius: 12px; padding: 10px 12px; font-size: 13px; color: #d1fae5; font-weight: 700;
+  }
+  .fs-auto-banner.show { display: flex; }
+  .fs-list {
+    max-height: 210px; overflow-y: auto; display: flex; flex-direction: column; gap: 6px;
+    padding-right: 2px;
+  }
+  .fs-item {
+    display: flex; align-items: center; justify-content: space-between; gap: 8px;
+    background: rgba(255,255,255,0.05); border: 1px solid rgba(255,255,255,0.08);
+    border-radius: 10px; padding: 8px 10px; font-size: 13px;
+  }
+  .fs-item.dir { cursor: pointer; }
+  .fs-item.dir:hover, .fs-item.dir:active { background: rgba(56,189,248,0.16); border-color: rgba(56,189,248,0.4); }
+  .fs-item.cert-hint { border-color: rgba(16,185,129,0.45); background: rgba(16,185,129,0.08); }
+  .fs-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .fs-sel-box {
+    background: rgba(255,255,255,0.04); border: 1px solid var(--border);
+    border-radius: 10px; padding: 10px 12px; font-size: 12px; color: #cbd5e1;
+    display: flex; flex-direction: column; gap: 4px;
+  }
+  .b64-details { border-top: 1px solid var(--border); padding-top: 8px; }
+  .b64-details summary { cursor: pointer; font-size: 13px; color: var(--accent2); font-weight: 600; }
+  .b64-area {
+    width: 100%; min-height: 54px; margin-top: 6px; padding: 8px 10px; border-radius: 8px;
+    border: 1px solid var(--border); background: rgba(0,0,0,0.45); color: var(--text);
+    font-family: ui-monospace, Menlo, monospace; font-size: 11px; resize: vertical;
+  }
 
   /* Slide-over Settings Drawer */
   #drawer-mask {
@@ -170,6 +232,8 @@
 </style>
 </head>
 <body>
+
+<div id="toast-bar" role="status" aria-live="polite"></div>
 
 <div id="stage">
   <canvas id="cp-canvas"></canvas>
@@ -216,21 +280,51 @@
       <div class="hint" id="mfi-detail">纯软件 CarPlay 需一次性导入离线 MFi 私钥（<code>identity.pk8</code>）与证书链（<code>certificate.p7b</code>），校验通过后永久保存在 <code>/opt/games/var/Plugin.carplay.native/offline-mfi/</code>。</div>
       <div class="row">
         <button class="btn primary" onclick="scanUsbMfi()">一键扫描 U 盘导入</button>
-        <button class="btn blue" onclick="toggleQrPortal()">手机扫码上传证书</button>
-        <button class="btn" onclick="document.getElementById('local-mfi-box').style.display='block'">车机本地选择</button>
+        <button class="btn blue" id="btn-qr-portal" onclick="toggleQrPortal()">手机扫码上传证书</button>
+        <button class="btn" id="btn-local-browser" onclick="toggleLocalBrowser()">车机本地选择</button>
       </div>
-      <div id="local-mfi-box" style="display:none;background:rgba(0,0,0,0.3);padding:12px;border-radius:12px">
-        <div class="row">
-          <label class="hint">identity.pk8: <input type="file" id="in-pk8"></label>
-          <label class="hint">certificate.p7b: <input type="file" id="in-p7b"></label>
-          <button class="btn sm primary" onclick="uploadLocalMfi()">导入并验签</button>
+      <div id="local-mfi-box">
+        <div class="row" style="justify-content:space-between">
+          <div style="font-weight:700;font-size:14px;color:#7dd3fc">车机触屏文件浏览器（绕过原厂浏览器文件弹窗禁用）</div>
+          <button class="btn sm" onclick="toggleLocalBrowser(false)">收起</button>
         </div>
+        <div class="row" id="fs-quick-roots"></div>
+        <div class="fs-path-bar">
+          <span id="fs-cur-path">正在读取目录...</span>
+          <div class="row" style="gap:6px;flex-shrink:0">
+            <button class="btn sm" id="btn-fs-up" onclick="browseLocalParent()">上级目录</button>
+            <button class="btn sm" onclick="browseLocalFs(fsCurrentPath)">刷新</button>
+          </div>
+        </div>
+        <div class="fs-auto-banner" id="fs-auto-banner">
+          <span>检测到此目录含完整 identity.pk8 + certificate.p7b</span>
+          <button class="btn sm primary" onclick="importAutoPair()">一键导入</button>
+        </div>
+        <div class="fs-list" id="fs-list"></div>
+        <div class="fs-sel-box">
+          <div>私钥 (identity.pk8)：<code id="fs-sel-key" style="color:#6ee7b7">未选择</code></div>
+          <div>证书 (certificate.p7b)：<code id="fs-sel-cert" style="color:#6ee7b7">未选择</code></div>
+        </div>
+        <div class="row">
+          <button class="btn sm primary" onclick="importSelectedLocalMfi()">导入所选文件并验签</button>
+          <button class="btn sm" onclick="clearLocalSelection()">清空已选</button>
+        </div>
+        <details class="b64-details">
+          <summary>备用方式：直接粘贴 Base64 导入证书</summary>
+          <textarea class="b64-area" id="b64-pk8" placeholder="粘贴 identity.pk8 的 Base64 内容"></textarea>
+          <textarea class="b64-area" id="b64-p7b" placeholder="粘贴 certificate.p7b 的 Base64 内容"></textarea>
+          <div class="row" style="margin-top:8px">
+            <button class="btn sm blue" onclick="uploadB64Mfi()">Base64 导入并验签</button>
+          </div>
+        </details>
       </div>
       <div id="qr-wrap">
         <div id="qr-canvas-box"></div>
-        <div style="flex:1">
-          <div style="font-weight:700;font-size:14px;color:#7dd3fc">请用手机浏览器扫码上传（5 分钟有效）</div>
+        <div style="flex:1;min-width:0">
+          <div style="font-weight:700;font-size:14px;color:#7dd3fc">请用手机浏览器扫码上传（<span id="qr-remain">300</span> 秒有效）</div>
           <div class="hint" id="qr-url-text" style="word-break:break-all;margin-top:4px"></div>
+          <div id="qr-url-chips"></div>
+          <div class="hint" style="margin-top:6px;font-size:12px">提示：请确保手机与车机连在同一 Wi-Fi / 热点，或处于同一 ZeroTier / Tailscale 组网。</div>
           <button class="btn sm danger" style="margin-top:8px" onclick="toggleQrPortal(false)">关闭临时端口</button>
         </div>
       </div>
@@ -655,27 +749,100 @@
     } catch (_) {}
   }
 
-  // ---- Status Polling & UI Binding ----
+  // ---- Toast Feedback & Status Polling & UI Binding ----
+  let toastTimer = null;
+  function showToast(msg, kind) {
+    const bar = document.getElementById('toast-bar');
+    if (!bar) return;
+    bar.textContent = String(msg || '');
+    bar.className = 'show' + (kind ? (' ' + kind) : '');
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => { bar.classList.remove('show'); }, 3600);
+  }
+
   async function apiFetch(path, opts) {
-    const r = await fetch(API + path, opts);
-    return r.json();
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), 10000);
+    try {
+      const fetchOpts = Object.assign({}, opts || {}, { signal: ctrl.signal });
+      const r = await fetch(API + path, fetchOpts);
+      const text = await r.text();
+      let data = null;
+      try { data = text ? JSON.parse(text) : {}; } catch (_) { data = { ok: false, error: text || ('HTTP ' + r.status) }; }
+      if (!r.ok && data && typeof data === 'object' && data.ok === undefined) {
+        data.ok = false;
+        if (!data.error) data.error = 'HTTP ' + r.status;
+      }
+      return data;
+    } catch (e) {
+      if (e && e.name === 'AbortError') {
+        throw new Error('请求本地引擎超时 (:49530)');
+      }
+      throw new Error('无法连接本地引擎 (:49530)：' + (e && e.message ? e.message : e));
+    } finally {
+      clearTimeout(timer);
+    }
   }
 
   function renderQr(url) {
     const box = document.getElementById('qr-canvas-box');
     box.innerHTML = '';
+    if (typeof window.qrcode === 'function') {
+      try {
+        const qr = window.qrcode(0, 'M');
+        qr.addData(url);
+        qr.make();
+        box.innerHTML = qr.createSvgTag(4, 2);
+        return;
+      } catch (_) {}
+    }
     if (typeof window.QRCode === 'function') {
       try {
-        new window.QRCode(box, { text: url, width: 132, height: 132, correctLevel: 1 });
-      } catch (_) {
-        box.textContent = url;
-      }
-    } else {
-      box.textContent = url;
+        new window.QRCode(box, { text: url, width: 148, height: 148, correctLevel: 1 });
+        return;
+      } catch (_) {}
     }
+    box.style.color = '#0f172a';
+    box.style.fontSize = '12px';
+    box.style.maxWidth = '156px';
+    box.style.wordBreak = 'break-all';
+    box.textContent = url;
   }
 
   let lastQrUrl = '';
+  let lastQrUrlsKey = '';
+  let selectedQrIndex = 0;
+  let currentQrUrls = [];
+
+  function selectQrUrl(idx) {
+    if (!currentQrUrls.length) return;
+    selectedQrIndex = Math.max(0, Math.min(idx, currentQrUrls.length - 1));
+    const chosen = currentQrUrls[selectedQrIndex];
+    document.getElementById('qr-url-text').textContent = chosen;
+    if (chosen !== lastQrUrl) {
+      lastQrUrl = chosen;
+      renderQr(chosen);
+    }
+    document.querySelectorAll('#qr-url-chips button').forEach((btn, i) => {
+      btn.classList.toggle('active', i === selectedQrIndex);
+    });
+  }
+
+  function renderQrChips(urls) {
+    const chips = document.getElementById('qr-url-chips');
+    chips.innerHTML = '';
+    if (urls.length <= 1) return;
+    urls.forEach((u, idx) => {
+      const m = u.match(/^http:\/\/([^:/]+)/);
+      const ip = m ? m[1] : ('地址 ' + (idx + 1));
+      const b = document.createElement('button');
+      b.className = 'btn sm' + (idx === selectedQrIndex ? ' active' : '');
+      b.textContent = (idx === 0 ? '推荐: ' : '切换: ') + ip;
+      b.onclick = () => selectQrUrl(idx);
+      chips.appendChild(b);
+    });
+  }
+
   async function pollStatus() {
     try {
       const st = await apiFetch('/api/status');
@@ -699,18 +866,26 @@
       }
 
       const qrWrap = document.getElementById('qr-wrap');
+      const qrBtn = document.getElementById('btn-qr-portal');
       if (st.qr_portal && st.qr_portal.active && st.qr_portal.urls.length > 0) {
         qrWrap.classList.add('show');
-        const primaryUrl = st.qr_portal.urls[0];
-        document.getElementById('qr-url-text').textContent =
-          st.qr_portal.urls.join('  |  ') + '  (剩余 ' + st.qr_portal.remaining_secs + 's)';
-        if (primaryUrl !== lastQrUrl) {
-          lastQrUrl = primaryUrl;
-          renderQr(primaryUrl);
+        if (qrBtn) qrBtn.textContent = '关闭扫码上传';
+        document.getElementById('qr-remain').textContent = String(st.qr_portal.remaining_secs || 0);
+        currentQrUrls = st.qr_portal.urls.slice();
+        const key = currentQrUrls.join('|');
+        if (key !== lastQrUrlsKey) {
+          lastQrUrlsKey = key;
+          if (selectedQrIndex >= currentQrUrls.length) selectedQrIndex = 0;
+          renderQrChips(currentQrUrls);
         }
+        selectQrUrl(selectedQrIndex);
       } else {
         qrWrap.classList.remove('show');
+        if (qrBtn) qrBtn.textContent = '手机扫码上传证书';
         lastQrUrl = '';
+        lastQrUrlsKey = '';
+        currentQrUrls = [];
+        selectedQrIndex = 0;
       }
 
       document.getElementById('usb-badge').textContent =
@@ -799,80 +974,328 @@
     refreshDrawerButtons();
   };
 
+  const DEFAULT_PREFS = {
+    mode: 'auto',
+    width_mm: 240,
+    fps: 60,
+    hevc: false,
+    tesla_bt_audio_bypass: true,
+    statusbar_visible: true,
+    wifi_ssid: '',
+    wifi_passphrase: '',
+    upstream_ws_url: '',
+  };
+  const MODE_LABELS = {
+    auto: '自动（有线 + 无线）',
+    wired: '仅 USB 有线直连',
+    wireless: '无线 CarPlay',
+    lan_relay: '局域网桥接',
+  };
+
   window.setMode = async (mode) => {
-    if (!lastStatus) return;
-    const p = Object.assign({}, lastStatus.prefs, { mode });
-    await apiFetch('/api/prefs', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(p) });
-    pollStatus();
+    document.querySelectorAll('#mode-btns button').forEach((b) => {
+      b.classList.toggle('active', b.dataset.mode === mode);
+    });
+    const base = (lastStatus && lastStatus.prefs) ? lastStatus.prefs : (prefsDraft || DEFAULT_PREFS);
+    const p = Object.assign({}, DEFAULT_PREFS, base, { mode });
+    try {
+      const r = await apiFetch('/api/prefs', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(p),
+      });
+      if (r && r.ok) {
+        prefsDraft = Object.assign({}, p);
+        showToast('已切换连接方式：' + (MODE_LABELS[mode] || mode), 'ok');
+      } else {
+        showToast('切换失败：' + ((r && r.error) || '引擎未接受配置'), 'err');
+      }
+      pollStatus();
+    } catch (e) {
+      showToast(e.message || '切换连接方式失败', 'err');
+    }
   };
 
   window.saveAllPrefs = async () => {
-    if (!prefsDraft) return;
-    prefsDraft.wifi_ssid = document.getElementById('in-ssid').value.trim();
-    prefsDraft.wifi_passphrase = document.getElementById('in-pass').value;
-    prefsDraft.upstream_ws_url = document.getElementById('in-upstream').value.trim();
-    await apiFetch('/api/prefs', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(prefsDraft) });
-    closeDrawer();
-    pollStatus();
+    const draft = Object.assign({}, DEFAULT_PREFS, prefsDraft || (lastStatus && lastStatus.prefs) || {});
+    draft.wifi_ssid = document.getElementById('in-ssid').value.trim();
+    draft.wifi_passphrase = document.getElementById('in-pass').value;
+    draft.upstream_ws_url = document.getElementById('in-upstream').value.trim();
+    try {
+      const r = await apiFetch('/api/prefs', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(draft),
+      });
+      if (r && r.ok) {
+        prefsDraft = draft;
+        showToast('设置已保存并热生效', 'ok');
+        closeDrawer();
+      } else {
+        showToast('保存失败：' + ((r && r.error) || '未知错误'), 'err');
+      }
+      pollStatus();
+    } catch (e) {
+      showToast(e.message || '保存设置失败', 'err');
+    }
   };
 
   window.scanUsbMfi = async () => {
-    const r = await apiFetch('/api/mfi/scan-usb', { method: 'POST' });
-    alert(r.ok ? ('导入成功！来源: ' + r.source + ' (' + r.mfi.key_type + ')') : ('扫描结果: ' + (r.error || '未找到文件')));
-    pollStatus();
+    showToast('正在扫描车机 U 盘与持久化目录...', '');
+    try {
+      const r = await apiFetch('/api/mfi/scan-usb', { method: 'POST' });
+      if (r && r.ok) {
+        showToast('导入成功！来源：' + r.source + ' (' + r.mfi.key_type + ')', 'ok');
+      } else {
+        showToast('扫描结果：' + ((r && r.error) || '未找到 identity.pk8 与 certificate.p7b'), 'warn');
+      }
+      pollStatus();
+    } catch (e) {
+      showToast(e.message || 'U 盘扫描失败', 'err');
+    }
   };
 
   window.toggleQrPortal = async (force) => {
     const enable = typeof force === 'boolean' ? force : !(lastStatus && lastStatus.qr_portal && lastStatus.qr_portal.active);
-    const r = await apiFetch('/api/mfi/qr-portal', {
-      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ enable })
-    });
-    if (!r.ok) alert('扫码服务启动失败: ' + (r.error || ''));
-    pollStatus();
+    try {
+      const r = await apiFetch('/api/mfi/qr-portal', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ enable }),
+      });
+      if (!r || !r.ok) {
+        showToast('扫码服务操作失败：' + ((r && r.error) || '未知错误'), 'err');
+      } else if (enable) {
+        showToast('已开启手机扫码上传（临时端口 :49531 已自动放行 5 分钟）', 'ok');
+      } else {
+        showToast('已关闭扫码上传临时端口', '');
+      }
+      pollStatus();
+    } catch (e) {
+      showToast(e.message || '扫码服务请求失败', 'err');
+    }
   };
 
-  function fileToB64(file) {
-    return new Promise((res, rej) => {
-      const fr = new FileReader();
-      fr.onload = () => {
-        const a = new Uint8Array(fr.result);
-        let s = '';
-        for (let i = 0; i < a.length; i++) s += String.fromCharCode(a[i]);
-        res(btoa(s));
-      };
-      fr.onerror = rej;
-      fr.readAsArrayBuffer(file);
-    });
+  // ---- In-App Touch Local File Browser (no <input type="file">) ----
+  let fsCurrentPath = '';
+  let fsParentPath = null;
+  let fsAutoKeyPath = null;
+  let fsAutoCertPath = null;
+  let fsSelectedKey = '';
+  let fsSelectedCert = '';
+
+  function updateFsSelectionView() {
+    document.getElementById('fs-sel-key').textContent = fsSelectedKey || '未选择';
+    document.getElementById('fs-sel-cert').textContent = fsSelectedCert || '未选择';
   }
 
-  window.uploadLocalMfi = async () => {
-    const f1 = document.getElementById('in-pk8').files[0];
-    const f2 = document.getElementById('in-p7b').files[0];
-    if (!f1 || !f2) { alert('请同时选择 identity.pk8 与 certificate.p7b'); return; }
-    const r = await apiFetch('/api/mfi/upload', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ identity_b64: await fileToB64(f1), certificate_b64: await fileToB64(f2) })
-    });
-    alert(r.ok ? ('导入并验签成功：' + r.mfi.key_type) : ('校验失败：' + (r.error || '')));
-    pollStatus();
+  window.clearLocalSelection = () => {
+    fsSelectedKey = '';
+    fsSelectedCert = '';
+    updateFsSelectionView();
+  };
+
+  window.toggleLocalBrowser = (force) => {
+    const box = document.getElementById('local-mfi-box');
+    const open = typeof force === 'boolean' ? force : !box.classList.contains('open');
+    box.classList.toggle('open', open);
+    if (open) {
+      browseLocalFs(fsCurrentPath || '');
+    }
+  };
+
+  window.browseLocalParent = () => {
+    if (fsParentPath) browseLocalFs(fsParentPath);
+  };
+
+  window.browseLocalFs = async (dirPath) => {
+    const listEl = document.getElementById('fs-list');
+    listEl.innerHTML = '<div class="hint" style="padding:8px">正在读取目录...</div>';
+    try {
+      const q = dirPath ? ('?path=' + encodeURIComponent(dirPath)) : '';
+      const r = await apiFetch('/api/mfi/fs-list' + q);
+      if (!r || !r.ok) {
+        listEl.innerHTML = '<div class="hint" style="color:#fca5a5;padding:8px">' + ((r && r.error) || '无法读取目录') + '</div>';
+        showToast((r && r.error) || '无法读取目录', 'err');
+        return;
+      }
+      fsCurrentPath = r.current_path || '';
+      fsParentPath = r.parent_path || null;
+      fsAutoKeyPath = r.auto_key_path || null;
+      fsAutoCertPath = r.auto_cert_path || null;
+
+      document.getElementById('fs-cur-path').textContent = fsCurrentPath;
+      document.getElementById('btn-fs-up').disabled = !fsParentPath;
+      document.getElementById('btn-fs-up').style.opacity = fsParentPath ? '1' : '0.4';
+
+      const rootsBox = document.getElementById('fs-quick-roots');
+      rootsBox.innerHTML = '';
+      (r.quick_roots || []).forEach((rt) => {
+        const b = document.createElement('button');
+        b.className = 'btn sm' + (fsCurrentPath === rt.path ? ' active' : '');
+        b.textContent = rt.label;
+        b.onclick = () => browseLocalFs(rt.path);
+        rootsBox.appendChild(b);
+      });
+
+      const autoBanner = document.getElementById('fs-auto-banner');
+      autoBanner.classList.toggle('show', !!(r.auto_pair && fsAutoKeyPath && fsAutoCertPath));
+
+      listEl.innerHTML = '';
+      const entries = r.entries || [];
+      if (entries.length === 0) {
+        listEl.innerHTML = '<div class="hint" style="padding:8px">当前目录为空（或仅含大文件；证书文件通常 &lt; 64KB）。</div>';
+        return;
+      }
+      entries.forEach((ent) => {
+        const row = document.createElement('div');
+        row.className = 'fs-item' + (ent.is_dir ? ' dir' : (ent.is_cert_hint ? ' cert-hint' : ''));
+        const nameEl = document.createElement('div');
+        nameEl.className = 'fs-name';
+        nameEl.textContent = (ent.is_dir ? '📁 ' : '📄 ') + ent.name + (ent.is_dir ? '' : (' (' + ent.size + ' B)'));
+        row.appendChild(nameEl);
+
+        if (ent.is_dir) {
+          row.onclick = () => browseLocalFs(ent.path);
+        } else {
+          const btns = document.createElement('div');
+          btns.className = 'row';
+          btns.style.gap = '6px';
+          btns.style.flexShrink = '0';
+
+          const lower = String(ent.name || '').toLowerCase();
+          const bKey = document.createElement('button');
+          bKey.className = 'btn sm' + (fsSelectedKey === ent.path ? ' active' : '');
+          bKey.textContent = '设为私钥';
+          bKey.onclick = () => {
+            fsSelectedKey = ent.path;
+            updateFsSelectionView();
+            showToast('已选私钥：' + ent.name, '');
+          };
+
+          const bCert = document.createElement('button');
+          bCert.className = 'btn sm' + (fsSelectedCert === ent.path ? ' active' : '');
+          bCert.textContent = '设为证书';
+          bCert.onclick = () => {
+            fsSelectedCert = ent.path;
+            updateFsSelectionView();
+            showToast('已选证书：' + ent.name, '');
+          };
+
+          if (lower.endsWith('.pk8') || lower.endsWith('.key')) {
+            bKey.classList.add('primary');
+          } else if (lower.endsWith('.p7b') || lower.endsWith('.p7c') || lower.endsWith('.cer') || lower.endsWith('.crt')) {
+            bCert.classList.add('blue');
+          }
+
+          btns.appendChild(bKey);
+          btns.appendChild(bCert);
+          row.appendChild(btns);
+        }
+        listEl.appendChild(row);
+      });
+    } catch (e) {
+      listEl.innerHTML = '<div class="hint" style="color:#fca5a5;padding:8px">' + (e.message || '读取失败') + '</div>';
+      showToast(e.message || '读取目录失败', 'err');
+    }
+  };
+
+  async function importFromLocalPaths(keyPath, certPath) {
+    try {
+      const r = await apiFetch('/api/mfi/import-paths', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ key_path: keyPath, cert_path: certPath }),
+      });
+      if (r && r.ok) {
+        showToast('证书导入并验签成功：' + r.mfi.key_type, 'ok');
+        toggleLocalBrowser(false);
+        pollStatus();
+      } else {
+        showToast('证书校验失败：' + ((r && r.error) || '请确认私钥与证书匹配'), 'err');
+      }
+    } catch (e) {
+      showToast(e.message || '导入证书失败', 'err');
+    }
+  }
+
+  window.importAutoPair = () => {
+    if (!fsAutoKeyPath || !fsAutoCertPath) return;
+    importFromLocalPaths(fsAutoKeyPath, fsAutoCertPath);
+  };
+
+  window.importSelectedLocalMfi = () => {
+    if (!fsSelectedKey || !fsSelectedCert) {
+      showToast('请先在列表中分别点选私钥 (identity.pk8) 与证书 (certificate.p7b)', 'warn');
+      return;
+    }
+    importFromLocalPaths(fsSelectedKey, fsSelectedCert);
+  };
+
+  window.uploadB64Mfi = async () => {
+    const k = (document.getElementById('b64-pk8').value || '').replace(/\s+/g, '');
+    const c = (document.getElementById('b64-p7b').value || '').replace(/\s+/g, '');
+    if (!k || !c) {
+      showToast('请同时填入 identity.pk8 与 certificate.p7b 的 Base64 内容', 'warn');
+      return;
+    }
+    try {
+      const r = await apiFetch('/api/mfi/upload', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ identity_b64: k, certificate_b64: c }),
+      });
+      if (r && r.ok) {
+        showToast('Base64 导入并验签成功：' + r.mfi.key_type, 'ok');
+        toggleLocalBrowser(false);
+        pollStatus();
+      } else {
+        showToast('校验失败：' + ((r && r.error) || '格式无效'), 'err');
+      }
+    } catch (e) {
+      showToast(e.message || 'Base64 导入失败', 'err');
+    }
   };
 
   window.sendAction = async (action) => {
-    await apiFetch('/api/control', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ action }) });
-    pollStatus();
+    try {
+      const r = await apiFetch('/api/control', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action }),
+      });
+      if (r && r.ok) {
+        showToast(action === 'restart' ? '已请求重启 CarPlay 会话' : '已发送控制指令：' + action, 'ok');
+      } else {
+        showToast('指令执行失败：' + ((r && r.error) || ''), 'err');
+      }
+      pollStatus();
+    } catch (e) {
+      showToast(e.message || '发送控制指令失败', 'err');
+    }
   };
   window.sendWsKey = (action) => sendWsJson({ type: 'key', action });
 
   window.startSelfTest = async () => {
-    await apiFetch('/api/selftest/start', { method: 'POST' });
-    pollStatus();
+    try {
+      const r = await apiFetch('/api/selftest/start', { method: 'POST' });
+      if (r && r.ok) showToast('已启动本地加密回路自检', 'ok');
+      else showToast('自检启动失败：' + ((r && r.error) || ''), 'err');
+      pollStatus();
+    } catch (e) {
+      showToast(e.message || '启动自检失败', 'err');
+    }
   };
   window.stopSelfTest = async () => {
-    await apiFetch('/api/selftest/stop', { method: 'POST' });
-    hasLiveVideo = false;
-    idleScreen.classList.remove('hidden');
-    pollStatus();
+    try {
+      await apiFetch('/api/selftest/stop', { method: 'POST' });
+      hasLiveVideo = false;
+      idleScreen.classList.remove('hidden');
+      showToast('已停止协议回路自检', '');
+      pollStatus();
+    } catch (e) {
+      showToast(e.message || '停止自检失败', 'err');
+    }
   };
 
   async function refreshBtList() {
@@ -888,11 +1311,15 @@
         b.className = 'btn sm ' + (d.paired ? 'primary' : 'blue');
         b.textContent = d.paired ? '绑定并连接' : '配对';
         b.onclick = async () => {
-          const pr = await apiFetch('/api/bt/pair', {
-            method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ address: d.address })
-          });
-          alert(pr.ok ? '已绑定 ' + d.address : ('配对失败: ' + (pr.error || '')));
-          refreshBtList();
+          try {
+            const pr = await apiFetch('/api/bt/pair', {
+              method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ address: d.address })
+            });
+            showToast(pr && pr.ok ? ('已绑定 ' + d.address) : ('配对失败: ' + ((pr && pr.error) || '')), pr && pr.ok ? 'ok' : 'err');
+            refreshBtList();
+          } catch (e) {
+            showToast(e.message || '蓝牙配对失败', 'err');
+          }
         };
         div.appendChild(b);
         box.appendChild(div);
@@ -901,17 +1328,26 @@
   }
 
   window.enableIsolatedBt = async () => {
-    const r = await apiFetch('/api/bt/enable', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
-    alert(r.ok ? r.message : ('提示: ' + (r.error || '')));
-    refreshBtList();
-    pollStatus();
+    try {
+      const r = await apiFetch('/api/bt/enable', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
+      showToast(r && r.ok ? (r.message || '隔离蓝牙引导已启动') : ('提示：' + ((r && r.error) || '')), r && r.ok ? 'ok' : 'warn');
+      refreshBtList();
+      pollStatus();
+    } catch (e) {
+      showToast(e.message || '启动隔离蓝牙失败', 'err');
+    }
   };
 
   window.scanBtDevices = async () => {
-    const r = await apiFetch('/api/bt/scan', { method: 'POST' });
-    if (!r.ok) { alert('扫描失败: ' + (r.error || '请先启用隔离蓝牙')); return; }
-    setTimeout(refreshBtList, 2500);
-    setTimeout(refreshBtList, 6000);
+    try {
+      const r = await apiFetch('/api/bt/scan', { method: 'POST' });
+      if (!r || !r.ok) { showToast('扫描失败：' + ((r && r.error) || '请先启用隔离蓝牙'), 'warn'); return; }
+      showToast('正在扫描附近 iPhone（约 6 秒）...', '');
+      setTimeout(refreshBtList, 2500);
+      setTimeout(refreshBtList, 6000);
+    } catch (e) {
+      showToast(e.message || '扫描蓝牙设备失败', 'err');
+    }
   };
 
   connectWs();

@@ -17,7 +17,7 @@
     "subtitle_off": "CarPlay 后台引擎已暂停（0 占用）",
     "default_enabled": true
   },
-  "version": "1.0.1",
+  "version": "1.0.2",
   "glyph": "CP",
   "color": "linear-gradient(135deg,#10b981,#059669)",
   "permission_level": "L4",
@@ -36,7 +36,7 @@
     "allowed_domains": [],
     "cgroup_memory_mb": 512
   },
-  "changelog": "v1.0.1 全面适配 2026.26+ 固件：carplay-d 升级为动态扫描 /var/run/netns/chromium* 全命名空间监听 (:49530，自动兼容 chromium1 等新沙箱) 与多端口 WebApp 适配。",
+  "changelog": "v1.0.2 修复实车三大交互问题：① carplay-d 新增 CORS/Private-Network OPTIONS 预检中间件，彻底修复所有 JSON POST 按钮（扫码上传/切换连接方式/设置保存等）无响应；② 扫码上传自动放行/回收 :49531 车机防火墙、优先展示 wlan0 Wi-Fi 局域网地址并修复 qrcode-generator 矢量二维码渲染与多网卡切换；③ 新增车机内置触屏文件浏览器 + Base64 备用导入，彻底绕过特斯拉 Chromium 禁用 <input type=file>（管理员已禁止），并以车内 Toast 替代被拦截的 alert 弹窗；④ 守护脚本改用内容字节比对 (cmp -s) 确保版本升级必替换二进制。",
   "compatibility": {
     "platforms": [
       "infoz"

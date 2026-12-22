@@ -307,6 +307,7 @@ impl MfiStore {
             if now >= h.expires_at {
                 h.abort.abort();
                 *guard = None;
+                set_qr_firewall(false);
             } else {
                 let rem = h.expires_at.saturating_duration_since(now).as_secs();
                 let urls = discover_lan_urls(QR_PORTAL_PORT, &h.token);
@@ -330,6 +331,7 @@ impl MfiStore {
         if let Some(h) = self.qr_portal.lock().take() {
             h.abort.abort();
         }
+        set_qr_firewall(false);
         self.qr_portal_status()
     }
 
@@ -340,6 +342,7 @@ impl MfiStore {
         let listener = tokio::net::TcpListener::bind(addr)
             .await
             .map_err(|e| format!("启动扫码上传端口 :{QR_PORTAL_PORT} 失败: {e}"))?;
+        set_qr_firewall(true);
 
         let state = QrAppState {
             store: self.clone(),
@@ -361,6 +364,7 @@ impl MfiStore {
                     }
                 }
             }
+            set_qr_firewall(false);
         });
 
         *self.qr_portal.lock() = Some(QrPortalHandle {
@@ -369,6 +373,155 @@ impl MfiStore {
             abort: handle.abort_handle(),
         });
         Ok(self.qr_portal_status())
+    }
+
+    pub fn list_local_fs(raw_path: Option<&str>) -> Result<serde_json::Value, String> {
+        let quick_defs: [(&str, &str); 5] = [
+            ("U盘 (/media)", "/media"),
+            ("挂载盘 (/mnt)", "/mnt"),
+            ("持久化区 (/opt/games/usr)", "/opt/games/usr"),
+            ("应用数据 (/opt/games/var)", "/opt/games/var"),
+            ("临时目录 (/tmp)", "/tmp"),
+        ];
+        let mut quick_roots = Vec::new();
+        let mut default_dir: Option<PathBuf> = None;
+        for (label, p) in quick_defs {
+            let pb = PathBuf::from(p);
+            if pb.is_dir() {
+                if default_dir.is_none() {
+                    default_dir = Some(pb.clone());
+                }
+                quick_roots.push(serde_json::json!({ "label": label, "path": p }));
+            }
+        }
+        let target = match raw_path.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(s) => PathBuf::from(s),
+            None => default_dir.unwrap_or_else(|| PathBuf::from("/tmp")),
+        };
+        let canon = fs::canonicalize(&target).map_err(|e| format!("无法访问目录 {}: {e}", target.display()))?;
+        if !is_allowed_local_path(&canon) {
+            return Err("安全限制：仅允许浏览 U 盘 (/media, /mnt)、/opt/games、/home 与 /tmp 目录".to_owned());
+        }
+        if !canon.is_dir() {
+            return Err(format!("{} 不是目录", canon.display()));
+        }
+
+        let parent_path = canon
+            .parent()
+            .filter(|p| is_allowed_local_path(p))
+            .map(|p| p.display().to_string());
+
+        let auto_key = canon.join(KEY_FILE);
+        let auto_cert = canon.join(CERT_FILE);
+        let auto_pair = auto_key.is_file() && auto_cert.is_file();
+
+        let mut dirs: Vec<serde_json::Value> = Vec::new();
+        let mut files: Vec<serde_json::Value> = Vec::new();
+        let rd = fs::read_dir(&canon).map_err(|e| format!("读取目录失败: {e}"))?;
+        for entry in rd.flatten() {
+            let p = entry.path();
+            let Some(name) = p.file_name().and_then(|s| s.to_str()).map(str::to_owned) else {
+                continue;
+            };
+            if name.starts_with('.') {
+                continue;
+            }
+            let Ok(meta) = entry.metadata() else { continue };
+            if meta.is_dir() {
+                dirs.push(serde_json::json!({
+                    "name": name,
+                    "path": p.display().to_string(),
+                    "is_dir": true,
+                    "size": 0,
+                }));
+            } else if meta.is_file() {
+                let sz = meta.len();
+                let lower = name.to_ascii_lowercase();
+                let is_cert_ext = lower.ends_with(".pk8")
+                    || lower.ends_with(".p7b")
+                    || lower.ends_with(".der")
+                    || lower.ends_with(".pem")
+                    || lower.ends_with(".key")
+                    || lower.ends_with(".cer")
+                    || lower.ends_with(".crt")
+                    || lower.ends_with(".p7c");
+                if is_cert_ext || sz <= 65536 {
+                    files.push(serde_json::json!({
+                        "name": name,
+                        "path": p.display().to_string(),
+                        "is_dir": false,
+                        "size": sz,
+                        "is_cert_hint": is_cert_ext,
+                    }));
+                }
+            }
+        }
+        dirs.sort_by(|a, b| a["name"].as_str().cmp(&b["name"].as_str()));
+        files.sort_by(|a, b| {
+            let ah = a["is_cert_hint"].as_bool().unwrap_or(false);
+            let bh = b["is_cert_hint"].as_bool().unwrap_or(false);
+            bh.cmp(&ah).then_with(|| a["name"].as_str().cmp(&b["name"].as_str()))
+        });
+        dirs.truncate(120);
+        files.truncate(120);
+        dirs.extend(files);
+
+        Ok(serde_json::json!({
+            "ok": true,
+            "current_path": canon.display().to_string(),
+            "parent_path": parent_path,
+            "quick_roots": quick_roots,
+            "auto_pair": auto_pair,
+            "auto_key_path": if auto_pair { Some(auto_key.display().to_string()) } else { None },
+            "auto_cert_path": if auto_pair { Some(auto_cert.display().to_string()) } else { None },
+            "entries": dirs,
+        }))
+    }
+
+    pub fn import_from_paths(&self, key_path: &str, cert_path: &str) -> Result<MfiStatus, String> {
+        let kp = fs::canonicalize(key_path.trim()).map_err(|e| format!("无法找到私钥文件 {key_path}: {e}"))?;
+        let cp = fs::canonicalize(cert_path.trim()).map_err(|e| format!("无法找到证书文件 {cert_path}: {e}"))?;
+        if !is_allowed_local_path(&kp) || !is_allowed_local_path(&cp) {
+            return Err("安全限制：仅允许从 /media、/mnt、/opt/games、/home 或 /tmp 导入证书".to_owned());
+        }
+        if !kp.is_file() || !cp.is_file() {
+            return Err("所选路径必须是普通文件".to_owned());
+        }
+        let klen = fs::metadata(&kp).map_err(|e| format!("读取私钥属性失败: {e}"))?.len();
+        let clen = fs::metadata(&cp).map_err(|e| format!("读取证书属性失败: {e}"))?.len();
+        if klen == 0 || klen > MAX_FILE_BYTES as u64 {
+            return Err(format!("私钥文件大小异常 ({klen} bytes)"));
+        }
+        if clen == 0 || clen > MAX_FILE_BYTES as u64 {
+            return Err(format!("证书文件大小异常 ({clen} bytes)"));
+        }
+        let kb = fs::read(&kp).map_err(|e| format!("读取私钥失败: {e}"))?;
+        let cb = fs::read(&cp).map_err(|e| format!("读取证书失败: {e}"))?;
+        self.import_bytes(&kb, &cb)
+    }
+}
+
+fn is_allowed_local_path(p: &Path) -> bool {
+    const ROOTS: [&str; 6] = ["/media", "/mnt", "/run/media", "/opt/games", "/tmp", "/home"];
+    ROOTS.iter().any(|r| p.starts_with(Path::new(r)))
+}
+
+fn set_qr_firewall(open: bool) {
+    let port_s = QR_PORTAL_PORT.to_string();
+    for _ in 0..4 {
+        let ok = std::process::Command::new("iptables")
+            .args(["-D", "INPUT", "-p", "tcp", "--dport", &port_s, "-j", "ACCEPT"])
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        if !ok {
+            break;
+        }
+    }
+    if open {
+        let _ = std::process::Command::new("iptables")
+            .args(["-I", "INPUT", "1", "-p", "tcp", "--dport", &port_s, "-j", "ACCEPT"])
+            .status();
     }
 }
 
@@ -404,22 +557,47 @@ fn write_atomic_secure(path: &Path, data: &[u8], mode: u32) -> io::Result<()> {
 }
 
 fn discover_lan_urls(port: u16, token: &str) -> Vec<String> {
-    let mut urls = Vec::new();
+    let mut scored: Vec<(u8, String)> = Vec::new();
     if let Ok(ifaces) = if_addrs::get_if_addrs() {
         for iface in ifaces {
             if iface.is_loopback() {
+                continue;
+            }
+            let name = iface.name.to_ascii_lowercase();
+            // Skip cellular modem & docker/internal bridge interfaces unreachable from phone LAN
+            if name.starts_with("rmnet")
+                || name.starts_with("wwan")
+                || name.starts_with("ccmni")
+                || name.starts_with("docker")
+                || name.starts_with("veth")
+            {
                 continue;
             }
             if let IpAddr::V4(v4) = iface.ip() {
                 if v4.is_link_local() {
                     continue;
                 }
-                urls.push(format!("http://{v4}:{port}/setup?t={token}"));
+                let oct = v4.octets();
+                // Skip Tesla internal APE/Gateway Ethernet subnets (192.168.90.x - 192.168.93.x)
+                if oct[0] == 192 && oct[1] == 168 && (90..=93).contains(&oct[2]) {
+                    continue;
+                }
+                let prio: u8 = if name.starts_with("wlan") || name.starts_with("wl") {
+                    0
+                } else if name.starts_with("zt") || name.starts_with("tailscale") {
+                    1
+                } else if name.starts_with("eth") || name.starts_with("en") {
+                    2
+                } else {
+                    3
+                };
+                scored.push((prio, format!("http://{v4}:{port}/setup?t={token}")));
             }
         }
     }
-    urls.sort();
-    urls.dedup();
+    scored.sort();
+    scored.dedup_by(|a, b| a.1 == b.1);
+    let mut urls: Vec<String> = scored.into_iter().map(|(_, u)| u).collect();
     if urls.is_empty() {
         urls.push(format!("http://127.0.0.1:{port}/setup?t={token}"));
     }

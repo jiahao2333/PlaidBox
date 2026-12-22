@@ -1,5 +1,5 @@
 #!/bin/bash
-# PlaidBox Native CarPlay L4 Companion Service v1.0.0
+# PlaidBox Native CarPlay L4 Companion Service v1.0.2
 # Atomically stages static carplay-d binary into /run/appstore/bin (avoiding noexec /opt/games & ETXTBSY).
 set -euo pipefail
 export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:${PATH:-}"
@@ -21,12 +21,8 @@ fi
 need_stage=0
 if [ ! -x "$RUN_BIN" ]; then
     need_stage=1
-else
-    src_sz="$(stat -c %s "$SRC_BIN" 2>/dev/null || echo 0)"
-    dst_sz="$(stat -c %s "$RUN_BIN" 2>/dev/null || echo 1)"
-    if [ "$src_sz" != "$dst_sz" ]; then
-        need_stage=1
-    fi
+elif ! cmp -s "$SRC_BIN" "$RUN_BIN" 2>/dev/null; then
+    need_stage=1
 fi
 
 if [ "$need_stage" = "1" ]; then
