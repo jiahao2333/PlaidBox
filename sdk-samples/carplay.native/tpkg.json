@@ -3,7 +3,7 @@
   "app_id": "carplay.native",
   "name": "PlaidBox 原生 CarPlay",
   "launcher_title_ascii": "CarPlay",
-  "summary": "纯软件离线 MFi 零盒子 Apple CarPlay：支持原车蓝牙零外设无线 CarPlay（内存无损切换内置 BlueZ + 手机热点自动读密）、手套箱 USB 数据线即插即用、原生 1920×1200 16:10 零黑边满屏 60fps、原车音响直出与左滚轮调音量。",
+  "summary": "纯软件离线 MFi 零盒子 Apple CarPlay：支持车机自建 5GHz 专属热点（ve-cp0 双频并发 + 无网关 DHCP 保留手机 5G 上网，手机无需开热点）+ 原车蓝牙零外设无线 CarPlay + 手套箱 USB 即插即用、1920×1200 16:10 60fps 满屏与原车音响直出。",
   "category": "tools",
   "type": "webapp",
   "surfaces": [
@@ -17,7 +17,7 @@
     "subtitle_off": "CarPlay 后台引擎已暂停（0 占用）",
     "default_enabled": true
   },
-  "version": "1.0.11",
+  "version": "1.0.12",
   "glyph": "CP",
   "color": "linear-gradient(135deg,#10b981,#059669)",
   "permission_level": "L4",
@@ -36,7 +36,7 @@
     "allowed_domains": [],
     "cgroup_memory_mb": 512
   },
-  "changelog": "v1.0.11 彻底根治 Linux 5.4 QCA6595 蓝牙芯片切栈与休眠断电死锁：① 在切栈或回滚断电前，保持 BMP-BT-REG-ON 供电状态，先停 bluetoothd、下发 HCIDEVDOWN 并等待 btattach 彻底卸载 hci0 后再断电重上电，杜绝 qca_setup/hci_unregister_dev 内核 D 状态卡死；② 同步内存无损保护 /usr/bin/bt-power-mcu，防止车辆 S3 休眠时先断电后停 btattach；③ 切换开启时等待 2.2 秒让 qca_setup 完整刷入 gnbtfw20.tlv + gnnv20.bin 固件后再启动 BlueZ/QtCarBluetooth；④ 继承 v1.0.10 对 /var/run/dbus/system_bus_socket、/sbin/sv、switching 锁及前端 40 秒超时的修复。",
+  "changelog": "v1.0.12 新增「车机自建 5GHz 专属热点 + 无网关 DHCP」彻底解决 iPhone 个人热点无法自连无线 CarPlay：① 基于特斯拉 AMD Ryzen QCA6595 芯片的双频 DBS STA+AP 硬件并发能力，在 ConnMan 原生黑名单虚拟网卡 ve-cp0 (192.168.49.1/24) 上自建 5GHz Ch149 (5745MHz) WPA2 专属热点，完全不干扰原车 wlan0 与 4G LTE 联网；② 绕过车机 dnsmasq no-DHCP 限制，内置纯 Rust 无网关 DHCPv4 服务端（省略 Option 3 网关与 Option 6 DNS），iPhone 连上车机热点后仍保持自身 5G 蜂窝流量上网，彻底告别手机开热点或第三方热点；③ 蓝牙 iAP2 自动下发车机热点凭证、精确 5GHz 信道与 AP BSSID 实现秒连，并固定在 ve-cp0 上走裸包 mDNS 与防火墙自动放行。",
   "compatibility": {
     "platforms": [
       "infoz"

@@ -495,8 +495,9 @@ pub fn run_cli_selftest() -> Result<String, String> {
     let wired_frames = run_single_loopback(true).map_err(|e| format!("wired loopback failed: {e}"))?;
     let wireless_frames = run_single_loopback(false).map_err(|e| format!("wireless loopback failed: {e}"))?;
     crate::mdns_tesla::run_mdns_conflict_selftest().map_err(|e| format!("raw mdns conflict selftest failed: {e}"))?;
+    crate::car_ap::selftest_dhcp_packet().map_err(|e| format!("routerless dhcp selftest failed: {e}"))?;
     Ok(format!(
-        "CARPLAY_SELFTEST_OK wired=pass({wired_frames}f) wireless=pass({wireless_frames}f) mdns5353=pass mfi=ecdsa-p256 hid=2finger"
+        "CARPLAY_SELFTEST_OK wired=pass({wired_frames}f) wireless=pass({wireless_frames}f) mdns5353=pass dhcp=routerless mfi=ecdsa-p256 hid=2finger"
     ))
 }
 

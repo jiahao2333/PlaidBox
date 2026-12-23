@@ -282,7 +282,7 @@
       </div>
       <div>
         <div class="brand-title">PlaidBox 原生 CarPlay</div>
-        <div class="brand-sub">纯软件离线 MFi · 零盒子 USB 有线直连 + 无线热点/蓝牙引导 · 60fps WebCodecs 无边框全屏</div>
+        <div class="brand-sub">纯软件离线 MFi · 车机自建 5GHz 专属热点 + 原车蓝牙零外设无线 + 手套箱 USB 直连 · 60fps 全屏</div>
       </div>
     </div>
     <div class="row">
@@ -349,20 +349,24 @@
         </div>
       </div>
 
-      <h3 style="margin-top:6px">② 连接方式（有线直连 + 原车蓝牙零外设无线）<span class="badge warn" id="airplay-pair-badge">有线就绪</span></h3>
+      <h3 style="margin-top:6px">② 连接方式（车机自建 5GHz 热点 + 原车蓝牙零外设无线 + 有线直连）<span class="badge warn" id="airplay-pair-badge">有线就绪</span></h3>
       <div class="row" id="mode-btns">
         <button class="btn sm" data-mode="auto" onclick="setMode('auto')">自动（有线 + 无线）</button>
         <button class="btn sm" data-mode="wired" onclick="setMode('wired')">仅 USB 有线直连</button>
         <button class="btn sm" data-mode="wireless" onclick="setMode('wireless')">无线 CarPlay</button>
         <button class="btn sm" data-mode="lan_relay" onclick="setMode('lan_relay')">局域网桥接</button>
       </div>
+      <div class="row" id="car-ap-idle-row" style="margin-top:2px">
+        <button class="btn sm primary" id="btn-car-ap-idle" onclick="toggleCarSoftAp()">开启车机 5GHz 专属热点</button>
+        <span class="badge" id="car-ap-badge">检测车机双频 Wi-Fi...</span>
+      </div>
       <div class="row" id="native-bt-idle-row" style="margin-top:2px">
         <button class="btn sm blue" id="btn-native-bt-idle" onclick="toggleNativeBluez()">开启原车蓝牙零外设无线模式</button>
         <span class="badge" id="native-bt-badge">检测原车蓝牙栈...</span>
       </div>
       <div class="hint" id="conn-guide">
-        • <b>原车蓝牙零外设无线（免买蓝牙棒 · 推荐体验）</b>：点击上方「开启原车蓝牙零外设无线模式」，通过内存无损挂载启用特斯拉内置 BlueZ 蓝牙栈（不改写系统分区，随时可一键恢复原厂蓝牙栈或重启自动还原）。① 开启后请在<b>特斯拉原厂蓝牙界面重新配对并连接一次 iPhone</b>；② 打开 iPhone「个人热点」并在车机 Wi-Fi 连接该热点（勾选「在行驶中保持连接」），引擎将自动读取热点密码并通过原车蓝牙 iAP2 零外设唤醒 1920×1200 60fps 无线 CarPlay。<br>
-        • <b>有线零盒子（即插即用 · 60fps + 车机音响）</b>：数据线插入<b>副驾手套箱 USB-A 口</b>（中控扶手箱与后排 Type-C 为纯充电口），解锁 iPhone 点「信任此电脑」即可直出车机音响，方向盘左滚轮调音量；也可继续使用手套箱免驱 USB 蓝牙棒（<code>/dev/vhci</code>）或局域网桥接。
+        • <b>车机自建 5GHz 专属热点 + 原车蓝牙零外设无线（真正上车即连 · 推荐）</b>：① 保持上方「车机自建 5GHz 专属热点」开启（车机在 <code>ve-cp0</code> 独立发射 5GHz Ch149 热点，不影响车机 4G 联网与 Wi-Fi，且内置无网关 DHCP，<b>iPhone 连上后自动保持自身 5G 流量上网，彻底不用开手机个人热点</b>）；② 开启「原车蓝牙零外设无线模式」并在特斯拉原厂蓝牙菜单配对连接 iPhone，蓝牙 iAP2 会自动把热点凭证下发给手机实现秒连 60fps 无线 CarPlay。<br>
+        • <b>有线零盒子（即插即用 · 60fps + 车机音响）</b>：数据线插入<b>副驾手套箱 USB-A 口</b>（中控扶手箱与后排 Type-C 为纯充电口），解锁 iPhone 点「信任此电脑」即可直出车机音响，方向盘左滚轮调音量；也可继续使用手套箱免驱 USB 蓝牙棒或局域网桥接。
       </div>
       <div class="hint" id="hw-probe-line" style="color:#a7f3d0"></div>
     </div>
@@ -421,19 +425,32 @@
       <button class="btn sm" id="btn-sb-vis" onclick="toggleStatusbar()">顶栏状态胶囊: 开</button>
     </div>
 
-    <div class="sec-title">第二步：无线 CarPlay（原车蓝牙零外设 / 独立蓝牙棒）</div>
+    <div class="sec-title">第二步：无线 CarPlay（车机自建 5GHz 热点 + 原车蓝牙零外设）</div>
     <div class="hint" id="drawer-bt-summary">正在探测车机蓝牙与 Wi-Fi 拓扑...</div>
+    <div class="row">
+      <button class="btn sm primary" id="btn-car-ap-drawer" onclick="toggleCarSoftAp()">开启车机 5GHz 专属热点</button>
+      <span class="badge" id="drawer-car-ap-badge">检测中</span>
+    </div>
+    <div class="hint" style="font-size:12px">说明：车机在 <code>ve-cp0</code> 独立广播 5GHz CarPlay 热点并内置无网关 DHCP（<code>192.168.49.1/24</code>），iPhone 自动接入投屏的同时保持自身 5G 蜂窝流量上网，彻底解决手机开个人热点自连冲突，且不干扰原车 Wi-Fi 与 4G LTE。</div>
+    <div class="field-row">
+      <label>车机专属热点名称 (Car SoftAP SSID)</label>
+      <input class="input" id="in-ap-ssid" placeholder="默认自动生成 Tesla-CarPlay-XXXX">
+    </div>
+    <div class="field-row">
+      <label>车机专属热点密码 (WPA2，至少 8 位，蓝牙自动下发免手输)</label>
+      <input class="input" id="in-ap-pass" type="password" placeholder="自动生成 10 位随机 WPA2 密码">
+    </div>
     <div class="row">
       <button class="btn sm blue" id="btn-native-bt-drawer" onclick="toggleNativeBluez()">开启原车蓝牙零外设无线</button>
       <span class="badge" id="drawer-native-bt-badge">原厂栈</span>
     </div>
     <div class="hint" style="font-size:12px">说明：开启原车蓝牙零外设模式仅做内存无损挂载，不改动系统分区；切换后需在特斯拉原厂蓝牙界面重新配对一次 iPhone，随时可点此一键恢复原厂蓝牙。</div>
     <div class="field-row">
-      <label>无线 Wi-Fi / iPhone 个人热点名称 (SSID)</label>
-      <input class="input" id="in-ssid" placeholder="例如 iPhone 热点名称（需在车机 Wi-Fi 勾行驶中保持连接）">
+      <label>备用：外部路由器 / 第三方热点名称 (仅关闭车机热点时生效)</label>
+      <input class="input" id="in-ssid" placeholder="关闭车机自建热点后回退使用的 Wi-Fi SSID">
     </div>
     <div class="field-row">
-      <label>热点密码 (WPA2 Passphrase)</label>
+      <label>备用：外部热点密码 (WPA2 Passphrase)</label>
       <input class="input" id="in-pass" type="password" placeholder="热点密码（同网直连可留空）">
     </div>
     <div class="row">
@@ -1281,8 +1298,9 @@
     });
   }
 
-  const UI_VERSION = '1.0.11';
+  const UI_VERSION = '1.0.12';
   let nativeBtBusy = false;
+  let carApBusy = false;
 
   async function pollStatus() {
     try {
@@ -1302,9 +1320,12 @@
       document.getElementById('idle-dot').className = 'dot ' + (st.video.stream_active ? 'ok' : (st.mfi.ready ? 'blue' : ''));
 
       const wp = st.wireless_probe || {};
+      const ap = st.car_ap || {};
       const btSwitching = nativeBtBusy || !!wp.switching;
       const nativeActive = !!(wp.native_bluez_active && wp.bluez_dbus_ready);
       const nativeSupported = !!wp.native_bluez_supported;
+      const apActive = !!ap.active;
+      const apSupported = !!ap.supported;
 
       const pairBadge = document.getElementById('airplay-pair-badge');
       if (pairBadge) {
@@ -1312,6 +1333,9 @@
         if (btSwitching) {
           pairBadge.textContent = '正在切换原车蓝牙栈...';
           pairBadge.className = 'badge blue';
+        } else if (nativeActive && apActive) {
+          pairBadge.textContent = '车机 ' + (ap.band || '5 GHz') + ' 热点 + 原车蓝牙全自动就绪';
+          pairBadge.className = 'badge ok';
         } else if (nativeActive) {
           pairBadge.textContent = '原车蓝牙零外设无线已就绪 (' + (wp.tesla_bt_type || 'bluez') + ')';
           pairBadge.className = 'badge ok';
@@ -1321,8 +1345,11 @@
         } else if (st.usb_iphones && st.usb_iphones.length > 0) {
           pairBadge.textContent = '有线 CarPlay 已连接';
           pairBadge.className = 'badge ok';
+        } else if (apActive) {
+          pairBadge.textContent = '车机 ' + (ap.band || '5 GHz') + ' 热点在线 · 待开启蓝牙引导';
+          pairBadge.className = 'badge blue';
         } else if (nativeSupported) {
-          pairBadge.textContent = '支持原车蓝牙零外设无线';
+          pairBadge.textContent = '支持车机自建热点 + 原车蓝牙无线';
           pairBadge.className = 'badge blue';
         } else if (st.prefs && st.prefs.mode === 'wireless') {
           pairBadge.textContent = '缺少 USB 蓝牙棒 · 纯热点无法唤醒 iOS';
@@ -1332,6 +1359,45 @@
           pairBadge.className = 'badge blue';
         }
       }
+
+      const updateCarApBtn = (btnId, badgeId) => {
+        const btn = document.getElementById(btnId);
+        const badge = document.getElementById(badgeId);
+        if (btn) {
+          btn.disabled = carApBusy || (!apSupported && !apActive);
+          if (carApBusy) {
+            btn.textContent = '正在配置车机 5GHz 热点...';
+            btn.className = 'btn sm';
+          } else if (apActive) {
+            btn.textContent = '关闭车机 5GHz 专属热点';
+            btn.className = 'btn sm active';
+          } else {
+            btn.textContent = '一键开启车机 5GHz 专属热点';
+            btn.className = 'btn sm primary';
+          }
+        }
+        if (badge) {
+          if (carApBusy) {
+            badge.textContent = '正在创建 ve-cp0 与无网关 DHCP...';
+            badge.className = 'badge blue';
+          } else if (apActive) {
+            const clientNote = ap.last_client_ip ? (' · 手机 ' + ap.last_client_ip) : ' · 手机免开热点/保 5G';
+            badge.textContent = '已广播 · ' + (ap.ssid || 'Tesla-CarPlay') + ' (' + (ap.band || '5 GHz') + ' Ch' + (ap.channel || 149) + ' · ' + (ap.ipv4 || '192.168.49.1') + clientNote + ')';
+            badge.className = 'badge ok';
+          } else if (ap.error) {
+            badge.textContent = '未开启 · ' + ap.error;
+            badge.className = 'badge warn';
+          } else if (apSupported) {
+            badge.textContent = '车机 QCA 双频并发就绪 · 点击即可开启';
+            badge.className = 'badge blue';
+          } else {
+            badge.textContent = '当前环境不支持车机自建热点（使用车机 Wi-Fi）';
+            badge.className = 'badge';
+          }
+        }
+      };
+      updateCarApBtn('btn-car-ap-idle', 'car-ap-badge');
+      updateCarApBtn('btn-car-ap-drawer', 'drawer-car-ap-badge');
 
       const updateNativeBtBtn = (btnId, badgeId) => {
         const btn = document.getElementById(btnId);
@@ -1438,10 +1504,13 @@
         });
       }
 
+      const apSummary = apActive
+        ? (' · 车机自建热点 ' + ap.ssid + ' (' + (ap.band || '5 GHz') + ' Ch' + (ap.channel || 149) + ' · ' + ap.ipv4 + ')')
+        : '';
       document.getElementById('hw-probe-line').textContent =
-        '车机硬件探测：' + st.wireless_probe.summary_zh +
+        '车机硬件探测：' + st.wireless_probe.summary_zh + apSummary +
         (st.wireless_probe.wlan_ip ? (' · wlan IP ' + st.wireless_probe.wlan_ip) : '');
-      document.getElementById('drawer-bt-summary').textContent = st.wireless_probe.summary_zh;
+      document.getElementById('drawer-bt-summary').textContent = st.wireless_probe.summary_zh + apSummary;
       const inPassPoll = document.getElementById('in-pass');
       if (inPassPoll && st.wireless_probe) {
         inPassPoll.placeholder = st.wireless_probe.wlan_has_saved_passphrase
@@ -1510,6 +1579,8 @@
   window.openDrawer = () => {
     if (lastStatus) {
       prefsDraft = Object.assign({}, lastStatus.prefs);
+      document.getElementById('in-ap-ssid').value = prefsDraft.car_softap_ssid || '';
+      document.getElementById('in-ap-pass').value = prefsDraft.car_softap_passphrase || '';
       document.getElementById('in-ssid').value = prefsDraft.wifi_ssid || (lastStatus.wireless_probe.wlan_ssid || '');
       document.getElementById('in-pass').value = prefsDraft.wifi_passphrase || '';
       document.getElementById('in-pass').placeholder = lastStatus.wireless_probe.wlan_has_saved_passphrase
@@ -1569,6 +1640,9 @@
     wifi_passphrase: '',
     upstream_ws_url: '',
     native_bluez_mode: false,
+    car_softap_enabled: true,
+    car_softap_ssid: '',
+    car_softap_passphrase: '',
   };
   const MODE_LABELS = {
     auto: '自动（有线 + 无线）',
@@ -1603,6 +1677,8 @@
 
   window.saveAllPrefs = async () => {
     const draft = Object.assign({}, DEFAULT_PREFS, prefsDraft || (lastStatus && lastStatus.prefs) || {});
+    draft.car_softap_ssid = document.getElementById('in-ap-ssid').value.trim();
+    draft.car_softap_passphrase = document.getElementById('in-ap-pass').value;
     draft.wifi_ssid = document.getElementById('in-ssid').value.trim();
     draft.wifi_passphrase = document.getElementById('in-pass').value;
     draft.upstream_ws_url = document.getElementById('in-upstream').value.trim();
@@ -1949,6 +2025,35 @@
       });
     } catch (_) {}
   }
+
+  window.toggleCarSoftAp = async () => {
+    if (carApBusy) return;
+    const ap = (lastStatus && lastStatus.car_ap) || {};
+    const enable = !ap.active;
+    carApBusy = true;
+    showToast(enable
+      ? '正在创建车机 5GHz 专属热点 (ve-cp0 + 无网关 DHCP)...'
+      : '正在关闭车机自建虚拟热点...', '');
+    try {
+      const r = await apiFetch('/api/wifi/softap', {
+        method: 'POST',
+        timeoutMs: 25000,
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ enable }),
+      });
+      if (r && r.ok) {
+        if (prefsDraft) prefsDraft.car_softap_enabled = enable;
+        showToast(r.message || (enable ? '车机 5GHz 专属热点已开启' : '车机自建热点已关闭'), 'ok');
+      } else {
+        showToast('车机热点操作失败：' + ((r && r.error) || '未知错误'), 'err');
+      }
+    } catch (e) {
+      showToast(e.message || '车机热点请求失败', 'err');
+    } finally {
+      carApBusy = false;
+      await pollStatus();
+    }
+  };
 
   window.toggleNativeBluez = async () => {
     if (nativeBtBusy) return;
