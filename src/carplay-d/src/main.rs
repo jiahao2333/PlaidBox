@@ -665,14 +665,17 @@ impl AppState {
             probe.wlan_ssid.unwrap_or_default()
         };
         let wifi = if !ssid.is_empty() {
+            let (passphrase, security) = if !p.wifi_passphrase.is_empty() {
+                (p.wifi_passphrase.clone(), Iap2WirelessSecurity::WpaWpa2)
+            } else if let Some((cm_pw, cm_sec)) = crate::bt_tesla::read_connman_wifi_credentials(&ssid) {
+                (cm_pw, cm_sec)
+            } else {
+                (String::new(), Iap2WirelessSecurity::None)
+            };
             Some(WifiConfig {
                 ssid,
-                passphrase: p.wifi_passphrase.clone(),
-                security: if p.wifi_passphrase.is_empty() {
-                    Iap2WirelessSecurity::None
-                } else {
-                    Iap2WirelessSecurity::WpaWpa2
-                },
+                passphrase,
+                security,
                 interface: probe.wlan_iface,
             })
         } else {
@@ -1048,7 +1051,33 @@ impl AppState {
                         }
                     }
                 }
+                if prefs.mode == "wireless" {
+                    let ssid_label = probe.wlan_ssid.as_deref().unwrap_or("Wi-Fi");
+                    self.set_phase(
+                        "WAIT_BT_DONGLE",
+                        &format!(
+                            "车机已连热点 {ssid_label} ({wlan_ip})，等待蓝牙 iAP2 触发：苹果 iOS 无线 CarPlay 必须经蓝牙 RFCOMM 唤醒，原车 {} 蓝牙由电话钥匙独占，请在手套箱插免驱 USB 蓝牙棒（CSR8510）或切换有线直连",
+                            probe.tesla_bt_type
+                        ),
+                    );
                 }
+                } else if prefs.mode == "wireless" {
+                    self.set_phase(
+                        "WAIT_BT_DONGLE",
+                        &format!(
+                            "无线待机中：请先将车机 Wi-Fi 连上手机热点，并在手套箱插入免驱 USB 蓝牙棒（原车 {} 蓝牙由电话钥匙独占，纯热点无法唤醒 iOS 无线 CarPlay）",
+                            probe.tesla_bt_type
+                        ),
+                    );
+                }
+            } else if prefs.mode == "wireless" {
+                self.set_phase(
+                    "WAIT_BT_DONGLE",
+                    &format!(
+                        "无线待机中：请先将车机 Wi-Fi 连上手机热点，并在手套箱插入免驱 USB 蓝牙棒（原车 {} 蓝牙由电话钥匙独占，纯热点无法唤醒 iOS 无线 CarPlay）",
+                        probe.tesla_bt_type
+                    ),
+                );
             }
         }
     }
@@ -1248,6 +1277,7 @@ fn inspect_usb_bus(
     phase_zh: &str,
     mfi_ready: bool,
     lockdown_paired: bool,
+    wireless_probe: &TeslaWirelessProbe,
 ) -> (Vec<UsbBusDevice>, bool, String) {
     let mut devs = Vec::new();
     if let Ok(rd) = fs::read_dir("/sys/bus/usb/devices") {
@@ -1377,6 +1407,15 @@ fn inspect_usb_bus(
         format!(
             "已检测到手套箱 USB 集线器 ({}) 在线，等待插入 iPhone 数据线（若使用无源集线器出现断连，请直插手套箱口或换带供电集线器）。",
             names.join("、")
+        )
+    } else if !wireless_probe.bluez_dbus_ready
+        && wireless_probe.usb_bt_dongles.is_empty()
+        && let Some(ip) = wireless_probe.wlan_ip.as_deref()
+    {
+        format!(
+            "当前手套箱 USB 口未检测到 iPhone 或 USB 蓝牙棒。📶 车机 Wi-Fi 已连热点「{}」({ip})：注意苹果 iOS 协议规定【拔掉 USB 线仅开手机热点不会自动回连无线 CarPlay】，必须经蓝牙 RFCOMM (iAP2) 唤醒手机。原车 {} 蓝牙由电话钥匙独占，如需无线请在手套箱分线器插 ¥15 免驱 USB 蓝牙棒（推荐 CSR8510 0a12:0001，本机 /dev/vhci 已就绪），或插回手套箱 USB 数据线有线投屏。",
+            wireless_probe.wlan_ssid.as_deref().unwrap_or("Wi-Fi"),
+            wireless_probe.tesla_bt_type
         )
     } else {
         "当前手套箱 USB 口未检测到 iPhone（仅检测到车机内置模块）。⚠️ 2022+ Model 3/Y 中控扶手箱与后排所有 Type-C 口均为【纯充电口、无数据线】；请将 iPhone 用数据线插入【副驾手套箱 USB-A 口】；若已插入无反应请换一根数据线或点击「重置手套箱 USB 供电」。".to_owned()
@@ -1632,8 +1671,9 @@ async fn api_status(State(st): State<Arc<AppState>>) -> Json<StatusResponse> {
     let mfi_st = st.mfi.status();
     let lockdown_records = count_lockdown_pair_records(&st.data_dir);
     let lockdown_paired = lockdown_records > 0;
+    let wireless_probe = probe_tesla_wireless();
     let (usb_bus_devices, usb_power_disabled, usb_diagnosis_zh) =
-        inspect_usb_bus(&phase, &phase_zh, mfi_st.ready, lockdown_paired);
+        inspect_usb_bus(&phase, &phase_zh, mfi_st.ready, lockdown_paired, &wireless_probe);
     Json(StatusResponse {
         ok: true,
         version: VERSION.to_owned(),
@@ -1646,7 +1686,7 @@ async fn api_status(State(st): State<Arc<AppState>>) -> Json<StatusResponse> {
         qr_portal: st.mfi.qr_portal_status(),
         video: st.sink.stats(),
         prefs: st.prefs.read().clone(),
-        wireless_probe: probe_tesla_wireless(),
+        wireless_probe,
         lan_relay: st.lan_relay.status(),
         netns: st.netns_status.read().clone(),
         usb_iphones: list_usb_iphones(),
@@ -1694,8 +1734,9 @@ async fn api_usb_recover(State(st): State<Arc<AppState>>) -> Json<serde_json::Va
     st.restart_supervisors();
     let (phase, phase_zh) = st.phase.read().clone();
     let lockdown_paired = count_lockdown_pair_records(&st.data_dir) > 0;
+    let wireless_probe = probe_tesla_wireless();
     let (usb_bus_devices, usb_power_disabled, usb_diagnosis_zh) =
-        inspect_usb_bus(&phase, &phase_zh, st.mfi.status().ready, lockdown_paired);
+        inspect_usb_bus(&phase, &phase_zh, st.mfi.status().ready, lockdown_paired, &wireless_probe);
     Json(serde_json::json!({
         "ok": true,
         "message": format!("已执行手套箱 USB 恢复：{notes}"),

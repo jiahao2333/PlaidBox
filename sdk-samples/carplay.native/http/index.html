@@ -1289,10 +1289,13 @@
 
       const pairBadge = document.getElementById('airplay-pair-badge');
       if (pairBadge) {
-        const hasBt = st.wireless_probe && (st.wireless_probe.isolated_bluez_ready || (st.wireless_probe.usb_bt_dongles && st.wireless_probe.usb_bt_dongles.length > 0));
+        const hasBt = st.wireless_probe && (st.wireless_probe.bluez_dbus_ready || (st.wireless_probe.usb_bt_dongles && st.wireless_probe.usb_bt_dongles.length > 0));
         if (hasBt) {
-          pairBadge.textContent = st.wireless_probe.isolated_bluez_ready ? '无线蓝牙引导已就绪 (/dev/vhci)' : '检测到外接 USB 蓝牙棒';
+          pairBadge.textContent = st.wireless_probe.bluez_dbus_ready ? '无线蓝牙引导已就绪 (/dev/vhci)' : '检测到外接 USB 蓝牙棒';
           pairBadge.className = 'badge ok';
+        } else if (st.prefs && st.prefs.mode === 'wireless') {
+          pairBadge.textContent = '缺少 USB 蓝牙棒 · 纯热点无法唤醒 iOS';
+          pairBadge.className = 'badge warn';
         } else if (st.usb_iphones && st.usb_iphones.length > 0) {
           pairBadge.textContent = '有线 CarPlay 已连接';
           pairBadge.className = 'badge ok';
@@ -1376,6 +1379,12 @@
         '车机硬件探测：' + st.wireless_probe.summary_zh +
         (st.wireless_probe.wlan_ip ? (' · wlan IP ' + st.wireless_probe.wlan_ip) : '');
       document.getElementById('drawer-bt-summary').textContent = st.wireless_probe.summary_zh;
+      const inPassPoll = document.getElementById('in-pass');
+      if (inPassPoll && st.wireless_probe) {
+        inPassPoll.placeholder = st.wireless_probe.wlan_has_saved_passphrase
+          ? '已从车机 Wi-Fi 自动读取当前热点密码（可留空免填）'
+          : '热点密码（同网直连可留空）';
+      }
 
       const logBox = document.getElementById('log-box');
       logBox.textContent = (st.logs || []).slice(-35).join('\n') || '暂无日志';
@@ -1440,6 +1449,9 @@
       prefsDraft = Object.assign({}, lastStatus.prefs);
       document.getElementById('in-ssid').value = prefsDraft.wifi_ssid || (lastStatus.wireless_probe.wlan_ssid || '');
       document.getElementById('in-pass').value = prefsDraft.wifi_passphrase || '';
+      document.getElementById('in-pass').placeholder = lastStatus.wireless_probe.wlan_has_saved_passphrase
+        ? '已从车机 Wi-Fi 自动读取当前热点密码（可留空免填）'
+        : '热点密码（同网直连可留空）';
       document.getElementById('in-upstream').value = prefsDraft.upstream_ws_url || '';
       refreshDrawerButtons();
       refreshBtList();

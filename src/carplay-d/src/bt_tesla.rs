@@ -67,6 +67,7 @@ pub struct TeslaWirelessProbe {
     pub wlan_iface: Option<String>,
     pub wlan_ip: Option<String>,
     pub wlan_ssid: Option<String>,
+    pub wlan_has_saved_passphrase: bool,
     pub summary_zh: String,
 }
 
@@ -125,6 +126,10 @@ pub fn probe_tesla_wireless() -> TeslaWirelessProbe {
 
     let (wlan_iface, wlan_ip) = detect_wlan_interface();
     let wlan_ssid = wlan_iface.as_deref().and_then(detect_wlan_ssid);
+    let wlan_has_saved_passphrase = wlan_ssid
+        .as_deref()
+        .and_then(read_connman_wifi_credentials)
+        .is_some_and(|(pw, _)| !pw.is_empty());
     let bluez_dbus_ready = check_bluez_dbus_sync();
     let vhci_available = Path::new("/dev/vhci").exists();
     let usb_bt_dongles = detect_usb_bt_dongles();
@@ -169,6 +174,7 @@ pub fn probe_tesla_wireless() -> TeslaWirelessProbe {
         wlan_iface,
         wlan_ip,
         wlan_ssid,
+        wlan_has_saved_passphrase,
         summary_zh,
     }
 }
@@ -465,6 +471,94 @@ fn detect_wlan_ssid(iface: &str) -> Option<String> {
             if !ssid.is_empty() {
                 return Some(ssid.to_owned());
             }
+        }
+    }
+    None
+}
+
+/// Reads the saved Wi-Fi passphrase and security mode for `ssid` from Tesla ConnMan
+/// (`/var/lib/connman/wifi_*/settings`). Never logs or exposes the passphrase.
+pub fn read_connman_wifi_credentials(ssid: &str) -> Option<(String, cars_iap2::Iap2WirelessSecurity)> {
+    let ssid_trimmed = ssid.trim();
+    if ssid_trimmed.is_empty() {
+        return None;
+    }
+    let ssid_hex = hex::encode(ssid_trimmed.as_bytes());
+    let rd = fs::read_dir("/var/lib/connman").ok()?;
+    for entry in rd.flatten() {
+        let dir_name = entry.file_name().to_string_lossy().to_string();
+        if !dir_name.starts_with("wifi_") {
+            continue;
+        }
+        let settings_path = entry.path().join("settings");
+        let Ok(raw) = fs::read_to_string(&settings_path) else {
+            continue;
+        };
+        let mut section_name = dir_name.clone();
+        let mut matched = false;
+        let mut passphrase: Option<String> = None;
+        let mut security_str: Option<String> = None;
+
+        let finalize = |sec_name: &str,
+                        is_match: bool,
+                        pw: &Option<String>,
+                        sec: &Option<String>|
+         -> Option<(String, cars_iap2::Iap2WirelessSecurity)> {
+            if !is_match {
+                return None;
+            }
+            let sec_lc = sec
+                .as_deref()
+                .unwrap_or("")
+                .trim()
+                .to_ascii_lowercase();
+            let dir_lc = sec_name.to_ascii_lowercase();
+            if let Some(p) = pw.as_deref().filter(|s| !s.is_empty()) {
+                let kind = if sec_lc.contains("sae")
+                    || sec_lc.contains("wpa3")
+                    || dir_lc.ends_with("_managed_sae")
+                {
+                    cars_iap2::Iap2WirelessSecurity::Wpa3Transition
+                } else {
+                    cars_iap2::Iap2WirelessSecurity::WpaWpa2
+                };
+                return Some((p.to_owned(), kind));
+            }
+            if sec_lc == "none" || dir_lc.ends_with("_managed_none") {
+                return Some((String::new(), cars_iap2::Iap2WirelessSecurity::None));
+            }
+            None
+        };
+
+        for line in raw.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() || trimmed.starts_with('#') {
+                continue;
+            }
+            if trimmed.starts_with('[') && trimmed.ends_with(']') {
+                if let Some(found) = finalize(&section_name, matched, &passphrase, &security_str) {
+                    return Some(found);
+                }
+                section_name = trimmed[1..trimmed.len() - 1].to_owned();
+                matched = false;
+                passphrase = None;
+                security_str = None;
+                continue;
+            }
+            if let Some((k, v)) = trimmed.split_once('=') {
+                let key = k.trim();
+                let val = v.trim_end_matches(['\r', '\n']);
+                match key {
+                    "Name" if val == ssid_trimmed => matched = true,
+                    "SSID" if val.trim().eq_ignore_ascii_case(&ssid_hex) => matched = true,
+                    "Passphrase" => passphrase = Some(val.to_owned()),
+                    "Security" => security_str = Some(val.to_owned()),
+                    _ => {}
+                }
+            }
+        }
+        if let Some(found) = finalize(&section_name, matched, &passphrase, &security_str) {
+            return Some(found);
         }
     }
     None

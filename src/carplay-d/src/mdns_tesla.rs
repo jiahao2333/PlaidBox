@@ -271,6 +271,23 @@ struct RawMdnsTransport {
     _mcast_v6: Option<OwnedFd>,
 }
 
+fn bind_socket_to_iface(fd: RawFd, name: &str) {
+    if name == "lo" || name.is_empty() {
+        return;
+    }
+    if let Ok(cname) = CString::new(name) {
+        unsafe {
+            let _ = libc::setsockopt(
+                fd,
+                libc::SOL_SOCKET,
+                libc::SO_BINDTODEVICE,
+                cname.as_ptr().cast::<libc::c_void>(),
+                cname.as_bytes_with_nul().len() as libc::socklen_t,
+            );
+        }
+    }
+}
+
 impl RawMdnsTransport {
     fn open(target: IfaceTarget) -> io::Result<Self> {
         // 1. Ephemeral UDP sockets to hold IGMP/MLD multicast group memberships on the target NIC
@@ -280,6 +297,7 @@ impl RawMdnsTransport {
                 return None;
             }
             let owned = OwnedFd(fd);
+            bind_socket_to_iface(fd, &target.name);
             let mut sin: libc::sockaddr_in = unsafe { mem::zeroed() };
             sin.sin_family = libc::AF_INET as libc::sa_family_t;
             sin.sin_port = 0;
@@ -291,21 +309,22 @@ impl RawMdnsTransport {
                     mem::size_of::<libc::sockaddr_in>() as libc::socklen_t,
                 )
             };
-            let mreq = libc::ip_mreq {
+            let mreqn = libc::ip_mreqn {
                 imr_multiaddr: libc::in_addr {
                     s_addr: u32::from_ne_bytes(MDNS_V4.octets()),
                 },
-                imr_interface: libc::in_addr {
+                imr_address: libc::in_addr {
                     s_addr: u32::from_ne_bytes(v4.octets()),
                 },
+                imr_ifindex: target.index as libc::c_int,
             };
             let _ = unsafe {
                 libc::setsockopt(
                     fd,
                     libc::IPPROTO_IP,
                     libc::IP_ADD_MEMBERSHIP,
-                    (&raw const mreq).cast::<libc::c_void>(),
-                    mem::size_of::<libc::ip_mreq>() as libc::socklen_t,
+                    (&raw const mreqn).cast::<libc::c_void>(),
+                    mem::size_of::<libc::ip_mreqn>() as libc::socklen_t,
                 )
             };
             Some(owned)
@@ -317,6 +336,7 @@ impl RawMdnsTransport {
                 return None;
             }
             let owned = OwnedFd(fd);
+            bind_socket_to_iface(fd, &target.name);
             let mut sin6: libc::sockaddr_in6 = unsafe { mem::zeroed() };
             sin6.sin6_family = libc::AF_INET6 as libc::sa_family_t;
             let _ = unsafe {
@@ -420,8 +440,15 @@ impl RawMdnsTransport {
                 return None;
             }
             let owned = OwnedFd(fd);
-            let iface_in = libc::in_addr {
-                s_addr: u32::from_ne_bytes(v4.octets()),
+            bind_socket_to_iface(fd, &target.name);
+            let iface_mreqn = libc::ip_mreqn {
+                imr_multiaddr: libc::in_addr {
+                    s_addr: u32::from_ne_bytes(Ipv4Addr::UNSPECIFIED.octets()),
+                },
+                imr_address: libc::in_addr {
+                    s_addr: u32::from_ne_bytes(v4.octets()),
+                },
+                imr_ifindex: target.index as libc::c_int,
             };
             let ttl: libc::c_int = 255;
             let loop_en: libc::c_int = 1;
@@ -430,8 +457,8 @@ impl RawMdnsTransport {
                     fd,
                     libc::IPPROTO_IP,
                     libc::IP_MULTICAST_IF,
-                    (&raw const iface_in).cast::<libc::c_void>(),
-                    mem::size_of::<libc::in_addr>() as libc::socklen_t,
+                    (&raw const iface_mreqn).cast::<libc::c_void>(),
+                    mem::size_of::<libc::ip_mreqn>() as libc::socklen_t,
                 );
                 let _ = libc::setsockopt(
                     fd,
@@ -457,6 +484,7 @@ impl RawMdnsTransport {
                 return None;
             }
             let owned = OwnedFd(fd);
+            bind_socket_to_iface(fd, &target.name);
             let ifidx: libc::c_uint = target.index;
             let hops: libc::c_int = 255;
             let loop_en: libc::c_int = 1;
@@ -944,7 +972,18 @@ impl RawPacketMdns {
         let fullname = format!("{}.{}", service.instance_name.trim_end_matches('.'), svc_type);
         let host = derive_host_name(&service.instance_name);
         let mut svc_owned = service.clone();
-        if svc_owned.addresses.is_empty() {
+        if transport.target.name != "lo" {
+            if let Some(v4) = transport.target.ipv4
+                && !svc_owned.addresses.contains(&IpAddr::V4(v4))
+            {
+                svc_owned.addresses.push(IpAddr::V4(v4));
+            }
+            if let Some(v6) = transport.target.ipv6
+                && !svc_owned.addresses.contains(&IpAddr::V6(v6))
+            {
+                svc_owned.addresses.push(IpAddr::V6(v6));
+            }
+        } else if svc_owned.addresses.is_empty() {
             if let Some(v4) = transport.target.ipv4 {
                 svc_owned.addresses.push(IpAddr::V4(v4));
             }
