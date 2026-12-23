@@ -1,6 +1,6 @@
 #!/bin/bash
-# PlaidBox Tesla Engineering Toolbox (tesla.toolbox) v1.0.0 — Real-Firmware L4 Backend Helper
-# Zero rootfs patch: all state in /opt/games/var/WebApp.tesla.toolbox, all runtime in /run/appstore/toolbox-sshd
+# PlaidBox Tesla Engineering Toolbox (tesla.toolbox) v1.1.0 — Real-Firmware L4 Backend Helper
+# Zero rootfs patch: all persistent state in /opt/games/var/WebApp.tesla.toolbox, all runtime in /run/appstore/toolbox-sshd
 set -euo pipefail
 
 # Pure-pipe jq wrapper for Tesla OS AppArmor (`usr.bin.jq` pure-pipe confinement)
@@ -78,17 +78,54 @@ init_files() {
   "temp_pwd": "",
   "temp_pwd_expires": 0,
   "show_topbar": true,
-  "show_switch": true
+  "show_switch": true,
+  "ota_block_enabled": false,
+  "ota_block_maps": false,
+  "ota_auto_clean": false,
+  "persist_modes": true,
+  "persisted_modes": {
+    "service_level": "off",
+    "GUI_developerMode": false,
+    "GUI_debugToolsMenu": false,
+    "GUI_dasDebugOn": false,
+    "GUI_chromiumDebugLogsEnabled": false,
+    "GUI_showroomMode": false,
+    "GUI_arcadePassengerPlayAllowed": false,
+    "GUI_007Mode": false
+  }
 }
 EOF
         mv -f "$itmp" "$CFG_FILE"
+    else
+        # Migrate v1.0.x configs smoothly without losing any existing user toggle states
+        if ! jq -e 'has("ota_block_enabled") and has("persist_modes") and (.persisted_modes | type == "object")' "$CFG_FILE" >/dev/null 2>&1; then
+            local mtmp="${CFG_FILE}.mig.$$"
+            jq '
+                {
+                    ota_block_enabled: false,
+                    ota_block_maps: false,
+                    ota_auto_clean: false,
+                    persist_modes: true
+                } + .
+                | .persisted_modes = ({
+                    service_level: "off",
+                    GUI_developerMode: false,
+                    GUI_debugToolsMenu: false,
+                    GUI_dasDebugOn: false,
+                    GUI_chromiumDebugLogsEnabled: false,
+                    GUI_showroomMode: false,
+                    GUI_arcadePassengerPlayAllowed: false,
+                    GUI_007Mode: false
+                  } + (.persisted_modes // {}))
+            ' "$CFG_FILE" > "$mtmp" 2>/dev/null && mv -f "$mtmp" "$CFG_FILE" || rm -f "$mtmp"
+        fi
     fi
     if [ ! -f "$KEYS_FILE" ]; then
         : > "$KEYS_FILE"
         chmod 600 "$KEYS_FILE"
     fi
     if [ ! -s "$STAR_FILE" ] || ! jq -e 'type == "array"' "$STAR_FILE" >/dev/null 2>&1; then
-        printf '%s\n' '["BMS_nominalFullPackEnergy","BMS_nominalEnergyRemaining","VAPI_shiftState","GUI_developerMode","GUI_serviceMode","GUI_serviceModePlus","GUI_factoryMode","GUI_factoryModeLimitOverride"]' > "$STAR_FILE"
+        printf '%s\n' '["BMS_nominalFullPackEnergy","BMS_nominalEnergyRemaining","VAPI_shiftState","GUI_softwareUpdateState","GUI_softwareUpdateVersion","GUI_developerMode","GUI_serviceMode","GUI_serviceModePlus","GUI_factoryMode","GUI_factoryModeLimitOverride"]' > "$STAR_FILE"
     fi
 }
 
@@ -230,11 +267,12 @@ clear_fw_rules() {
     local port="${1:-2222}"
     command -v iptables >/dev/null 2>&1 || return 0
     local i
-    for i in 1 2 3 4 5; do iptables -D INPUT -p tcp --dport "$port" -j ACCEPT 2>/dev/null || break; done
-    for i in 1 2 3 4 5; do iptables -D INPUT -i wlan+ -p tcp --dport "$port" -j ACCEPT 2>/dev/null || break; done
-    for i in 1 2 3 4 5; do iptables -D INPUT -i zt+ -p tcp --dport "$port" -j ACCEPT 2>/dev/null || break; done
-    for i in 1 2 3 4 5; do iptables -D INPUT -i eth0 -s 192.168.0.0/16 -p tcp --dport "$port" -j ACCEPT 2>/dev/null || break; done
-    for i in 1 2 3 4 5; do iptables -D INPUT -i lo -p tcp --dport "$port" -j ACCEPT 2>/dev/null || break; done
+    for i in 1 2 3 4 5; do iptables -w 2 -D INPUT -p tcp --dport "$port" -j ACCEPT 2>/dev/null || break; done
+    for i in 1 2 3 4 5; do iptables -w 2 -D INPUT -i wlan+ -p tcp --dport "$port" -j ACCEPT 2>/dev/null || break; done
+    for i in 1 2 3 4 5; do iptables -w 2 -D INPUT -i zt+ -p tcp --dport "$port" -j ACCEPT 2>/dev/null || break; done
+    for i in 1 2 3 4 5; do iptables -w 2 -D INPUT -i tailscale+ -p tcp --dport "$port" -j ACCEPT 2>/dev/null || break; done
+    for i in 1 2 3 4 5; do iptables -w 2 -D INPUT -i eth0 -s 192.168.0.0/16 -p tcp --dport "$port" -j ACCEPT 2>/dev/null || break; done
+    for i in 1 2 3 4 5; do iptables -w 2 -D INPUT -i lo -p tcp --dport "$port" -j ACCEPT 2>/dev/null || break; done
 }
 
 apply_fw_rules() {
@@ -244,16 +282,351 @@ apply_fw_rules() {
     if [ "$ssh_en" != "true" ]; then
         return 0
     fi
-    iptables -I INPUT 1 -i lo -p tcp --dport "$port" -j ACCEPT 2>/dev/null || true
+    iptables -w 2 -I INPUT 1 -i lo -p tcp --dport "$port" -j ACCEPT 2>/dev/null || true
     if [ "$fw_en" = "true" ]; then
         if [ "$fw_scope" = "all" ]; then
-            iptables -I INPUT 1 -p tcp --dport "$port" -j ACCEPT 2>/dev/null || true
+            iptables -w 2 -I INPUT 1 -p tcp --dport "$port" -j ACCEPT 2>/dev/null || true
         else
-            iptables -I INPUT 1 -i eth0 -s 192.168.0.0/16 -p tcp --dport "$port" -j ACCEPT 2>/dev/null || true
-            iptables -I INPUT 1 -i zt+ -p tcp --dport "$port" -j ACCEPT 2>/dev/null || true
-            iptables -I INPUT 1 -i wlan+ -p tcp --dport "$port" -j ACCEPT 2>/dev/null || true
+            iptables -w 2 -I INPUT 1 -i eth0 -s 192.168.0.0/16 -p tcp --dport "$port" -j ACCEPT 2>/dev/null || true
+            iptables -w 2 -I INPUT 1 -i tailscale+ -p tcp --dport "$port" -j ACCEPT 2>/dev/null || true
+            iptables -w 2 -I INPUT 1 -i zt+ -p tcp --dport "$port" -j ACCEPT 2>/dev/null || true
+            iptables -w 2 -I INPUT 1 -i wlan+ -p tcp --dport "$port" -j ACCEPT 2>/dev/null || true
         fi
     fi
+}
+
+# --- OTA Pull Blocker & Safe OTA Package Cleaner (100% Zero-Patch + Tesla Official Interlocks) ---
+check_ota_flashing_busy() {
+    local reason=""
+    if command -v curl >/dev/null 2>&1; then
+        if curl -sS --noproxy '*' --connect-timeout 1 --max-time 1 "http://127.0.0.1:20564/gostaged%20status" 2>/dev/null | grep -q "gostaged status=in_progress"; then
+            reason="gostaged=in_progress"
+        elif curl -sS --noproxy '*' --connect-timeout 1 --max-time 1 "http://127.0.0.1:20564/in-syncterm" 2>/dev/null | grep -q "in-syncterm status=true"; then
+            reason="in-syncterm=true"
+        elif curl -sS --noproxy '*' --connect-timeout 1 --max-time 1 "http://127.0.0.1:28496/gostaged%20status" 2>/dev/null | grep -q "gostaged status=in_progress"; then
+            reason="trove-gostaged=in_progress"
+        fi
+    fi
+    if [ -z "$reason" ]; then
+        if [ "$(read_dv_bool GUI_softwareUpdateGatewayInProgress)" = "true" ]; then
+            reason="GUI_softwareUpdateGatewayInProgress=true"
+        else
+            local st
+            st="$(read_dv CenterDisplay GUI_softwareUpdateState | tr -d '"')"
+            case "$st" in
+                Installing*|InstallStaged*|InstallInProgress*|InstallWaitingForReboot*)
+                    reason="GUI_softwareUpdateState=${st}"
+                    ;;
+            esac
+        fi
+    fi
+    if [ -n "$reason" ]; then
+        echo "$reason"
+        return 0
+    fi
+    return 1
+}
+
+clear_ota_fw_rules() {
+    command -v iptables >/dev/null 2>&1 || return 0
+    local i u
+    for u in updater gadget-updater; do
+        if id -u "$u" >/dev/null 2>&1; then
+            for i in 1 2 3 4 5; do
+                iptables -w 2 -D OUTPUT -m owner --uid-owner "$u" ! -o lo ! -d 192.168.90.0/22 -j REJECT 2>/dev/null || break
+            done
+        fi
+    done
+    if id -u envoy >/dev/null 2>&1; then
+        for i in 1 2 3 4 5; do
+            iptables -w 2 -D OUTPUT -m owner --uid-owner envoy -j REJECT 2>/dev/null || break
+        done
+    fi
+}
+
+is_ota_fw_rule_active() {
+    command -v iptables >/dev/null 2>&1 || return 1
+    if id -u updater >/dev/null 2>&1 && iptables -w 2 -C OUTPUT -m owner --uid-owner updater ! -o lo ! -d 192.168.90.0/22 -j REJECT 2>/dev/null; then
+        return 0
+    fi
+    if id -u envoy >/dev/null 2>&1 && iptables -w 2 -C OUTPUT -m owner --uid-owner envoy -j REJECT 2>/dev/null; then
+        return 0
+    fi
+    return 1
+}
+
+sv_state_label() {
+    local svc="$1"
+    if [ ! -d "/etc/sv/$svc" ] && [ ! -e "/service/$svc" ]; then
+        echo "absent"
+        return 0
+    fi
+    if command -v sv >/dev/null 2>&1; then
+        local out
+        out="$(sv status "$svc" 2>/dev/null || true)"
+        case "$out" in
+            run:*)  echo "run" ;;
+            down:*) echo "down" ;;
+            *)      echo "unknown" ;;
+        esac
+    else
+        echo "unknown"
+    fi
+}
+
+calc_ota_kb() {
+    local fw_kb=0 maps_kb=0 k=0 p
+    for p in /var/spool/zen-updater /var/spool/updater /var/spool/*-updater-backup-*; do
+        if [ -e "$p" ]; then
+            k="$(du -sk "$p" 2>/dev/null | awk '{print $1}' || echo 0)"
+            case "$k" in ''|*[!0-9]*) k=0 ;; esac
+            fw_kb=$((fw_kb + k))
+        fi
+    done
+    for p in \
+        /opt/games/usr/iris-cache.ssq.* \
+        /opt/games/usr/*.download* \
+        /opt/games/usr/*.reconstituted \
+        /opt/games/usr/staging/*.download* \
+        /home/cid-updater/iris-cache.ssq.* \
+        /home/cid-updater/*.download* \
+        /home/cid-updater/*.reconstituted \
+        /home/cid-updater/staging/*.download*; do
+        if [ -e "$p" ]; then
+            k="$(du -sk "$p" 2>/dev/null | awk '{print $1}' || echo 0)"
+            case "$k" in ''|*[!0-9]*) k=0 ;; esac
+            fw_kb=$((fw_kb + k))
+        fi
+    done
+    for p in /opt/games/usr/patch /home/cid-updater/patch; do
+        if [ -f "$p" ]; then
+            k="$(du -sk "$p" 2>/dev/null | awk '{print $1}' || echo 0)"
+            case "$k" in ''|*[!0-9]*) k=0 ;; esac
+            fw_kb=$((fw_kb + k))
+        fi
+    done
+    if [ -e /var/spool/gadget-updater ]; then
+        k="$(du -sk /var/spool/gadget-updater 2>/dev/null | awk '{print $1}' || echo 0)"
+        case "$k" in ''|*[!0-9]*) k=0 ;; esac
+        maps_kb="$k"
+    fi
+    printf '%s %s\n' "$fw_kb" "$maps_kb"
+}
+
+perform_safe_ota_clean_internal() {
+    local scope="${1:-firmware}"
+    local ota_block ota_maps
+    ota_block="$(cfg_get 'if .ota_block_enabled == true then "true" else "false" end' 'false')"
+    ota_maps="$(cfg_get 'if .ota_block_maps == true then "true" else "false" end' 'false')"
+
+    if command -v sv >/dev/null 2>&1; then
+        sv force-stop zen-updater >/dev/null 2>&1 || true
+        sv force-stop updater >/dev/null 2>&1 || true
+        if [ "$scope" = "all" ]; then
+            sv force-stop gadget-updater >/dev/null 2>&1 || true
+        fi
+    fi
+
+    # Detach any staged offline OTA mount cleanly (same order as Tesla /usr/local/bin/restart-updater)
+    if awk '$2 == "/tmp/newusr" {f=1} END {exit !f}' /proc/mounts 2>/dev/null; then
+        umount -f /tmp/newusr >/dev/null 2>&1 || true
+    fi
+    if awk '$2 == "/newusr" {f=1} END {exit !f}' /proc/mounts 2>/dev/null; then
+        umount -f /newusr >/dev/null 2>&1 || true
+    fi
+    if [ -e /dev/mapper/offline-package ] && command -v dmsetup >/dev/null 2>&1; then
+        dmsetup remove /dev/mapper/offline-package >/dev/null 2>&1 || true
+    fi
+
+    # Clean firmware OTA spool contents (preserving directory structure and NEVER touching /opt/games/usr/appstore!)
+    if [ -d /var/spool/zen-updater ]; then
+        find /var/spool/zen-updater -mindepth 1 -maxdepth 1 -exec rm -rf -- {} + 2>/dev/null || true
+    fi
+    if [ -d /var/spool/updater ]; then
+        find /var/spool/updater -mindepth 1 -maxdepth 1 -exec rm -rf -- {} + 2>/dev/null || true
+    fi
+    local bdir
+    for bdir in /var/spool/*-updater-backup-*; do
+        [ -e "$bdir" ] && rm -rf -- "$bdir" 2>/dev/null || true
+    done
+
+    # Clean partial secondary OTA downloads (matching Tesla /usr/local/bin/update-cleanup-tasks)
+    if [ -x /usr/local/bin/update-cleanup-tasks ]; then
+        /usr/local/bin/update-cleanup-tasks clean_up_partial_secondary_files >/dev/null 2>&1 || true
+    fi
+    rm -f /opt/games/usr/iris-cache.ssq.* \
+          /opt/games/usr/*.download* \
+          /opt/games/usr/*.reconstituted \
+          /opt/games/usr/staging/*.download* \
+          /home/cid-updater/iris-cache.ssq.* \
+          /home/cid-updater/*.download* \
+          /home/cid-updater/*.reconstituted \
+          /home/cid-updater/staging/*.download* 2>/dev/null || true
+    if [ -f /opt/games/usr/patch ]; then rm -f /opt/games/usr/patch 2>/dev/null || true; fi
+    if [ -f /home/cid-updater/patch ]; then rm -f /home/cid-updater/patch 2>/dev/null || true; fi
+
+    if [ "$scope" = "all" ] && [ -d /var/spool/gadget-updater ]; then
+        find /var/spool/gadget-updater -mindepth 1 -maxdepth 1 -exec rm -rf -- {} + 2>/dev/null || true
+    fi
+
+    # Reset Tesla touchscreen update notification & progress DataValues
+    if [ -x /usr/local/bin/update-progress ]; then
+        /usr/local/bin/update-progress reset >/dev/null 2>&1 || true
+    else
+        write_dv GUI_softwareUpdateStatus "None" || true
+        write_dv GUI_softwareUpdateScheduled false || true
+        write_dv GUI_softwareUpdateWifiWait false || true
+        write_dv GUI_softwareUpdateProgress 0 || true
+        write_dv GUI_softwareUpdatePackageDownloadProgress 0 || true
+        write_dv GUI_softwareUpdateState "InstallInit" || true
+        write_dv GUI_softwareUpdateVersion " " || true
+    fi
+
+    # Restore runit service states strictly according to user's persistent OTA block switches
+    if command -v sv >/dev/null 2>&1; then
+        if [ "$ota_block" = "true" ]; then
+            sv down updater-envoy zen-updater updater >/dev/null 2>&1 || true
+            touch "$RT_DIR/ota_downed_by_tb" 2>/dev/null || true
+            if [ "$ota_maps" = "true" ]; then
+                sv down gadget-updater >/dev/null 2>&1 || true
+                touch "$RT_DIR/maps_downed_by_tb" 2>/dev/null || true
+            elif [ "$scope" = "all" ]; then
+                sv up gadget-updater >/dev/null 2>&1 || true
+            fi
+        else
+            sv up updater-envoy zen-updater updater >/dev/null 2>&1 || true
+            if [ "$scope" = "all" ]; then
+                sv up gadget-updater >/dev/null 2>&1 || true
+            fi
+        fi
+    fi
+}
+
+apply_ota_block_runtime() {
+    local ota_block="$1" ota_maps="$2" ota_auto_clean="$3"
+    if [ "$ota_block" = "true" ]; then
+        clear_ota_fw_rules
+        if command -v iptables >/dev/null 2>&1; then
+            if id -u updater >/dev/null 2>&1; then
+                iptables -w 2 -I OUTPUT 1 -m owner --uid-owner updater ! -o lo ! -d 192.168.90.0/22 -j REJECT 2>/dev/null || true
+            fi
+            if id -u envoy >/dev/null 2>&1; then
+                iptables -w 2 -I OUTPUT 1 -m owner --uid-owner envoy -j REJECT 2>/dev/null || true
+            fi
+            if [ "$ota_maps" = "true" ] && id -u gadget-updater >/dev/null 2>&1; then
+                iptables -w 2 -I OUTPUT 1 -m owner --uid-owner gadget-updater ! -o lo ! -d 192.168.90.0/22 -j REJECT 2>/dev/null || true
+            fi
+        fi
+
+        if ! check_ota_flashing_busy >/dev/null 2>&1; then
+            if command -v sv >/dev/null 2>&1; then
+                sv down updater-envoy zen-updater updater >/dev/null 2>&1 || true
+                touch "$RT_DIR/ota_downed_by_tb" 2>/dev/null || true
+                if [ "$ota_maps" = "true" ]; then
+                    sv down gadget-updater >/dev/null 2>&1 || true
+                    touch "$RT_DIR/maps_downed_by_tb" 2>/dev/null || true
+                elif [ -f "$RT_DIR/maps_downed_by_tb" ]; then
+                    rm -f "$RT_DIR/maps_downed_by_tb"
+                    sv up gadget-updater >/dev/null 2>&1 || true
+                fi
+            fi
+            if [ "$(read_dv_bool GUI_softwareUpdateScheduled)" = "true" ]; then
+                write_dv GUI_softwareUpdateScheduled false || true
+            fi
+            if [ "$(read_dv_bool GUI_softwareUpdateWifiWait)" = "true" ]; then
+                write_dv GUI_softwareUpdateWifiWait false || true
+            fi
+            if [ "$ota_auto_clean" = "true" ] && [ ! -f "$RT_DIR/auto_cleaned_boot" ] && [ "$(get_gear)" = "P" ]; then
+                local fkb mkb
+                read -r fkb mkb <<< "$(calc_ota_kb)"
+                touch "$RT_DIR/auto_cleaned_boot" 2>/dev/null || true
+                if [ "${fkb:-0}" -gt 64 ]; then
+                    perform_safe_ota_clean_internal "firmware"
+                fi
+            fi
+        fi
+    else
+        clear_ota_fw_rules
+        if [ -f "$RT_DIR/ota_downed_by_tb" ] || [ -f "$RT_DIR/maps_downed_by_tb" ]; then
+            rm -f "$RT_DIR/ota_downed_by_tb" "$RT_DIR/maps_downed_by_tb" "$RT_DIR/auto_cleaned_boot"
+            if command -v sv >/dev/null 2>&1; then
+                sv up updater-envoy zen-updater updater gadget-updater >/dev/null 2>&1 || true
+            fi
+        fi
+    fi
+}
+
+# Reconcile persisted engineering/scene modes on boot, S3 wake, or QtCar UI restart
+reconcile_persisted_modes() {
+    local force_reconcile="${1:-false}"
+    local persist_en
+    persist_en="$(cfg_get 'if .persist_modes == false then "false" else "true" end' 'true')"
+    if [ "$persist_en" != "true" ]; then
+        return 0
+    fi
+
+    # Fast 0ms path: if NO persisted mode is enabled, skip all ldvs/sdv work!
+    local has_any="false"
+    has_any="$(jq -r '
+        (.persisted_modes // {}) as $pm |
+        if (($pm.service_level // "off") != "off")
+           or ($pm.GUI_developerMode == true)
+           or ($pm.GUI_debugToolsMenu == true)
+           or ($pm.GUI_dasDebugOn == true)
+           or ($pm.GUI_chromiumDebugLogsEnabled == true)
+           or ($pm.GUI_showroomMode == true)
+           or ($pm.GUI_arcadePassengerPlayAllowed == true)
+           or ($pm.GUI_007Mode == true)
+        then "true" else "false" end
+    ' "$CFG_FILE" 2>/dev/null || echo "false")"
+    if [ "$has_any" != "true" ]; then
+        return 0
+    fi
+
+    [ -x /usr/local/bin/sdv ] || return 0
+    local qt_pid="" prev_qt_pid="" now last_rec=0
+    qt_pid="$(pgrep -f '/usr/tesla/UI/bin/QtCar' 2>/dev/null | head -n1 || true)"
+    [ -n "$qt_pid" ] || return 0
+
+    now="$(date +%s)"
+    [ -f "$RT_DIR/last_qtcar.pid" ] && prev_qt_pid="$(cat "$RT_DIR/last_qtcar.pid" 2>/dev/null || true)"
+    [ -f "$RT_DIR/modes_reconciled_at" ] && last_rec="$(cat "$RT_DIR/modes_reconciled_at" 2>/dev/null || echo 0)"
+    case "$last_rec" in ''|*[!0-9]*) last_rec=0 ;; esac
+
+    if [ "$force_reconcile" != "true" ] && [ "$qt_pid" = "$prev_qt_pid" ] && [ $((now - last_rec)) -lt 60 ]; then
+        return 0
+    fi
+
+    local dv_snap=""
+    if [ -x /usr/local/bin/ldvs ]; then
+        dv_snap="$(timeout 3 /usr/local/bin/ldvs CenterDisplay 2>/dev/null | grep -E '^(GUI_serviceMode|GUI_serviceModePlus|GUI_developerMode|GUI_debugToolsMenu|GUI_dasDebugOn|GUI_chromiumDebugLogsEnabled|GUI_showroomMode|GUI_arcadePassengerPlayAllowed|GUI_007Mode),' || true)"
+    fi
+    cur_dv_is_true() {
+        local val
+        val="$(printf '%s\n' "$dv_snap" | awk -F, -v k="$1" '$1 == k {print $2; exit}')"
+        [ "$val" = "true" ]
+    }
+
+    local svc_lv
+    svc_lv="$(cfg_get '.persisted_modes.service_level // "off"' 'off')"
+    if [ "$svc_lv" = "std" ]; then
+        if ! cur_dv_is_true GUI_serviceMode; then write_dv GUI_serviceMode true || true; fi
+    elif [ "$svc_lv" = "plus" ]; then
+        if ! cur_dv_is_true GUI_serviceMode; then write_dv GUI_serviceMode true || true; fi
+        if ! cur_dv_is_true GUI_serviceModePlus; then write_dv GUI_serviceModePlus true || true; fi
+        if command -v sv >/dev/null 2>&1; then sv up service-ui >/dev/null 2>&1 || true; fi
+    fi
+
+    local fk want
+    for fk in GUI_developerMode GUI_debugToolsMenu GUI_dasDebugOn GUI_chromiumDebugLogsEnabled GUI_showroomMode GUI_arcadePassengerPlayAllowed GUI_007Mode; do
+        want="$(cfg_get "if .persisted_modes.${fk} == true then \"true\" else \"false\" end" 'false')"
+        if [ "$want" = "true" ] && ! cur_dv_is_true "$fk"; then
+            write_dv "$fk" true || true
+        fi
+    done
+
+    printf '%s\n' "$qt_pid" > "$RT_DIR/last_qtcar.pid" 2>/dev/null || true
+    printf '%s\n' "$now" > "$RT_DIR/modes_reconciled_at" 2>/dev/null || true
 }
 
 stop_toolbox_sshd() {
@@ -291,8 +664,9 @@ ensure_host_key() {
 }
 
 sync_runtime() {
+    local force_modes="${1:-false}"
     init_files
-    local now ssh_en port fw_en fw_scope motion_ssh awake_mode awake_exp tp_en tp_pwd tp_exp show_tb show_sw
+    local now ssh_en port fw_en fw_scope motion_ssh awake_mode awake_exp tp_en tp_pwd tp_exp show_tb show_sw ota_block ota_maps ota_auto_clean
     now="$(date +%s)"
     ssh_en="$(cfg_get 'if .ssh_enabled == true then "true" else "false" end' 'true')"
     port="$(cfg_get '.ssh_port // 2222' '2222')"
@@ -307,6 +681,9 @@ sync_runtime() {
     tp_exp="$(cfg_get '.temp_pwd_expires // 0' '0')"
     show_tb="$(cfg_get 'if .show_topbar == false then "false" else "true" end' 'true')"
     show_sw="$(cfg_get 'if .show_switch == false then "false" else "true" end' 'true')"
+    ota_block="$(cfg_get 'if .ota_block_enabled == true then "true" else "false" end' 'false')"
+    ota_maps="$(cfg_get 'if .ota_block_maps == true then "true" else "false" end' 'false')"
+    ota_auto_clean="$(cfg_get 'if .ota_auto_clean == true then "true" else "false" end' 'false')"
 
     # 1. Auto-expire temporary emergency password
     if [ "$tp_en" = "true" ]; then
@@ -405,6 +782,10 @@ EOF
         fi
     fi
 
+    # 5b. Persistent OTA Pull Blocker & Persisted Engineering/Scene Modes reconciliation
+    apply_ota_block_runtime "$ota_block" "$ota_maps" "$ota_auto_clean"
+    reconcile_persisted_modes "$force_modes"
+
     # 6. Sync Topbar Capsule (/run/appstore/statusbar/tesla.toolbox.json)
     local running_now="false"
     if is_toolbox_sshd_running; then running_now="true"; fi
@@ -415,24 +796,28 @@ EOF
     fi
 
     if [ "$show_tb" = "true" ]; then
-        local dot="gray" det="已停止" onl="false"
+        local dot="gray" det="已停止" onl="false" lbl="SSH"
         if [ "$running_now" = "true" ]; then
             dot="green"
             onl="true"
-            if [ "$awake_rem_min" -gt 0 ]; then
-                det=":${port} · ${aw_txt}"
-            else
-                det=":${port}"
-            fi
+            det=":${port}"
+            if [ "$ota_block" = "true" ]; then det="${det} · 禁OTA"; fi
+            if [ "$awake_rem_min" -gt 0 ]; then det="${det} · ${aw_txt}"; fi
+        elif [ "$ota_block" = "true" ]; then
+            lbl="TB"
+            dot="amber"
+            onl="true"
+            det="禁OTA"
+            if [ "$awake_rem_min" -gt 0 ]; then det="${det} · ${aw_txt}"; fi
         elif [ "$awake_rem_min" -gt 0 ]; then
             dot="blue"
             onl="true"
             det="${aw_txt}"
         fi
         local stmp="${SB_FILE}.tmp.$$"
-        jq -n --arg id "tesla.toolbox" --arg lbl "SSH" --arg det "$det" \
-              --arg tit "特斯拉工程工具箱 · SSH" \
-              --arg sub "端口 :${port} · 防火墙 $([ "$fw_en" = "true" ] && echo 已放行 || echo 仅本机) · ${aw_txt}" \
+        jq -n --arg id "tesla.toolbox" --arg lbl "$lbl" --arg det "$det" \
+              --arg tit "特斯拉工程工具箱 · SSH / OTA" \
+              --arg sub "端口 :${port} · OTA $([ "$ota_block" = "true" ] && echo 已拦截 || echo 原厂默认) · ${aw_txt}" \
               --arg dot "$dot" --argjson onl "$onl" --arg ts "$(date -Iseconds)" \
               '{app_id:$id, label:$lbl, detail:$det, title:$tit, subtitle:$sub, dot:$dot, online:$onl, theme:"auto", display_mode:"full", anchor:"auto_left", radius:16, show_dot:true, updated_at:$ts}' > "$stmp"
         mv -f "$stmp" "$SB_FILE"
@@ -446,6 +831,9 @@ EOF
         if [ "$running_now" = "true" ]; then
             sw_sub="运行中 (:${port}) · ${aw_txt}"
         fi
+        if [ "$ota_block" = "true" ]; then
+            sw_sub="${sw_sub} · 禁OTA"
+        fi
         local wtmp="${SW_FILE}.tmp.$$"
         jq -n --arg id "tesla.toolbox" --arg tit "工程工具箱 · 车主 SSH 服务" --arg sub "$sw_sub" \
               --argjson en "$running_now" --arg ts "$(date -Iseconds)" \
@@ -457,7 +845,7 @@ EOF
 }
 
 read_hw_json() {
-    local cpu_pct=0 temp_c="" mem_used="0.0" mem_tot="0.0" opt_free="0.0" wifi_ip="" eth_ip="" zt_ip="" v16=""
+    local cpu_pct=0 temp_c="" mem_used="0.0" mem_tot="0.0" opt_free="0.0" wifi_ip="" eth_ip="" zt_ip="" ts_ip="" v16=""
     local s1 s2 i1 t1 i2 t2 di dt
     s1="$(awk '/^cpu / {idle=$5+$6; tot=0; for(i=2;i<=NF;i++) tot+=$i; print idle, tot; exit}' /proc/stat 2>/dev/null || echo '0 1')"
     sleep 0.12
@@ -487,6 +875,7 @@ read_hw_json() {
     wifi_ip="$(ip -4 addr show dev wlan0 2>/dev/null | awk '/inet / {sub(/\/.*/,"",$2); print $2; exit}' || true)"
     eth_ip="$(ip -4 addr show dev eth0 2>/dev/null | awk '/inet / {sub(/\/.*/,"",$2); print $2; exit}' || true)"
     zt_ip="$(ip -4 addr show 2>/dev/null | awk '/inet .* zt/ {sub(/\/.*/,"",$2); print $2; exit}' || true)"
+    ts_ip="$(ip -4 addr show 2>/dev/null | awk '/inet .* tailscale/ {sub(/\/.*/,"",$2); print $2; exit}' || true)"
     if [ -z "$zt_ip" ] && [ -f /opt/games/var/WebApp.zerotier.one/config.json ]; then
         if [ "$(jq -r 'if .enabled == true then "true" else "false" end' /opt/games/var/WebApp.zerotier.one/config.json 2>/dev/null || echo false)" = "true" ]; then
             zt_ip="$(jq -r '.virtual_ip // ""' /opt/games/var/WebApp.zerotier.one/config.json 2>/dev/null || true)"
@@ -501,13 +890,83 @@ read_hw_json() {
 
     local cpu_model fw_ver
     cpu_model="$(awk -F: '/model name/ {gsub(/^[ \t]+/, "", $2); print $2; exit}' /proc/cpuinfo 2>/dev/null || echo 'x86_64')"
-    fw_ver="$(cat /etc/tesla-version 2>/dev/null | head -n1 | tr -d '\r\n' || echo '2026.x')"
+    fw_ver="$(cat /etc/tesla-version /etc/product-release 2>/dev/null | grep -oE '[0-9]{4}\.[0-9]+(\.[0-9]+)*' | head -n1 || echo '2026.x')"
 
     jq -n --argjson cpu "$cpu_pct" --arg temp "$temp_c" \
           --arg mu "$mem_used" --arg mt "$mem_tot" --arg of "$opt_free" \
-          --arg wip "$wifi_ip" --arg eip "$eth_ip" --arg zip "$zt_ip" \
+          --arg wip "$wifi_ip" --arg eip "$eth_ip" --arg zip "$zt_ip" --arg tsip "$ts_ip" \
           --arg v16 "$v16" --arg cm "$cpu_model" --arg fw "$fw_ver" \
-          '{cpu_pct:$cpu, temp:$temp, mem_used_gb:$mu, mem_total_gb:$mt, opt_free_gb:$of, wifi_ip:$wip, eth_ip:$eip, zt_ip:$zip, lv_voltage:$v16, cpu_model:$cm, firmware:$fw}'
+          '{cpu_pct:$cpu, temp:$temp, mem_used_gb:$mu, mem_total_gb:$mt, opt_free_gb:$of, wifi_ip:$wip, eth_ip:$eip, zt_ip:$zip, ts_ip:$tsip, lv_voltage:$v16, cpu_model:$cm, firmware:$fw}'
+}
+
+read_ota_json() {
+    local block_en block_maps auto_clean fw_rule="false" busy="false" busy_reason=""
+    block_en="$(cfg_get 'if .ota_block_enabled == true then "true" else "false" end' 'false')"
+    block_maps="$(cfg_get 'if .ota_block_maps == true then "true" else "false" end' 'false')"
+    auto_clean="$(cfg_get 'if .ota_auto_clean == true then "true" else "false" end' 'false')"
+    if is_ota_fw_rule_active; then fw_rule="true"; fi
+    if busy_reason="$(check_ota_flashing_busy)"; then busy="true"; else busy_reason=""; fi
+
+    local zen_st envoy_st gadget_st
+    zen_st="$(sv_state_label zen-updater)"
+    if [ "$zen_st" = "absent" ]; then zen_st="$(sv_state_label updater)"; fi
+    envoy_st="$(sv_state_label updater-envoy)"
+    gadget_st="$(sv_state_label gadget-updater)"
+
+    local ota_snap=""
+    if [ -x /usr/local/bin/ldvs ]; then
+        ota_snap="$(timeout 2 /usr/local/bin/ldvs CenterDisplay 2>/dev/null | grep -E '^(GUI_softwareUpdateVersion|GUI_softwareUpdateStatus|GUI_softwareUpdateState|GUI_softwareUpdatePackageDownloadProgress|GUI_softwareUpdateScheduled),' || true)"
+    fi
+    ota_dv() {
+        printf '%s\n' "$ota_snap" | awk -F, -v k="$1" '$1 == k {sub(/^[^,]*,/,""); gsub(/^"|"$/,""); print; exit}'
+    }
+    local tgt_ver upd_st upd_state dl_pct sched_raw sched="false"
+    tgt_ver="$(ota_dv GUI_softwareUpdateVersion | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
+    if [ "$tgt_ver" = "<invalid>" ]; then tgt_ver=""; fi
+    upd_st="$(ota_dv GUI_softwareUpdateStatus)"
+    if [ -z "$upd_st" ] || [ "$upd_st" = "<invalid>" ]; then upd_st="None"; fi
+    upd_state="$(ota_dv GUI_softwareUpdateState)"
+    if [ -z "$upd_state" ] || [ "$upd_state" = "<invalid>" ]; then upd_state="Idle"; fi
+    dl_pct="$(ota_dv GUI_softwareUpdatePackageDownloadProgress | tr -dc '0-9')"
+    [ -n "$dl_pct" ] || dl_pct=0
+    sched_raw="$(ota_dv GUI_softwareUpdateScheduled)"
+    if [ "$sched_raw" = "true" ]; then sched="true"; fi
+
+    local fw_kb maps_kb fw_mb maps_mb tot_mb
+    read -r fw_kb maps_kb <<< "$(calc_ota_kb)"
+    fw_mb="$(awk -v k="${fw_kb:-0}" 'BEGIN{printf "%.1f", k/1024.0}')"
+    maps_mb="$(awk -v k="${maps_kb:-0}" 'BEGIN{printf "%.1f", k/1024.0}')"
+    tot_mb="$(awk -v a="${fw_kb:-0}" -v b="${maps_kb:-0}" 'BEGIN{printf "%.1f", (a+b)/1024.0}')"
+
+    jq -n \
+      --argjson blk "$block_en" --argjson bmap "$block_maps" --argjson ac "$auto_clean" \
+      --argjson fwr "$fw_rule" --arg zen "$zen_st" --arg env "$envoy_st" --arg gad "$gadget_st" \
+      --argjson busy "$busy" --arg br "$busy_reason" \
+      --arg tv "$tgt_ver" --arg ust "$upd_st" --arg ustate "$upd_state" \
+      --argjson pct "$dl_pct" --argjson sch "$sched" \
+      --arg fmb "$fw_mb" --arg mmb "$maps_mb" --arg tmb "$tot_mb" \
+      --argjson fkb "${fw_kb:-0}" --argjson mkb "${maps_kb:-0}" \
+      '{
+        block_enabled: $blk,
+        block_maps: $bmap,
+        auto_clean: $ac,
+        fw_rule_active: $fwr,
+        zen_state: $zen,
+        envoy_state: $env,
+        gadget_state: $gad,
+        flashing_busy: $busy,
+        busy_reason: $br,
+        target_version: $tv,
+        update_status: $ust,
+        update_state: $ustate,
+        download_pct: $pct,
+        scheduled: $sch,
+        fw_staged_mb: $fmb,
+        maps_staged_mb: $mmb,
+        total_staged_mb: $tmb,
+        fw_staged_kb: $fkb,
+        maps_staged_kb: $mkb
+      }'
 }
 
 read_keys_json() {
@@ -586,9 +1045,24 @@ emit_full_status() {
     if [ "$m_svcp" = "true" ] || { [ "$m_svc" = "true" ] && [ "$svc_ui_up" -eq 1 ]; }; then svc_level="plus"
     elif [ "$m_svc" = "true" ]; then svc_level="std"; fi
 
-    local hw_j keys_j
+    local hw_j keys_j ota_j persist_modes pm_j
     hw_j="$(read_hw_json)"
     keys_j="$(read_keys_json)"
+    ota_j="$(read_ota_json)"
+    persist_modes="$(cfg_get 'if .persist_modes == false then "false" else "true" end' 'true')"
+    pm_j="$(jq -c '.persisted_modes // {}' "$CFG_FILE" 2>/dev/null || echo '{}')"
+
+    # In non-car test/sim environments without ldvs, reflect persisted_modes cleanly
+    if [ ! -x /usr/local/bin/ldvs ] && [ "$persist_modes" = "true" ]; then
+        svc_level="$(cfg_get '.persisted_modes.service_level // "off"' 'off')"
+        m_dev="$(cfg_get 'if .persisted_modes.GUI_developerMode == true then "true" else "false" end' 'false')"
+        m_dbg="$(cfg_get 'if .persisted_modes.GUI_debugToolsMenu == true then "true" else "false" end' 'false')"
+        m_das="$(cfg_get 'if .persisted_modes.GUI_dasDebugOn == true then "true" else "false" end' 'false')"
+        m_chr="$(cfg_get 'if .persisted_modes.GUI_chromiumDebugLogsEnabled == true then "true" else "false" end' 'false')"
+        m_show="$(cfg_get 'if .persisted_modes.GUI_showroomMode == true then "true" else "false" end' 'false')"
+        m_pass="$(cfg_get 'if .persisted_modes.GUI_arcadePassengerPlayAllowed == true then "true" else "false" end' 'false')"
+        m_007="$(cfg_get 'if .persisted_modes.GUI_007Mode == true then "true" else "false" end' 'false')"
+    fi
 
     jq -n \
       --arg msg "$msg" --arg gear "$gear" \
@@ -603,11 +1077,15 @@ emit_full_status() {
       --argjson m_dev "$m_dev" --argjson m_dbg "$m_dbg" --argjson m_das "$m_das" --argjson m_chr "$m_chr" \
       --argjson m_fac "$m_fac" --argjson m_fac_ov "$m_fac_ov" \
       --argjson m_show "$m_show" --argjson m_clean "$m_clean" --argjson m_pass "$m_pass" --argjson m_007 "$m_007" \
-      --argjson hw "$hw_j" --argjson keys "$keys_j" \
+      --argjson persist_m "$persist_modes" --argjson pm "$pm_j" \
+      --argjson ota "$ota_j" --argjson hw "$hw_j" --argjson keys "$keys_j" \
       '{
         ok: true,
+        version: "1.1.0",
         message: $msg,
         gear: $gear,
+        persist_modes: $persist_m,
+        persisted_modes: $pm,
         ssh: {
           enabled: $ssh_en,
           running: $ssh_run,
@@ -626,6 +1104,7 @@ emit_full_status() {
           show_switch: $show_sw,
           keys: $keys
         },
+        ota: $ota,
         modes: {
           service_level: $svc_lv,
           developer_mode: $m_dev,
@@ -730,7 +1209,76 @@ fi
 
 case "$CMD" in
     tick)
-        sync_runtime
+        sync_runtime "false"
+        ;;
+    tick-s3)
+        rm -f "$RT_DIR/last_qtcar.pid" "$RT_DIR/modes_reconciled_at" "$RT_DIR/auto_cleaned_boot"
+        sync_runtime "true"
+        ;;
+    set-ota-block)
+        cur="$(cfg_get 'if .ota_block_enabled == true then "true" else "false" end' 'false')"
+        val="$cur"
+        if [ "$ARG" = "on" ] || [ "$ARG" = "true" ]; then val="true"
+        elif [ "$ARG" = "off" ] || [ "$ARG" = "false" ]; then val="false"
+        else [ "$cur" = "true" ] && val="false" || val="true"; fi
+        if [ "$val" = "true" ]; then
+            if busy_r="$(check_ota_flashing_busy)"; then
+                jq -n --arg r "$busy_r" '{ok:false, message:("安全联锁拦截：车机当前正处于固件刷写阶段 (" + $r + ")，请等待刷写完成后再开启 OTA 拦截")}'
+                exit 0
+            fi
+        fi
+        cfg_update '.ota_block_enabled = $v' --argjson v "$val"
+        rm -f "$RT_DIR/auto_cleaned_boot"
+        emit_full_status "$(if [ "$val" = "true" ]; then echo "已开启 OTA 停止拉取（已挂起更新器并阻断外网拉取，重启持久化生效）"; else echo "已恢复原厂 OTA 拉取（已撤回防火墙阻断并拉起更新服务）"; fi)"
+        ;;
+    set-ota-block-maps)
+        cur="$(cfg_get 'if .ota_block_maps == true then "true" else "false" end' 'false')"
+        val="$cur"
+        if [ "$ARG" = "on" ] || [ "$ARG" = "true" ]; then val="true"
+        elif [ "$ARG" = "off" ] || [ "$ARG" = "false" ]; then val="false"
+        else [ "$cur" = "true" ] && val="false" || val="true"; fi
+        cfg_update '.ota_block_maps = $v' --argjson v "$val"
+        emit_full_status "$(if [ "$val" = "true" ]; then echo "已开启地图与游戏资源包更新拦截（已持久化）"; else echo "已恢复导航地图与游戏资源包正常更新"; fi)"
+        ;;
+    set-ota-auto-clean)
+        cur="$(cfg_get 'if .ota_auto_clean == true then "true" else "false" end' 'false')"
+        val="$cur"
+        if [ "$ARG" = "on" ] || [ "$ARG" = "true" ]; then val="true"
+        elif [ "$ARG" = "off" ] || [ "$ARG" = "false" ]; then val="false"
+        else [ "$cur" = "true" ] && val="false" || val="true"; fi
+        cfg_update '.ota_auto_clean = $v' --argjson v "$val"
+        rm -f "$RT_DIR/auto_cleaned_boot"
+        emit_full_status "$(if [ "$val" = "true" ]; then echo "已开启拦截期间启动自动清理半成品固件包（已持久化）"; else echo "已关闭自动清理半成品固件包"; fi)"
+        ;;
+    clean-ota)
+        scope="firmware"
+        if [ "$ARG" = "all" ]; then scope="all"; fi
+        cur_g="$(get_gear)"
+        if [ "$cur_g" != "P" ]; then
+            jq -n --arg g "$cur_g" '{ok:false, message:("安全联锁：当前档位为 " + $g + "，仅允许在驻车 P 档清理已下载的 OTA 包！")}'
+            exit 0
+        fi
+        if busy_r="$(check_ota_flashing_busy)"; then
+            jq -n --arg r "$busy_r" '{ok:false, message:("安全拦截：检测到车机正处于固件刷写阶段 (" + $r + ")，为防止变砖已禁止清理 OTA 包！")}'
+            exit 0
+        fi
+        read -r bf_fw bf_maps <<< "$(calc_ota_kb)"
+        perform_safe_ota_clean_internal "$scope"
+        read -r af_fw af_maps <<< "$(calc_ota_kb)"
+        freed_kb=$(( (bf_fw + bf_maps) - (af_fw + af_maps) ))
+        if [ "$freed_kb" -lt 0 ]; then freed_kb=0; fi
+        freed_mb="$(awk -v k="$freed_kb" 'BEGIN{printf "%.1f", k/1024.0}')"
+        tesla_popup "✓ PlaidBox · 已安全清理 OTA 暂存包 (释放 ${freed_mb} MB) 并重置更新角标" "#34d399"
+        emit_full_status "已安全清理 OTA 下载暂存包（释放 ${freed_mb} MB，原厂更新提示角标已清除，系统分区与用户数据零触碰）"
+        ;;
+    set-persist-modes)
+        cur="$(cfg_get 'if .persist_modes == false then "false" else "true" end' 'true')"
+        val="$cur"
+        if [ "$ARG" = "on" ] || [ "$ARG" = "true" ]; then val="true"
+        elif [ "$ARG" = "off" ] || [ "$ARG" = "false" ]; then val="false"
+        else [ "$cur" = "true" ] && val="false" || val="true"; fi
+        cfg_update '.persist_modes = $v' --argjson v "$val"
+        emit_full_status "$(if [ "$val" = "true" ]; then echo "已开启工程与场景开关重启持久化（重启/S3 唤醒自动恢复）"; else echo "已暂停工程模式自动恢复（SSH 与 OTA 拦截配置仍保持持久化）"; fi)"
         ;;
     switch-status)
         sync_runtime
@@ -857,22 +1405,25 @@ case "$CMD" in
     set-service-mode)
         case "$ARG" in
             off)
+                cfg_update '.persisted_modes.service_level = "off"'
                 write_dv GUI_serviceModePlus false || true
                 write_dv GUI_serviceMode false || true
                 sv down service-ui >/dev/null 2>&1 || true
-                emit_full_status "已退出服务模式"
+                emit_full_status "已退出服务模式（已同步更新持久化状态）"
                 ;;
             std)
+                cfg_update '.persisted_modes.service_level = "std"'
                 write_dv GUI_serviceModePlus false || true
                 sv down service-ui >/dev/null 2>&1 || true
                 write_dv GUI_serviceMode true || true
-                emit_full_status "已开启标准服务模式 (GUI_serviceMode=true)"
+                emit_full_status "已开启标准服务模式 (GUI_serviceMode=true · 已持久化)"
                 ;;
             plus)
+                cfg_update '.persisted_modes.service_level = "plus"'
                 write_dv GUI_serviceMode true || true
                 write_dv GUI_serviceModePlus true || true
                 sv up service-ui >/dev/null 2>&1 || true
-                emit_full_status "已开启服务模式 + Odin service-ui 工程服务"
+                emit_full_status "已开启服务模式 + Odin service-ui 工程服务（已持久化）"
                 ;;
             *)
                 jq -n '{ok:false, message:"未知服务模式级别"}'
@@ -885,9 +1436,14 @@ case "$CMD" in
         bval="false"
         if [ "$fv" = "true" ] || [ "$fv" = "on" ] || [ "$fv" = "1" ]; then bval="true"; fi
         case "$fk" in
-            GUI_developerMode|GUI_debugToolsMenu|GUI_debugMenuMode|GUI_dasDebugOn|GUI_chromiumDebugLogsEnabled|GUI_showroomMode|GUI_screenCleaningMode|GUI_arcadePassengerPlayAllowed|GUI_007Mode)
+            GUI_developerMode|GUI_debugToolsMenu|GUI_dasDebugOn|GUI_chromiumDebugLogsEnabled|GUI_showroomMode|GUI_arcadePassengerPlayAllowed|GUI_007Mode)
+                cfg_update ".persisted_modes.${fk} = \$v" --argjson v "$bval"
                 write_dv "$fk" "$bval" || true
-                emit_full_status "已设置 ${fk} = ${bval}"
+                emit_full_status "已设置 ${fk} = ${bval}（重启持久化已保存）"
+                ;;
+            GUI_debugMenuMode|GUI_screenCleaningMode)
+                write_dv "$fk" "$bval" || true
+                emit_full_status "已设置 ${fk} = ${bval}（仅本次会话生效）"
                 ;;
             *)
                 jq -n --arg k "$fk" '{ok:false, message:("不允许修改该标志位: " + $k)}'
@@ -915,17 +1471,29 @@ case "$CMD" in
         fi
         ;;
     panic-reset)
-        for k in GUI_factoryModeLimitOverride GUI_serviceModePlus GUI_serviceMode GUI_developerMode GUI_debugToolsMenu GUI_debugMenuMode GUI_dasDebugOn GUI_chromiumDebugLogsEnabled GUI_showroomMode GUI_screenCleaningMode; do
+        for k in GUI_factoryModeLimitOverride GUI_serviceModePlus GUI_serviceMode GUI_developerMode GUI_debugToolsMenu GUI_debugMenuMode GUI_dasDebugOn GUI_chromiumDebugLogsEnabled GUI_showroomMode GUI_screenCleaningMode GUI_arcadePassengerPlayAllowed GUI_007Mode; do
             write_dv "$k" false || true
         done
         sv down service-ui >/dev/null 2>&1 || true
-        cfg_update '.temp_pwd_enabled = false | .temp_pwd = "" | .temp_pwd_expires = 0'
+        cfg_update '
+            .temp_pwd_enabled = false | .temp_pwd = "" | .temp_pwd_expires = 0
+            | .persisted_modes = {
+                service_level: "off",
+                GUI_developerMode: false,
+                GUI_debugToolsMenu: false,
+                GUI_dasDebugOn: false,
+                GUI_chromiumDebugLogsEnabled: false,
+                GUI_showroomMode: false,
+                GUI_arcadePassengerPlayAllowed: false,
+                GUI_007Mode: false
+              }
+        '
         unmount_shadow_overlay
         if [ "$(read_dv_bool GUI_factoryMode)" = "true" ]; then
             write_dv GUI_factoryMode false || true
         fi
         tesla_popup "✓ PlaidBox 工程工具箱 · 已一键恢复原厂安全态" "#34d399"
-        emit_full_status "已一键退出全部高阶/工厂/调试模式并撤销临时密码"
+        emit_full_status "已退出全部工程/工厂/调试模式并撤销临时密码（SSH 与 OTA 拦截开关保持不变）"
         ;;
     reload-ui)
         cur_g="$(get_gear)"
@@ -1066,6 +1634,10 @@ case "$CMD" in
         unmount_shadow_overlay
         clear_fw_rules "$port"
         if [ "$CMD" = "on-uninstall" ]; then
+            clear_ota_fw_rules
+            if [ -f "$RT_DIR/ota_downed_by_tb" ] || [ -f "$RT_DIR/maps_downed_by_tb" ]; then
+                sv up updater-envoy zen-updater updater gadget-updater >/dev/null 2>&1 || true
+            fi
             rm -f "$OVERRIDE_SSH" 2>/dev/null || true
         fi
         rm -f "$SB_FILE" "$SW_FILE"

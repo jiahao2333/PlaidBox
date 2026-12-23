@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,user-scalable=no">
-<title>特斯拉工程工具箱 · Tesla Toolbox v1.0</title>
+<title>特斯拉工程工具箱 · Tesla Toolbox v1.1</title>
 <script src="./appstore-bridge.js"></script>
 <style>
   :root {
@@ -273,10 +273,11 @@
       <div>
         <div class="hdr-title">
           <span>特斯拉工程工具箱</span>
-          <span class="pill pill-blue">v1.0 · L4 Root</span>
+          <span class="pill pill-blue">v1.1 · L4 Root</span>
           <span id="hdrFwPill" class="pill mono">INFOZ · 2026.x</span>
+          <span id="hdrPersistPill" class="pill pill-green">💾 开关持久化</span>
         </div>
-        <div class="hdr-sub">零根分区补丁 · 车主独立 SSH / 隐藏工程模式安全护栏 / 免滚轮维护 / DataValue 总线探针</div>
+        <div class="hdr-sub">零根分区补丁 · OTA 拦截与安全清包 / 重启开关持久化 / 车主独立 SSH / 工程模式安全护栏 / DataValue 探针</div>
       </div>
     </div>
     <div class="hdr-r">
@@ -297,6 +298,17 @@
           </div>
         </div>
         <span id="navSshDot" class="dot"></span>
+      </button>
+
+      <button id="nav-ota" class="nav-btn" onclick="switchTab('ota')">
+        <div class="nav-l">
+          <span class="nav-ico">🛡️</span>
+          <div>
+            <div class="nav-t">OTA 升级管控</div>
+            <div id="navOtaSub" class="nav-s">原厂默认拉取</div>
+          </div>
+        </div>
+        <span id="navOtaDot" class="dot"></span>
       </button>
 
       <button id="nav-modes" class="nav-btn" onclick="switchTab('modes')">
@@ -331,8 +343,8 @@
       </button>
 
       <div class="rail-foot">
-        <div style="font-weight:800;color:var(--text);margin-bottom:4px;">● 零根分区修改保证</div>
-        所有 SSH 配置、防火墙规则与高阶模式仅在内存与 <span class="mono">/opt</span> 生效，硬重启自动归零恢复 100% 原厂。
+        <div style="font-weight:800;color:var(--text);margin-bottom:4px;">💾 零根分区 · 开关持久化</div>
+        全部开关状态持久化存于 <span class="mono">/opt/games/var</span>，重启激活、S3 唤醒或重载桌面后自动恢复；未激活/卸载即 100% 回归原厂。
       </div>
     </aside>
 
@@ -357,8 +369,8 @@
                 </div>
                 <div class="code-box">
                   <div style="min-width:0;">
-                    <div class="stat-k">ZeroTier 异地组网地址</div>
-                    <div id="sshCmdZt" class="mono" style="font-weight:700;margin-top:2px;overflow:hidden;text-overflow:ellipsis;">未检测到 ZeroTier IP</div>
+                    <div class="stat-k">ZeroTier / Tailscale 异地组网地址</div>
+                    <div id="sshCmdZt" class="mono" style="font-weight:700;margin-top:2px;overflow:hidden;text-overflow:ellipsis;">未检测到异地组网 IP</div>
                   </div>
                   <button class="btn btn-sm" onclick="copyText(document.getElementById('sshCmdZt').textContent)">复制</button>
                 </div>
@@ -382,7 +394,7 @@
               <button id="swFw" class="t-sw" onclick="toggleFw()"></button>
             </div>
             <div class="seg seg-2">
-              <button id="btnScopeLan" class="seg-btn" onclick="doAction('set-fw-scope lan')">仅 Wi-Fi + ZeroTier</button>
+              <button id="btnScopeLan" class="seg-btn" onclick="doAction('set-fw-scope lan')">Wi-Fi + ZT + TS</button>
               <button id="btnScopeAll" class="seg-btn" onclick="doAction('set-fw-scope all')">全网卡放行</button>
             </div>
             <div id="fwRuleTxt" class="code-box mono" style="font-size:11.5px;color:var(--green-t);">检测防火墙规则中...</div>
@@ -464,8 +476,91 @@
         </div>
       </section>
 
-      <!-- ==================== TAB 2: HIDDEN ENGINEERING MODES ==================== -->
+      <!-- ==================== TAB 2: OTA GUARD & SAFE CLEANER ==================== -->
+      <section id="tab-ota" class="tab">
+        <div class="card">
+          <div class="row-top" style="flex-wrap:wrap;">
+            <div style="flex:1;min-width:260px;">
+              <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:8px;">
+                <span id="otaStatePill" class="pill">○ 原厂 OTA 默认允许</span>
+                <span id="otaSafePill" class="pill pill-green">✓ 非刷写阶段 · 安全就绪</span>
+                <span class="pill pill-blue">💾 重启持久化</span>
+              </div>
+              <div class="card-d" style="margin:0;">
+                采用<strong>零根分区三层拦截</strong>（挂起 <span class="mono">zen-updater</span> &amp; <span class="mono">updater-envoy</span> + <span class="mono">iptables</span> 按 UID 阻断外网拉取 + 取消夜间 Wi-Fi 预约唤醒），完全放行车内 <span class="mono">192.168.90.0/22</span> 通信，不触发任何原厂故障码。
+              </div>
+            </div>
+            <div style="display:flex;flex-direction:column;align-items:flex-end;gap:8px;">
+              <span style="font-size:12px;font-weight:800;">停止拉取系统固件 OTA</span>
+              <button id="swOtaBlock" class="t-sw" onclick="toggleOtaBlock()"></button>
+            </div>
+          </div>
+
+          <div class="grid-4" style="margin-top:12px;">
+            <div class="sub-box">
+              <div class="stat-k">推送目标版本 / 状态</div>
+              <div id="otaTargetTxt" class="stat-v mono" style="font-size:13.5px;">暂无推送</div>
+            </div>
+            <div class="sub-box">
+              <div class="stat-k">系统固件暂存包</div>
+              <div id="otaFwMbTxt" class="stat-v mono" style="font-size:13.5px;color:var(--amber-t);">0.0 MB</div>
+            </div>
+            <div class="sub-box">
+              <div class="stat-k">地图 / 游戏暂存包</div>
+              <div id="otaMapsMbTxt" class="stat-v mono" style="font-size:13.5px;">0.0 MB</div>
+            </div>
+            <div class="sub-box">
+              <div class="stat-k">更新守护 &amp; 防火墙</div>
+              <div id="otaDaemonsTxt" class="stat-v mono" style="font-size:12.5px;color:var(--muted);">探测中...</div>
+            </div>
+          </div>
+        </div>
+
+        <div class="grid-2">
+          <div class="card" style="display:flex;flex-direction:column;gap:12px;">
+            <div class="row-top">
+              <div>
+                <div class="card-t">🗺️ 同时停止拉取导航地图与游戏包更新</div>
+                <div class="card-d">额外挂起并阻断 <span class="mono">gadget-updater</span> (UID 777) 外网下载；默认关闭以便仅冻结系统固件版本时仍可接收导航地图更新。</div>
+              </div>
+              <button id="swOtaMaps" class="t-sw" onclick="toggleOtaMaps()"></button>
+            </div>
+            <div class="row-top" style="padding-top:10px;border-top:1px solid var(--border);">
+              <div>
+                <div class="card-t">♻️ 启动时自动清理残留半成品固件包</div>
+                <div class="card-d">开启 OTA 拦截期间，每次激活/重启处于 P 档且非刷写态时自动清除未下完的 <span class="mono">.download*</span> 与 <span class="mono">zen-updater</span> 暂存，免手工维护。</div>
+              </div>
+              <button id="swOtaAutoClean" class="t-sw" onclick="toggleOtaAutoClean()"></button>
+            </div>
+          </div>
+
+          <div id="otaCleanCard" class="card card-amber" style="display:flex;flex-direction:column;justify-content:space-between;gap:12px;">
+            <div>
+              <div class="row">
+                <div class="card-t">🗑️ 安全清理已下载的 OTA 安装包</div>
+                <span id="otaCleanLockPill" class="pill pill-amber">🅿️ P 档 · 刷写联锁</span>
+              </div>
+              <div class="card-d" style="margin-top:6px;">
+                严格遵循原厂 <span class="mono">restart-updater</span> 与 <span class="mono">update-cleanup-tasks</span> 安全流程：先核验 <span class="mono">gostaged / in-syncterm / GatewayInProgress</span> 确保未处于刷写态，再安全清理 <span class="mono">/var/spool/zen-updater</span> 与分段缓存并执行 <span class="mono">update-progress reset</span> 消除中控更新黄钟提示。<strong>绝不触碰系统分区或 PlaidBox 数据。</strong>
+              </div>
+            </div>
+            <div class="row" style="flex-wrap:wrap;">
+              <span id="otaTotalFreeTxt" class="mono" style="font-size:12px;color:var(--amber-t);font-weight:700;">当前可安全清理：0.0 MB</span>
+              <button id="btnCleanOta" class="btn btn-primary" onclick="openOtaCleanModal()">安全清理已下载 OTA 包</button>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- ==================== TAB 3: HIDDEN ENGINEERING MODES ==================== -->
       <section id="tab-modes" class="tab">
+        <div class="card row" style="padding:12px 16px;flex-wrap:wrap;">
+          <div style="flex:1;min-width:240px;">
+            <div class="card-t">💾 工程与场景开关重启持久化引擎</div>
+            <div class="card-d">开启后，下方服务模式、开发者模式、调试菜单、展厅模式、副驾娱乐与 007 彩蛋均自动保存至 <span class="mono">/opt/games/var</span>，在重启激活、S3 休眠唤醒或重载桌面后自动恢复（工厂模式与黑屏清洁模式出于行车/防误触安全始终仅本次会话生效）。</div>
+          </div>
+          <button id="swPersistModes" class="t-sw" onclick="togglePersistModes()"></button>
+        </div>
         <div class="grid-2">
           <!-- Service Mode -->
           <div class="card" style="display:flex;flex-direction:column;gap:12px;">
@@ -691,6 +786,27 @@
   </div>
 </div>
 
+<!-- Safe OTA Package Cleanup Modal -->
+<div id="otaCleanModal" class="modal-bg">
+  <div class="modal" style="border-color:var(--amber-bd);">
+    <div style="font-size:16px;font-weight:800;">🗑️ 确认安全清理已下载的 OTA 安装包？</div>
+    <div style="font-size:12.5px;color:var(--muted);line-height:1.6;">
+      • 已通过原厂刷写态安全联锁检查（当前非刷写中、处于 P 驻车档）。<br>
+      • 将安全清空 <span class="mono">/var/spool/zen-updater</span> 与分段残留缓存，并执行 <span class="mono">update-progress reset</span> 清除中控屏「下载完成/等待安装」提示。<br>
+      • 绝不修改根分区、已激活固件槽位或任何 PlaidBox 应用数据。<br>
+      • 建议保持「停止拉取系统固件 OTA」处于开启状态，防止清理后车机连 Wi-Fi 立即重新下载。
+    </div>
+    <label style="display:flex;align-items:center;gap:8px;font-size:12.5px;cursor:pointer;padding:8px 10px;border-radius:10px;background:var(--panel2);border:1px solid var(--border);">
+      <input id="chkCleanMaps" type="checkbox" style="width:18px;height:18px;accent-color:#d97706;">
+      <span>同时清理已下载未安装的导航地图 / 游戏暂存包 (<span id="modalMapsMb" class="mono">0.0 MB</span>)</span>
+    </label>
+    <div class="seg seg-2">
+      <button class="btn" onclick="closeModal('otaCleanModal')">取消</button>
+      <button class="btn btn-primary" onclick="confirmCleanOta()">确认安全清理</button>
+    </div>
+  </div>
+</div>
+
 <!-- DataValue Edit Modal -->
 <div id="dvEditModal" class="modal-bg">
   <div class="modal">
@@ -709,9 +825,11 @@
 <script>
 let cur = {
   gear: 'P',
+  persist_modes: true,
   ssh: { enabled: true, running: false, port: 2222, fw_enabled: true, fw_scope: 'lan', motion_ssh: true, awake_mode: 0, awake_rem_min: 0, temp_pwd_enabled: false, temp_pwd: '', temp_pwd_rem_sec: 0, show_topbar: true, show_switch: true, keys: [] },
+  ota: { block_enabled: false, block_maps: false, auto_clean: false, fw_rule_active: false, zen_state: 'unknown', envoy_state: 'unknown', gadget_state: 'unknown', flashing_busy: false, busy_reason: '', target_version: '', update_status: 'None', update_state: 'Idle', download_pct: 0, scheduled: false, fw_staged_mb: '0.0', maps_staged_mb: '0.0', total_staged_mb: '0.0' },
   modes: { service_level: 'off', developer_mode: false, debug_tools_menu: false, das_debug: false, chromium_logs: false, factory_mode: false, factory_limit_override: false, showroom_mode: false, screen_cleaning: false, passenger_arcade: false, mode_007: false },
-  hw: { cpu_pct: 0, temp: '--', mem_used_gb: '0.0', mem_total_gb: '0.0', opt_free_gb: '0.0', wifi_ip: '', eth_ip: '', zt_ip: '', lv_voltage: '--', firmware: '2026.x' }
+  hw: { cpu_pct: 0, temp: '--', mem_used_gb: '0.0', mem_total_gb: '0.0', opt_free_gb: '0.0', wifi_ip: '', eth_ip: '', zt_ip: '', ts_ip: '', lv_voltage: '--', firmware: '2026.x' }
 };
 let curTab = 'ssh';
 let dvCat = 'all';
@@ -762,7 +880,7 @@ async function runHelper(argStr) {
 
 function switchTab(id) {
   curTab = id;
-  ['ssh', 'modes', 'maint', 'dv'].forEach(t => {
+  ['ssh', 'ota', 'modes', 'maint', 'dv'].forEach(t => {
     document.getElementById('tab-' + t).classList.toggle('active', t === id);
     document.getElementById('nav-' + t).classList.toggle('active', t === id);
   });
@@ -788,7 +906,8 @@ function render(d) {
   sp.textContent = s.running ? ('● 车主独立 SSH 运行中 (:' + s.port + ')') : '○ 车主 SSH 已停止';
   const lanIp = d.hw.wifi_ip || d.hw.eth_ip || '192.168.90.100';
   document.getElementById('sshCmdLan').textContent = `ssh -p ${s.port} root@${lanIp}`;
-  document.getElementById('sshCmdZt').textContent = d.hw.zt_ip ? `ssh -p ${s.port} root@${d.hw.zt_ip}` : '未检测到 ZeroTier 网卡 IP';
+  const vpnIp = d.hw.zt_ip || d.hw.ts_ip || '';
+  document.getElementById('sshCmdZt').textContent = vpnIp ? `ssh -p ${s.port} root@${vpnIp}` : '未检测到 ZeroTier / Tailscale IP';
 
   document.getElementById('swMasterSsh').className = 't-sw' + (s.enabled ? ' on-green' : '');
   document.getElementById('swFw').className = 't-sw' + (s.fw_enabled ? ' on-green' : '');
@@ -797,7 +916,7 @@ function render(d) {
   const fwTxt = document.getElementById('fwRuleTxt');
   if (s.enabled && s.fw_enabled) {
     fwTxt.style.color = 'var(--green-t)';
-    fwTxt.textContent = `✓ INPUT ACCEPT tcp dpt:${s.port} (${s.fw_scope === 'all' ? '全网卡' : '-i wlan+,zt+,eth0内网'})`;
+    fwTxt.textContent = `✓ INPUT ACCEPT tcp dpt:${s.port} (${s.fw_scope === 'all' ? '全网卡' : '-i wlan+,zt+,tailscale+,eth0内网'})`;
   } else {
     fwTxt.style.color = 'var(--muted)';
     fwTxt.textContent = '○ 已移除外部放行规则，维持原厂默认 DROP';
@@ -852,6 +971,48 @@ function render(d) {
   // Nav SSH Badge
   document.getElementById('navSshDot').className = 'dot ' + (s.running ? 'green' : '');
   document.getElementById('navSshSub').textContent = s.running ? (`端口 ${s.port} · ` + (s.fw_enabled ? '已放行' : '仅本机')) : '服务已停止';
+
+  // OTA Guard Tab & Nav Badge
+  const o = d.ota || cur.ota;
+  const osp = document.getElementById('otaStatePill');
+  osp.className = 'pill ' + (o.block_enabled ? 'pill-amber' : '');
+  osp.textContent = o.block_enabled ? '🛡️ OTA 拉取已拦截 (生效中)' : '○ 原厂 OTA 默认允许';
+
+  const osafe = document.getElementById('otaSafePill');
+  osafe.className = 'pill ' + (o.flashing_busy ? 'pill-red' : 'pill-green');
+  osafe.textContent = o.flashing_busy ? ('🔒 刷写中: ' + (o.busy_reason || 'busy')) : '✓ 非刷写阶段 · 安全就绪';
+
+  const swOta = document.getElementById('swOtaBlock');
+  swOta.className = 't-sw' + (o.block_enabled ? ' on-green' : '');
+  swOta.disabled = !!o.flashing_busy && !o.block_enabled;
+  document.getElementById('swOtaMaps').className = 't-sw' + (o.block_maps ? ' on' : '');
+  document.getElementById('swOtaAutoClean').className = 't-sw' + (o.auto_clean ? ' on' : '');
+
+  const tv = (o.target_version || '').trim();
+  const dlTxt = Number(o.download_pct || 0) > 0 ? (` (${o.download_pct}%)`) : '';
+  document.getElementById('otaTargetTxt').textContent = tv ? (`${tv} · ${o.update_state || o.update_status}${dlTxt}`) : (`暂无推送 (${o.update_status || 'None'})`);
+  document.getElementById('otaFwMbTxt').textContent = (o.fw_staged_mb || '0.0') + ' MB';
+  document.getElementById('otaMapsMbTxt').textContent = (o.maps_staged_mb || '0.0') + ' MB';
+  document.getElementById('otaDaemonsTxt').textContent = `zen:${o.zen_state || '?'} · env:${o.envoy_state || '?'} · fw:${o.fw_rule_active ? 'BLOCK' : 'OFF'}`;
+  document.getElementById('otaTotalFreeTxt').textContent = `当前暂存：固件 ${o.fw_staged_mb || '0.0'} MB + 地图/游戏 ${o.maps_staged_mb || '0.0'} MB`;
+  document.getElementById('modalMapsMb').textContent = (o.maps_staged_mb || '0.0') + ' MB';
+
+  const cleanBlocked = !isP || !!o.flashing_busy;
+  document.getElementById('btnCleanOta').disabled = cleanBlocked;
+  document.getElementById('otaCleanCard').classList.toggle('locked', cleanBlocked);
+  document.getElementById('otaCleanLockPill').textContent = o.flashing_busy ? '🔒 刷写中严禁清理' : (isP ? '🅿️ P 档 · 安全就绪' : '🔒 仅限驻车 P 档');
+
+  document.getElementById('navOtaDot').className = 'dot ' + (o.flashing_busy ? 'red' : (o.block_enabled ? 'amber' : ''));
+  document.getElementById('navOtaSub').textContent = o.block_enabled
+    ? ('已禁拉取 · 暂存 ' + (o.fw_staged_mb || '0.0') + 'M')
+    : ('原厂默认 · 暂存 ' + (o.fw_staged_mb || '0.0') + 'M');
+
+  // Persistence toggle UI
+  const pmOn = d.persist_modes !== false;
+  document.getElementById('swPersistModes').className = 't-sw' + (pmOn ? ' on-green' : '');
+  const hp = document.getElementById('hdrPersistPill');
+  hp.className = 'pill ' + (pmOn ? 'pill-green' : '');
+  hp.textContent = pmOn ? '💾 开关持久化已开' : '💾 仅基础项持久化';
 
   // Modes Tab
   const m = d.modes;
@@ -933,6 +1094,21 @@ async function doSimple(cmd) {
 function toggleFw() { doAction('set-fw ' + (cur.ssh.fw_enabled ? 'off' : 'on')); }
 function toggleMotion() { doAction('set-motion ' + (cur.ssh.motion_ssh ? 'off' : 'on')); }
 function toggleTempPwd() { doAction('set-temp-pwd ' + (cur.ssh.temp_pwd_enabled ? 'off' : 'on')); }
+function toggleOtaBlock() { doAction('set-ota-block ' + (cur.ota && cur.ota.block_enabled ? 'off' : 'on')); }
+function toggleOtaMaps() { doAction('set-ota-block-maps ' + (cur.ota && cur.ota.block_maps ? 'off' : 'on')); }
+function toggleOtaAutoClean() { doAction('set-ota-auto-clean ' + (cur.ota && cur.ota.auto_clean ? 'off' : 'on')); }
+function togglePersistModes() { doAction('set-persist-modes ' + (cur.persist_modes === false ? 'on' : 'off')); }
+function openOtaCleanModal() {
+  if (cur.gear !== 'P') return showToast('安全联锁：仅允许在驻车 P 档清理已下载的 OTA 包！');
+  if (cur.ota && cur.ota.flashing_busy) return showToast('安全拦截：检测到固件正在刷写中，严禁清理！');
+  document.getElementById('chkCleanMaps').checked = false;
+  openModal('otaCleanModal');
+}
+function confirmCleanOta() {
+  const incMaps = document.getElementById('chkCleanMaps').checked;
+  closeModal('otaCleanModal');
+  doAction('clean-ota ' + (incMaps ? 'all' : 'firmware'));
+}
 function toggleFlag(k, val) { doAction(`set-flag ${k}=${val ? 'true' : 'false'}`); }
 
 function requestFactoryToggle() {
