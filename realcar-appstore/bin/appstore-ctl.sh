@@ -188,7 +188,7 @@ jq() {
                 rc="${_ps[1]:-1}"
             fi
         fi
-    elif [ "$has_null_in" -eq 1 ]; then
+    elif [ "$has_null_in" -eq 1 ] && { [ "$filter_idx" -lt 0 ] || [[ "${args[$filter_idx]}" != *input* ]]; }; then
         if printf '' | /usr/bin/jq "${args[@]}" 8>&- 9>&- | /bin/cat 2>/dev/null; then
             rc=0
         else
