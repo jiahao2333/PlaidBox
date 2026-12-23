@@ -349,16 +349,20 @@
         </div>
       </div>
 
-      <h3 style="margin-top:6px">② 连接方式（有线即插即用 + 无线蓝牙棒）<span class="badge warn" id="airplay-pair-badge">有线就绪</span></h3>
+      <h3 style="margin-top:6px">② 连接方式（有线直连 + 原车蓝牙零外设无线）<span class="badge warn" id="airplay-pair-badge">有线就绪</span></h3>
       <div class="row" id="mode-btns">
         <button class="btn sm" data-mode="auto" onclick="setMode('auto')">自动（有线 + 无线）</button>
         <button class="btn sm" data-mode="wired" onclick="setMode('wired')">仅 USB 有线直连</button>
         <button class="btn sm" data-mode="wireless" onclick="setMode('wireless')">无线 CarPlay</button>
         <button class="btn sm" data-mode="lan_relay" onclick="setMode('lan_relay')">局域网桥接</button>
       </div>
+      <div class="row" id="native-bt-idle-row" style="margin-top:2px">
+        <button class="btn sm blue" id="btn-native-bt-idle" onclick="toggleNativeBluez()">开启原车蓝牙零外设无线模式</button>
+        <span class="badge" id="native-bt-badge">检测原车蓝牙栈...</span>
+      </div>
       <div class="hint" id="conn-guide">
-        • <b>有线零盒子（推荐 · 1920×1200 16:10 满屏 60fps + 车机音响）</b>：请将支持数据传输的 USB-A 数据线插入<b>副驾手套箱 USB-A 口</b>（中控扶手箱与后排 Type-C 均为纯充电口），解锁 iPhone 点「信任此电脑」即可满屏直出车机音响，方向盘左滚轮正常调节音量；若换线/锁屏后无反应，直接点右侧「重置手套箱 USB 供电」免拔插硬重连。<br>
-        • <b>无线 CarPlay 说明（iOS 协议限制）</b>：苹果 iOS 要求无线 CarPlay <b>必须通过蓝牙 Classic RFCOMM (iAP2)</b> 由车机下发 Wi-Fi 凭据才会开启同网连接，有线 USB 会话与纯 Wi-Fi 广播都不会触发 iOS 自动同网回连。车机原厂蓝牙被 Tesla 闭源守护进程独占，但本机内核已内置 <code>/dev/vhci</code>——只需在手套箱分线器插一个 <b>¥15 免驱 USB 蓝牙棒（推荐 CSR8510 0a12:0001）</b>，引擎即自动桥接启动独立 BlueZ 无线引导。
+        • <b>原车蓝牙零外设无线（免买蓝牙棒 · 推荐体验）</b>：点击上方「开启原车蓝牙零外设无线模式」，通过内存无损挂载启用特斯拉内置 BlueZ 蓝牙栈（不改写系统分区，随时可一键恢复原厂蓝牙栈或重启自动还原）。① 开启后请在<b>特斯拉原厂蓝牙界面重新配对并连接一次 iPhone</b>；② 打开 iPhone「个人热点」并在车机 Wi-Fi 连接该热点（勾选「在行驶中保持连接」），引擎将自动读取热点密码并通过原车蓝牙 iAP2 零外设唤醒 1920×1200 60fps 无线 CarPlay。<br>
+        • <b>有线零盒子（即插即用 · 60fps + 车机音响）</b>：数据线插入<b>副驾手套箱 USB-A 口</b>（中控扶手箱与后排 Type-C 为纯充电口），解锁 iPhone 点「信任此电脑」即可直出车机音响，方向盘左滚轮调音量；也可继续使用手套箱免驱 USB 蓝牙棒（<code>/dev/vhci</code>）或局域网桥接。
       </div>
       <div class="hint" id="hw-probe-line" style="color:#a7f3d0"></div>
     </div>
@@ -417,8 +421,13 @@
       <button class="btn sm" id="btn-sb-vis" onclick="toggleStatusbar()">顶栏状态胶囊: 开</button>
     </div>
 
-    <div class="sec-title">第二步：无线 CarPlay（热点 + 独立蓝牙引导）</div>
+    <div class="sec-title">第二步：无线 CarPlay（原车蓝牙零外设 / 独立蓝牙棒）</div>
     <div class="hint" id="drawer-bt-summary">正在探测车机蓝牙与 Wi-Fi 拓扑...</div>
+    <div class="row">
+      <button class="btn sm blue" id="btn-native-bt-drawer" onclick="toggleNativeBluez()">开启原车蓝牙零外设无线</button>
+      <span class="badge" id="drawer-native-bt-badge">原厂栈</span>
+    </div>
+    <div class="hint" style="font-size:12px">说明：开启原车蓝牙零外设模式仅做内存无损挂载，不改动系统分区；切换后需在特斯拉原厂蓝牙界面重新配对一次 iPhone，随时可点此一键恢复原厂蓝牙。</div>
     <div class="field-row">
       <label>无线 Wi-Fi / iPhone 个人热点名称 (SSID)</label>
       <input class="input" id="in-ssid" placeholder="例如 iPhone 热点名称（需在车机 Wi-Fi 勾行驶中保持连接）">
@@ -428,8 +437,8 @@
       <input class="input" id="in-pass" type="password" placeholder="热点密码（同网直连可留空）">
     </div>
     <div class="row">
-      <button class="btn sm blue" onclick="enableIsolatedBt()">启动隔离蓝牙引导 (BlueZ)</button>
-      <button class="btn sm" onclick="scanBtDevices()">扫描附近 iPhone</button>
+      <button class="btn sm" onclick="enableIsolatedBt()">启动隔离蓝牙引导 (USB 蓝牙棒)</button>
+      <button class="btn sm" onclick="scanBtDevices()">刷新 / 扫描蓝牙设备</button>
     </div>
     <div id="bt-dev-list" style="display:flex;flex-direction:column;gap:8px"></div>
 
@@ -1186,10 +1195,12 @@
   }
 
   async function apiFetch(path, opts) {
+    const timeoutMs = (opts && opts.timeoutMs) ? opts.timeoutMs : 12000;
     const ctrl = new AbortController();
-    const timer = setTimeout(() => ctrl.abort(), 10000);
+    const timer = setTimeout(() => ctrl.abort(), timeoutMs);
     try {
       const fetchOpts = Object.assign({}, opts || {}, { signal: ctrl.signal });
+      delete fetchOpts.timeoutMs;
       const r = await fetch(API + path, fetchOpts);
       const text = await r.text();
       let data = null;
@@ -1203,7 +1214,9 @@
       if (e && e.name === 'AbortError') {
         throw new Error('请求本地引擎超时 (:49530)');
       }
-      throw new Error('无法连接本地引擎 (:49530)：' + (e && e.message ? e.message : e));
+      const msg = e && e.message ? String(e.message) : String(e);
+      if (msg.indexOf(':49530') >= 0) throw new Error(msg);
+      throw new Error('无法连接本地引擎 (:49530)：' + msg);
     } finally {
       clearTimeout(timer);
     }
@@ -1268,7 +1281,8 @@
     });
   }
 
-  const UI_VERSION = '1.0.7';
+  const UI_VERSION = '1.0.11';
+  let nativeBtBusy = false;
 
   async function pollStatus() {
     try {
@@ -1287,23 +1301,72 @@
       document.getElementById('idle-phase-text').textContent = st.phase_zh;
       document.getElementById('idle-dot').className = 'dot ' + (st.video.stream_active ? 'ok' : (st.mfi.ready ? 'blue' : ''));
 
+      const wp = st.wireless_probe || {};
+      const btSwitching = nativeBtBusy || !!wp.switching;
+      const nativeActive = !!(wp.native_bluez_active && wp.bluez_dbus_ready);
+      const nativeSupported = !!wp.native_bluez_supported;
+
       const pairBadge = document.getElementById('airplay-pair-badge');
       if (pairBadge) {
-        const hasBt = st.wireless_probe && (st.wireless_probe.bluez_dbus_ready || (st.wireless_probe.usb_bt_dongles && st.wireless_probe.usb_bt_dongles.length > 0));
-        if (hasBt) {
-          pairBadge.textContent = st.wireless_probe.bluez_dbus_ready ? '无线蓝牙引导已就绪 (/dev/vhci)' : '检测到外接 USB 蓝牙棒';
+        const hasBt = !!(wp.bluez_dbus_ready || (wp.usb_bt_dongles && wp.usb_bt_dongles.length > 0));
+        if (btSwitching) {
+          pairBadge.textContent = '正在切换原车蓝牙栈...';
+          pairBadge.className = 'badge blue';
+        } else if (nativeActive) {
+          pairBadge.textContent = '原车蓝牙零外设无线已就绪 (' + (wp.tesla_bt_type || 'bluez') + ')';
           pairBadge.className = 'badge ok';
-        } else if (st.prefs && st.prefs.mode === 'wireless') {
-          pairBadge.textContent = '缺少 USB 蓝牙棒 · 纯热点无法唤醒 iOS';
-          pairBadge.className = 'badge warn';
+        } else if (hasBt) {
+          pairBadge.textContent = wp.bluez_dbus_ready ? '无线蓝牙引导已就绪 (/dev/vhci)' : '检测到外接 USB 蓝牙棒';
+          pairBadge.className = 'badge ok';
         } else if (st.usb_iphones && st.usb_iphones.length > 0) {
           pairBadge.textContent = '有线 CarPlay 已连接';
           pairBadge.className = 'badge ok';
+        } else if (nativeSupported) {
+          pairBadge.textContent = '支持原车蓝牙零外设无线';
+          pairBadge.className = 'badge blue';
+        } else if (st.prefs && st.prefs.mode === 'wireless') {
+          pairBadge.textContent = '缺少 USB 蓝牙棒 · 纯热点无法唤醒 iOS';
+          pairBadge.className = 'badge warn';
         } else {
-          pairBadge.textContent = '有线即插即用 · 无线需 USB 蓝牙棒';
+          pairBadge.textContent = '有线即插即用 · 无线支持蓝牙引导';
           pairBadge.className = 'badge blue';
         }
       }
+
+      const updateNativeBtBtn = (btnId, badgeId) => {
+        const btn = document.getElementById(btnId);
+        const badge = document.getElementById(badgeId);
+        if (btn) {
+          btn.disabled = btSwitching || (!nativeSupported && !nativeActive);
+          if (btSwitching) {
+            btn.textContent = '正在切换蓝牙栈（约 8 秒）...';
+            btn.className = 'btn sm';
+          } else if (nativeActive) {
+            btn.textContent = '一键恢复特斯拉原厂蓝牙栈';
+            btn.className = 'btn sm danger';
+          } else {
+            btn.textContent = '一键开启原车蓝牙零外设无线模式';
+            btn.className = 'btn sm blue';
+          }
+        }
+        if (badge) {
+          if (btSwitching) {
+            badge.textContent = '正在切换原车蓝牙栈，请勿重复点击...';
+            badge.className = 'badge blue';
+          } else if (nativeActive) {
+            badge.textContent = '已开启 · ' + (wp.tesla_bt_type || 'bluez') + (wp.adapter_alias ? (' · ' + wp.adapter_alias) : '');
+            badge.className = 'badge ok';
+          } else if (nativeSupported) {
+            badge.textContent = '当前原厂栈 (' + (wp.tesla_bt_type || 'qca') + ') · 可一键零外设切换';
+            badge.className = 'badge blue';
+          } else {
+            badge.textContent = '当前栈 (' + (wp.tesla_bt_type || 'unknown') + ') · 需 USB 蓝牙棒';
+            badge.className = 'badge warn';
+          }
+        }
+      };
+      updateNativeBtBtn('btn-native-bt-idle', 'native-bt-badge');
+      updateNativeBtBtn('btn-native-bt-drawer', 'drawer-native-bt-badge');
 
       const mfiBadge = document.getElementById('mfi-badge');
       if (st.mfi.ready) {
@@ -1505,6 +1568,7 @@
     wifi_ssid: '',
     wifi_passphrase: '',
     upstream_ws_url: '',
+    native_bluez_mode: false,
   };
   const MODE_LABELS = {
     auto: '自动（有线 + 无线）',
@@ -1781,7 +1845,7 @@
   window.recoverUsbPower = async () => {
     showToast('正在重置手套箱 USB 供电并重枚举总线...', '');
     try {
-      const r = await apiFetch('/api/usb/recover', { method: 'POST' });
+      const r = await apiFetch('/api/usb/recover', { method: 'POST', timeoutMs: 25000 });
       if (r && r.ok) {
         showToast(r.message || '手套箱 USB 供电已重置并重启监听', 'ok');
       } else {
@@ -1861,16 +1925,20 @@
       (r.devices || []).forEach((d) => {
         const div = document.createElement('div');
         div.className = 'bt-item';
-        div.innerHTML = '<div><b>' + d.name.replace(/</g, '&lt;') + '</b><div class="hint">' + d.address + (d.paired ? ' · 已配对' : '') + '</div></div>';
+        const tags = [];
+        if (d.connected) tags.push('已连接');
+        else if (d.paired) tags.push('已配对');
+        if (d.iap2) tags.push('iAP2 无线就绪');
+        div.innerHTML = '<div><b>' + d.name.replace(/</g, '&lt;') + '</b><div class="hint">' + d.address + (tags.length ? (' · ' + tags.join(' · ')) : '') + '</div></div>';
         const b = document.createElement('button');
         b.className = 'btn sm ' + (d.paired ? 'primary' : 'blue');
-        b.textContent = d.paired ? '绑定并连接' : '配对';
+        b.textContent = d.connected ? '立即唤醒无线' : (d.paired ? '连接并绑定' : '配对');
         b.onclick = async () => {
           try {
             const pr = await apiFetch('/api/bt/pair', {
-              method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ address: d.address })
+              method: 'POST', timeoutMs: 25000, headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ address: d.address })
             });
-            showToast(pr && pr.ok ? ('已绑定 ' + d.address) : ('配对失败: ' + ((pr && pr.error) || '')), pr && pr.ok ? 'ok' : 'err');
+            showToast(pr && pr.ok ? ('已绑定并触发无线握手：' + d.address) : ('配对失败: ' + ((pr && pr.error) || '')), pr && pr.ok ? 'ok' : 'err');
             refreshBtList();
           } catch (e) {
             showToast(e.message || '蓝牙配对失败', 'err');
@@ -1881,6 +1949,36 @@
       });
     } catch (_) {}
   }
+
+  window.toggleNativeBluez = async () => {
+    if (nativeBtBusy) return;
+    const wp = (lastStatus && lastStatus.wireless_probe) || {};
+    const enable = !(wp.native_bluez_active && wp.bluez_dbus_ready);
+    nativeBtBusy = true;
+    showToast(enable
+      ? '正在切换至原车蓝牙零外设模式（内存无损挂载，约 8 秒）...'
+      : '正在恢复特斯拉原厂蓝牙栈（约 6 秒）...', '');
+    try {
+      const r = await apiFetch('/api/bt/native-mode', {
+        method: 'POST',
+        timeoutMs: 40000,
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ enable }),
+      });
+      if (r && r.ok) {
+        if (prefsDraft) prefsDraft.native_bluez_mode = enable;
+        showToast(r.message || (enable ? '已开启原车蓝牙零外设无线模式' : '已恢复特斯拉原厂蓝牙栈'), 'ok');
+      } else {
+        showToast('切换失败：' + ((r && r.error) || '未知错误'), 'err');
+      }
+    } catch (e) {
+      showToast(e.message || '切换原车蓝牙模式失败', 'err');
+    } finally {
+      nativeBtBusy = false;
+      await pollStatus();
+      refreshBtList();
+    }
+  };
 
   window.enableIsolatedBt = async () => {
     try {

@@ -60,7 +60,10 @@ use parking_lot::{Mutex, RwLock};
 use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
 
-use crate::bt_tesla::{TeslaBluezBluetooth, TeslaWirelessProbe, ensure_isolated_bluez, probe_tesla_wireless};
+use crate::bt_tesla::{
+    TeslaBluezBluetooth, TeslaWirelessProbe, ensure_isolated_bluez, is_native_bt_switching,
+    probe_tesla_wireless, set_native_bluez_mode,
+};
 use crate::mdns_tesla::TeslaSharedMdns;
 use crate::media_ws::{VideoStatsSnapshot, WebCodecsMediaSink};
 use crate::mfi_store::{MfiStatus, MfiStore, QrPortalStatus, UploadMfiPayload};
@@ -115,6 +118,10 @@ pub struct CarPlayPrefs {
     pub uart_bt_tty: String,
     #[serde(default)]
     pub upstream_ws_url: String,
+    /// When true, switches Tesla's front Bluetooth (`qca`/`qca-tcu`) to built-in BlueZ (`bluez-qca`/`bluez-tcu`)
+    /// via a RAM-only bind mount over `/usr/bin/bt-type` for zero-dongle wireless CarPlay.
+    #[serde(default)]
+    pub native_bluez_mode: bool,
 }
 
 fn def_mode() -> String { "auto".to_owned() }
@@ -144,6 +151,7 @@ impl Default for CarPlayPrefs {
             iphone_bt_mac: String::new(),
             uart_bt_tty: String::new(),
             upstream_ws_url: String::new(),
+            native_bluez_mode: false,
         }
     }
 }
@@ -583,6 +591,10 @@ impl RunningSupervisors {
         }
     }
 
+    fn has_wireless_bt(&self) -> bool {
+        self.wireless.is_some()
+    }
+
     fn stop_wireless(&mut self) {
         if let Some(wl) = self.wireless.take() {
             wl.stop();
@@ -897,6 +909,13 @@ impl AppState {
                         )))
                     }),
                 );
+                let st_cfg_weak = Arc::downgrade(self);
+                wb.set_read_config(Arc::new(move || {
+                    st_cfg_weak
+                        .upgrade()
+                        .map(|s| s.build_session_config())
+                        .ok_or_else(|| cars_session::SessionError::InvalidArgument("daemon closed".to_owned()))
+                }));
                 let st_weak = Arc::downgrade(self);
                 wb.set_on_status(Arc::new(move |status| {
                     if let Some(st) = st_weak.upgrade() {
@@ -924,12 +943,41 @@ impl AppState {
                             };
                             st.set_phase("STREAMING", &format!("无线 CarPlay 60fps 投屏中（{audio_zh}）"));
                             st.log("[无线 CarPlay] 无线会话已上线");
+                        } else if *st.connected_transport.read() == "wireless" {
+                            *st.connected_transport.write() = "none".to_owned();
+                            st.sink.clear_stream();
+                            st.set_phase("WAIT_WIRELESS", "无线 CarPlay 会话已断开，等待重新连接...");
                         }
                     }
                 }));
                 wb.start();
                 sup.wireless = Some(wb);
-                self.log("Step 2 无线 CarPlay 引擎已启动 (BlueZ iAP2 + mDNS + AirPlay :7000 + wlan0 防火墙已放行)");
+                self.log(format!(
+                    "Step 2 无线 CarPlay 引擎已启动 ({} BlueZ iAP2 + mDNS + AirPlay :7000 + wlan0 防火墙已放行)",
+                    if probe.native_bluez_active { "原车零外设" } else { "隔离" }
+                ));
+                if prefs.mode == "wireless" {
+                    let ssid_label = probe.wlan_ssid.as_deref().unwrap_or("手机热点");
+                    let alias_hint = probe
+                        .adapter_alias
+                        .as_deref()
+                        .map(|a| format!("「{a}」"))
+                        .unwrap_or_default();
+                    self.set_phase(
+                        "WAIT_WIRELESS",
+                        &format!(
+                            "无线 CarPlay 就绪（热点 {ssid_label} + 原车蓝牙{alias_hint}）：在特斯拉蓝牙连接 iPhone 即可自动无线投屏"
+                        ),
+                    );
+                }
+            } else if probe.bluez_dbus_ready && cfg.wifi.is_none() {
+                if prefs.mode == "wireless" {
+                    self.set_phase(
+                        "WAIT_HOTSPOT",
+                        "原车蓝牙无线引导已就绪：请打开 iPhone「个人热点」，并在车机 Wi-Fi 中连接该热点（勾选行驶中保持连接）",
+                    );
+                }
+                self.log("[无线 CarPlay] BlueZ 蓝牙已就绪，等待车机 Wi-Fi 连接到 iPhone 个人热点...");
             } else if want_lan_fallback {
                 if let Some(wlan_ip) = probe.wlan_ip.as_deref().and_then(|s| s.parse::<IpAddr>().ok()) {
                 // 2B: Same-LAN / iPhone Personal Hotspot AirPlay :7000 + Bonjour (_airplay._tcp & _carplay-ctrl._tcp)
@@ -1053,31 +1101,39 @@ impl AppState {
                 }
                 if prefs.mode == "wireless" {
                     let ssid_label = probe.wlan_ssid.as_deref().unwrap_or("Wi-Fi");
-                    self.set_phase(
-                        "WAIT_BT_DONGLE",
-                        &format!(
-                            "车机已连热点 {ssid_label} ({wlan_ip})，等待蓝牙 iAP2 触发：苹果 iOS 无线 CarPlay 必须经蓝牙 RFCOMM 唤醒，原车 {} 蓝牙由电话钥匙独占，请在手套箱插免驱 USB 蓝牙棒（CSR8510）或切换有线直连",
+                    let hint = if probe.native_bluez_supported {
+                        format!(
+                            "车机已连热点 {ssid_label} ({wlan_ip})：点击左侧「开启原车蓝牙零外设无线」即可免硬件直接激活无线 CarPlay（或插 USB 蓝牙棒）"
+                        )
+                    } else {
+                        format!(
+                            "车机已连热点 {ssid_label} ({wlan_ip})，等待蓝牙 iAP2 触发：原车 {} 蓝牙由电话钥匙独占，请在手套箱插免驱 USB 蓝牙棒（CSR8510）或切换有线直连",
                             probe.tesla_bt_type
-                        ),
-                    );
+                        )
+                    };
+                    self.set_phase("WAIT_BT_DONGLE", &hint);
                 }
                 } else if prefs.mode == "wireless" {
-                    self.set_phase(
-                        "WAIT_BT_DONGLE",
-                        &format!(
-                            "无线待机中：请先将车机 Wi-Fi 连上手机热点，并在手套箱插入免驱 USB 蓝牙棒（原车 {} 蓝牙由电话钥匙独占，纯热点无法唤醒 iOS 无线 CarPlay）",
+                    let hint = if probe.native_bluez_supported {
+                        "无线待机中：点击「开启原车蓝牙零外设无线」并将车机 Wi-Fi 连上 iPhone 个人热点即可零外设投屏".to_owned()
+                    } else {
+                        format!(
+                            "无线待机中：请先将车机 Wi-Fi 连上手机热点，并在手套箱插入免驱 USB 蓝牙棒（原车 {} 蓝牙由电话钥匙独占）",
                             probe.tesla_bt_type
-                        ),
-                    );
+                        )
+                    };
+                    self.set_phase("WAIT_BT_DONGLE", &hint);
                 }
             } else if prefs.mode == "wireless" {
-                self.set_phase(
-                    "WAIT_BT_DONGLE",
-                    &format!(
-                        "无线待机中：请先将车机 Wi-Fi 连上手机热点，并在手套箱插入免驱 USB 蓝牙棒（原车 {} 蓝牙由电话钥匙独占，纯热点无法唤醒 iOS 无线 CarPlay）",
+                let hint = if probe.native_bluez_supported {
+                    "无线待机中：点击「开启原车蓝牙零外设无线」并将车机 Wi-Fi 连上 iPhone 个人热点即可零外设投屏".to_owned()
+                } else {
+                    format!(
+                        "无线待机中：请先将车机 Wi-Fi 连上手机热点，并在手套箱插入免驱 USB 蓝牙棒（原车 {} 蓝牙由电话钥匙独占）",
                         probe.tesla_bt_type
-                    ),
-                );
+                    )
+                };
+                self.set_phase("WAIT_BT_DONGLE", &hint);
             }
         }
     }
@@ -1133,7 +1189,7 @@ fn set_wireless_firewall(open: bool) {
                 .args(["-A", "CARPLAY_WLAN_IN", "-p", "udp", "--dport", "5353", "-j", "ACCEPT"])
                 .status();
             let _ = std::process::Command::new(bin)
-                .args(["-A", "CARPLAY_WLAN_IN", "-p", "tcp", "--dport", "7000:7010", "-j", "ACCEPT"])
+                .args(["-A", "CARPLAY_WLAN_IN", "-p", "tcp", "--dport", "7000:7020", "-j", "ACCEPT"])
                 .status();
             let _ = std::process::Command::new(bin)
                 .args(["-A", "CARPLAY_WLAN_IN", "-p", "tcp", "--dport", "32768:65535", "-j", "ACCEPT"])
@@ -1408,15 +1464,36 @@ fn inspect_usb_bus(
             "已检测到手套箱 USB 集线器 ({}) 在线，等待插入 iPhone 数据线（若使用无源集线器出现断连，请直插手套箱口或换带供电集线器）。",
             names.join("、")
         )
+    } else if wireless_probe.native_bluez_active && wireless_probe.bluez_dbus_ready {
+        if let Some(ip) = wireless_probe.wlan_ip.as_deref() {
+            let ssid = wireless_probe.wlan_ssid.as_deref().unwrap_or("Wi-Fi");
+            let alias_hint = wireless_probe
+                .adapter_alias
+                .as_deref()
+                .map(|a| format!("「{a}」"))
+                .unwrap_or_default();
+            format!(
+                "📶 原车蓝牙零外设无线模式已就绪：蓝牙{alias_hint} + 热点「{ssid}」({ip}) 均已上线。请在特斯拉原厂蓝牙菜单连接 iPhone，手机将自动弹出 CarPlay 无线投屏（或直接插数据线有线直连）。"
+            )
+        } else {
+            "📶 原车蓝牙零外设模式已激活：请打开 iPhone「个人热点」并在车机 Wi-Fi 中连接（勾选行驶中保持连接），同时在特斯拉蓝牙连接 iPhone 即可无线投屏。".to_owned()
+        }
     } else if !wireless_probe.bluez_dbus_ready
         && wireless_probe.usb_bt_dongles.is_empty()
         && let Some(ip) = wireless_probe.wlan_ip.as_deref()
     {
-        format!(
-            "当前手套箱 USB 口未检测到 iPhone 或 USB 蓝牙棒。📶 车机 Wi-Fi 已连热点「{}」({ip})：注意苹果 iOS 协议规定【拔掉 USB 线仅开手机热点不会自动回连无线 CarPlay】，必须经蓝牙 RFCOMM (iAP2) 唤醒手机。原车 {} 蓝牙由电话钥匙独占，如需无线请在手套箱分线器插 ¥15 免驱 USB 蓝牙棒（推荐 CSR8510 0a12:0001，本机 /dev/vhci 已就绪），或插回手套箱 USB 数据线有线投屏。",
-            wireless_probe.wlan_ssid.as_deref().unwrap_or("Wi-Fi"),
-            wireless_probe.tesla_bt_type
-        )
+        if wireless_probe.native_bluez_supported {
+            format!(
+                "📶 车机 Wi-Fi 已连热点「{}」({ip})：点击左侧「开启原车蓝牙零外设无线」即可直接用原车蓝牙芯片唤醒 iOS 无线 CarPlay（免买蓝牙棒，随时一键恢复原厂蓝牙），或插手套箱数据线有线直连。",
+                wireless_probe.wlan_ssid.as_deref().unwrap_or("Wi-Fi")
+            )
+        } else {
+            format!(
+                "当前手套箱 USB 口未检测到 iPhone 或 USB 蓝牙棒。📶 车机 Wi-Fi 已连热点「{}」({ip})：原车 {} 蓝牙由电话钥匙独占，如需无线请在手套箱分线器插免驱 USB 蓝牙棒（CSR8510），或插回手套箱 USB 数据线有线投屏。",
+                wireless_probe.wlan_ssid.as_deref().unwrap_or("Wi-Fi"),
+                wireless_probe.tesla_bt_type
+            )
+        }
     } else {
         "当前手套箱 USB 口未检测到 iPhone（仅检测到车机内置模块）。⚠️ 2022+ Model 3/Y 中控扶手箱与后排所有 Type-C 口均为【纯充电口、无数据线】；请将 iPhone 用数据线插入【副驾手套箱 USB-A 口】；若已插入无反应请换一根数据线或点击「重置手套箱 USB 供电」。".to_owned()
     };
@@ -1980,6 +2057,51 @@ async fn api_bt_enable(State(st): State<Arc<AppState>>, Json(req): Json<BtEnable
     }
 }
 
+#[derive(Deserialize)]
+struct BtNativeModeReq {
+    enable: bool,
+}
+
+async fn api_bt_native_mode(
+    State(st): State<Arc<AppState>>,
+    Json(req): Json<BtNativeModeReq>,
+) -> impl IntoResponse {
+    let enable = req.enable;
+    st.log(if enable {
+        "[原车蓝牙] 正在切换至特斯拉内置 BlueZ 零外设无线模式（内存无损挂载）..."
+    } else {
+        "[原车蓝牙] 正在卸载内存挂载并恢复特斯拉原厂蓝牙栈..."
+    });
+    match tokio::task::spawn_blocking(move || set_native_bluez_mode(enable)).await {
+        Ok(Ok(msg)) => {
+            {
+                let mut p = st.prefs.write();
+                p.native_bluez_mode = enable;
+                p.save(&st.prefs_path);
+            }
+            st.log(format!("[原车蓝牙] {msg}"));
+            st.restart_supervisors();
+            let probe = probe_tesla_wireless();
+            (
+                StatusCode::OK,
+                Json(serde_json::json!({"ok": true, "message": msg, "probe": probe})),
+            )
+        }
+        Ok(Err(e)) => {
+            st.log(format!("[原车蓝牙 错误] {e}"));
+            let probe = probe_tesla_wireless();
+            (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({"ok": false, "error": e, "probe": probe})),
+            )
+        }
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({"ok": false, "error": e.to_string()})),
+        ),
+    }
+}
+
 async fn api_bt_scan(State(st): State<Arc<AppState>>) -> impl IntoResponse {
     match st.bt.trigger_scan(12).await {
         Ok(()) => (StatusCode::OK, Json(serde_json::json!({"ok": true}))),
@@ -2082,6 +2204,8 @@ async fn handle_ws(socket: WebSocket, st: Arc<AppState>) {
         }
     });
 
+    // Chromium may disconnect before sending pointerup; release held touch points only on the same link.
+    let mut held: Option<(std::sync::Weak<dyn PhoneLink>, Vec<TouchPoint>)> = None;
     while let Some(Ok(msg)) = receiver.next().await {
         if let Message::Text(txt) = msg {
             if st.lan_relay.status().active {
@@ -2103,6 +2227,7 @@ async fn handle_ws(socket: WebSocket, st: Arc<AppState>) {
                                 .collect();
                             if !pts.is_empty() {
                                 lnk.control().touch(&pts);
+                                held = pts.iter().any(|p| p.down).then(|| (Arc::downgrade(&lnk), pts));
                             }
                         }
                     }
@@ -2144,6 +2269,24 @@ async fn handle_ws(socket: WebSocket, st: Arc<AppState>) {
         }
     }
 
+    if let Some((owner, mut pts)) = held {
+        if let Some(link) = owner.upgrade() {
+            let same = st
+                .active_link
+                .read()
+                .as_ref()
+                .is_some_and(|active| Arc::ptr_eq(&link, active));
+            if same {
+                pts.retain(|p| p.down);
+                for point in &mut pts {
+                    point.down = false;
+                }
+                if !pts.is_empty() {
+                    link.control().touch(&pts);
+                }
+            }
+        }
+    }
     send_task.abort();
 }
 
@@ -2264,23 +2407,56 @@ async fn async_main() {
             let _ = run_usb_power_bounded("boost", Duration::from_secs(2));
         }
     });
+    // Restore user's native BlueZ zero-dongle mode after reboot if persisted in prefs.json
+    if state.prefs.read().native_bluez_mode {
+        let probe_boot = probe_tesla_wireless();
+        if probe_boot.native_bluez_supported && !probe_boot.native_bluez_active {
+            state.log("[原车蓝牙] 检测到已开启「原车蓝牙零外设无线模式」，启动时自动恢复内置 BlueZ...");
+            match tokio::task::spawn_blocking(|| set_native_bluez_mode(true)).await {
+                Ok(Ok(msg)) => state.log(format!("[原车蓝牙] {msg}")),
+                Ok(Err(e)) => state.log(format!("[原车蓝牙] 自动恢复失败: {e}")),
+                Err(e) => state.log(format!("[原车蓝牙] 自动恢复异常: {e}")),
+            }
+        }
+    }
     state.restart_supervisors();
     write_heartbeat_and_statusbar(&state);
 
-    // Heartbeat, statusbar capsule & dynamic Wi-Fi hotspot IP watcher loop
+    // Heartbeat, statusbar capsule & dynamic Wi-Fi hotspot / native BlueZ watcher loop
     let st_hb = state.clone();
     tokio::spawn(async move {
+        let mut last_native_bt_retry: Option<Instant> = None;
         loop {
             tokio::time::sleep(Duration::from_secs(3)).await;
             write_heartbeat_and_statusbar(&st_hb);
-            let mode = st_hb.prefs.read().mode.clone();
+            let (mode, want_native_bt) = {
+                let p = st_hb.prefs.read();
+                (p.mode.clone(), p.native_bluez_mode)
+            };
             let cur_transport = st_hb.connected_transport.read().clone();
+            if is_native_bt_switching() {
+                continue;
+            }
             if (mode == "auto" || mode == "wireless")
                 && st_hb.mfi.status().ready
                 && !st_hb.selftest.is_running()
                 && cur_transport == "none"
             {
                 let probe_now = probe_tesla_wireless();
+                if want_native_bt && probe_now.native_bluez_supported && !probe_now.native_bluez_active {
+                    let due = last_native_bt_retry
+                        .map(|t| t.elapsed() >= Duration::from_secs(60))
+                        .unwrap_or(true);
+                    if due {
+                        last_native_bt_retry = Some(Instant::now());
+                        st_hb.log("[原车蓝牙] 检测到原车蓝牙退出 BlueZ 模式，正在自动恢复零外设无线通道...");
+                        if let Ok(Ok(msg)) = tokio::task::spawn_blocking(|| set_native_bluez_mode(true)).await {
+                            st_hb.log(format!("[原车蓝牙] {msg}"));
+                            st_hb.restart_wireless_only();
+                            continue;
+                        }
+                    }
+                }
                 if !probe_now.usb_bt_dongles.is_empty() && probe_now.hci_adapters.is_empty() && probe_now.vhci_available {
                     st_hb.log(format!(
                         "[无线蓝牙] 自动检测到免驱 USB 蓝牙接收器 ({})，正在通过 /dev/vhci 启动隔离 BlueZ...",
@@ -2291,6 +2467,14 @@ async fn async_main() {
                         st_hb.restart_wireless_only();
                         continue;
                     }
+                }
+                let need_start_bt_wireless = probe_now.bluez_dbus_ready
+                    && (probe_now.wlan_ssid.is_some() || !st_hb.prefs.read().wifi_ssid.trim().is_empty())
+                    && !st_hb.supervisors.lock().has_wireless_bt();
+                if need_start_bt_wireless {
+                    st_hb.log("[无线] 检测到 BlueZ 蓝牙与热点均已就绪，自动启动无线 CarPlay 引导...");
+                    st_hb.restart_wireless_only();
+                    continue;
                 }
                 let (_, cur_ip) = bt_tesla::detect_wlan_interface();
                 let changed = {
@@ -2324,6 +2508,7 @@ async fn async_main() {
         .route("/api/selftest/stop", post(api_selftest_stop))
         .route("/api/bt/status", get(api_bt_status))
         .route("/api/bt/enable", post(api_bt_enable))
+        .route("/api/bt/native-mode", post(api_bt_native_mode))
         .route("/api/bt/scan", post(api_bt_scan))
         .route("/api/bt/pair", post(api_bt_pair))
         .layer(axum::middleware::from_fn(cors_middleware))

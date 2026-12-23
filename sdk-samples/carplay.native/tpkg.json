@@ -3,7 +3,7 @@
   "app_id": "carplay.native",
   "name": "PlaidBox 原生 CarPlay",
   "launcher_title_ascii": "CarPlay",
-  "summary": "纯软件离线 MFi 零盒子 Apple CarPlay：支持手套箱 USB 数据线直连（免盒子/免热点）、原生 1920×1200 16:10 零黑边满屏 60fps、原车音响直出与左滚轮调音量、内核旁路免端口冲突 mDNS 与 /dev/vhci 免驱 USB 蓝牙棒无线 CarPlay。",
+  "summary": "纯软件离线 MFi 零盒子 Apple CarPlay：支持原车蓝牙零外设无线 CarPlay（内存无损切换内置 BlueZ + 手机热点自动读密）、手套箱 USB 数据线即插即用、原生 1920×1200 16:10 零黑边满屏 60fps、原车音响直出与左滚轮调音量。",
   "category": "tools",
   "type": "webapp",
   "surfaces": [
@@ -17,7 +17,7 @@
     "subtitle_off": "CarPlay 后台引擎已暂停（0 占用）",
     "default_enabled": true
   },
-  "version": "1.0.8",
+  "version": "1.0.11",
   "glyph": "CP",
   "color": "linear-gradient(135deg,#10b981,#059669)",
   "permission_level": "L4",
@@ -36,7 +36,7 @@
     "allowed_domains": [],
     "cgroup_memory_mb": 512
   },
-  "changelog": "v1.0.8 强化无线 CarPlay 协议栈与实车诊断体验：① 修复 Tesla INFOZ 路由表将 224.0.0.0/4 固定指向 eth0 导致的 mDNS 组播偏移：RawPacketMdns 为 wlan0 显式绑定 SO_BINDTODEVICE 与 ip_mreqn 网卡索引，并合并双栈 A+AAAA 广播消除 0x8001 缓存互相刷新；② 自动从车机 ConnMan (/var/lib/connman/wifi_*/settings) 静默读取当前已连手机热点的 WPA2/WPA3 凭据用于蓝牙 iAP2 (0x5703/0x4301) 无线握手，免手动重复填密码且绝不明文落盘/输出日志；③ 修复前端蓝标字段名 isolated_bluez_ready -> bluez_dbus_ready，并在纯无线/热点未插 USB 蓝牙棒时给出明确的状态栏与诊断提示。",
+  "changelog": "v1.0.11 彻底根治 Linux 5.4 QCA6595 蓝牙芯片切栈与休眠断电死锁：① 在切栈或回滚断电前，保持 BMP-BT-REG-ON 供电状态，先停 bluetoothd、下发 HCIDEVDOWN 并等待 btattach 彻底卸载 hci0 后再断电重上电，杜绝 qca_setup/hci_unregister_dev 内核 D 状态卡死；② 同步内存无损保护 /usr/bin/bt-power-mcu，防止车辆 S3 休眠时先断电后停 btattach；③ 切换开启时等待 2.2 秒让 qca_setup 完整刷入 gnbtfw20.tlv + gnnv20.bin 固件后再启动 BlueZ/QtCarBluetooth；④ 继承 v1.0.10 对 /var/run/dbus/system_bus_socket、/sbin/sv、switching 锁及前端 40 秒超时的修复。",
   "compatibility": {
     "platforms": [
       "infoz"
