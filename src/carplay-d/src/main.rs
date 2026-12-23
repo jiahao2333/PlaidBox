@@ -52,7 +52,8 @@ use cars_session::wireless::parts::{DesktopParts, LastIphone};
 use cars_session::{SessionConfig, WifiConfig};
 use cars_usb::direct::DirectPairRecords;
 use cars_usb::{
-    PairRecordSource, UsbConfigurationDesc, UsbDeviceHandle, UsbDeviceInfo, UsbError, UsbHost, UsbInterfaceHandle,
+    LockdownPairRecord, PairRecordSource, UsbConfigurationDesc, UsbDeviceHandle, UsbDeviceInfo, UsbError, UsbHost,
+    UsbInterfaceHandle,
 };
 use futures_util::{SinkExt, StreamExt};
 use parking_lot::{Mutex, RwLock};
@@ -560,6 +561,8 @@ struct StatusResponse {
     usb_bus_devices: Vec<UsbBusDevice>,
     usb_power_disabled: bool,
     usb_diagnosis_zh: String,
+    lockdown_paired: bool,
+    lockdown_records: usize,
     logs: Vec<String>,
 }
 
@@ -619,7 +622,8 @@ struct AppState {
     supervisors: Mutex<RunningSupervisors>,
     identity: AirPlayIdentity,
     pairings: Arc<PairingStore>,
-    host_ids: HostIds,
+    host_ids_path: PathBuf,
+    host_ids: RwLock<HostIds>,
     last_iphone: LastIphone,
     last_wlan_ip: Mutex<Option<String>>,
     night_mode: AtomicBool,
@@ -753,7 +757,7 @@ impl AppState {
                     let lockdown_dir = self.data_dir.join("lockdown");
                     let _ = fs::create_dir_all(&lockdown_dir);
                     let pair_records: Arc<cars_usb::PairRecordsFor> = Arc::new(move |udid: Option<&str>| {
-                        Ok(Arc::new(DirectPairRecords::new(&lockdown_dir, udid)?) as Arc<dyn PairRecordSource>)
+                        Ok(Arc::new(ResilientPairRecords::new(&lockdown_dir, udid)?) as Arc<dyn PairRecordSource>)
                     });
                     let parts = Arc::new(DirectUsbParts::new(usb_host, pair_records, Some(mfi_auth.clone())));
                     let listener = Arc::new(DaemonAirPlayListener {
@@ -768,7 +772,7 @@ impl AppState {
                         Arc::new(NoPhoneDataTap),
                         1_000,
                         parts,
-                        self.host_ids.clone(),
+                        self.host_ids.read().clone(),
                         Arc::new(move |_| sink_kf.request_keyframe()),
                     );
                     let st_weak = Arc::downgrade(self);
@@ -1157,7 +1161,94 @@ fn read_sys_attr(dir: &Path, name: &str) -> String {
         .unwrap_or_default()
 }
 
-fn inspect_usb_bus() -> (Vec<UsbBusDevice>, bool, String) {
+struct ResilientPairRecords {
+    dir: PathBuf,
+    udid: Option<String>,
+    primary: DirectPairRecords,
+}
+
+impl ResilientPairRecords {
+    fn new(dir: &Path, udid: Option<&str>) -> Result<Self, UsbError> {
+        let clean_udid = udid.map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned);
+        let primary = DirectPairRecords::new(dir, clean_udid.as_deref())?;
+        Ok(Self {
+            dir: dir.to_path_buf(),
+            udid: clean_udid,
+            primary,
+        })
+    }
+}
+
+impl PairRecordSource for ResilientPairRecords {
+    fn load(&self) -> Result<Option<LockdownPairRecord>, UsbError> {
+        if let Some(rec) = self.primary.load()? {
+            return Ok(Some(rec));
+        }
+        if self.udid.is_some() {
+            if let Ok(fallback) = DirectPairRecords::new(&self.dir, None)
+                && let Ok(Some(rec)) = fallback.load()
+            {
+                let _ = self.primary.save(&rec);
+                return Ok(Some(rec));
+            }
+        } else if let Ok(rd) = fs::read_dir(&self.dir) {
+            let mut candidates: Vec<PathBuf> = rd
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("pairrecord"))
+                .collect();
+            if candidates.len() == 1 {
+                if let Some(path) = candidates.pop()
+                    && let Ok(bytes) = fs::read(path)
+                    && let Ok(rec) = LockdownPairRecord::restore_stored(&bytes)
+                {
+                    return Ok(Some(rec));
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    fn save(&self, record: &LockdownPairRecord) -> Result<(), UsbError> {
+        self.primary.save(record)?;
+        if self.udid.is_some() {
+            let _ = fs::remove_file(self.dir.join("iphone.pairrecord"));
+        }
+        Ok(())
+    }
+
+    fn clear(&self) -> Result<(), UsbError> {
+        self.primary.clear()?;
+        if self.udid.is_some() {
+            let _ = fs::remove_file(self.dir.join("iphone.pairrecord"));
+        }
+        Ok(())
+    }
+
+    fn can_pair(&self) -> bool {
+        true
+    }
+}
+
+fn count_lockdown_pair_records(data_dir: &Path) -> usize {
+    let dir = data_dir.join("lockdown");
+    let Ok(rd) = fs::read_dir(dir) else {
+        return 0;
+    };
+    rd.flatten()
+        .filter(|e| {
+            let p = e.path();
+            p.is_file() && p.extension().and_then(|s| s.to_str()) == Some("pairrecord")
+        })
+        .count()
+}
+
+fn inspect_usb_bus(
+    phase: &str,
+    phase_zh: &str,
+    mfi_ready: bool,
+    lockdown_paired: bool,
+) -> (Vec<UsbBusDevice>, bool, String) {
     let mut devs = Vec::new();
     if let Ok(rd) = fs::read_dir("/sys/bus/usb/devices") {
         for entry in rd.flatten() {
@@ -1242,10 +1333,37 @@ fn inspect_usb_bus() -> (Vec<UsbBusDevice>, bool, String) {
         .collect();
 
     let diag = if let Some(ip) = apple {
-        format!(
-            "已检测到 iPhone ({}, {}, {})：正在执行有线 Lockdown/iAP2 握手（请确保手机已解锁并点「信任此电脑」）。",
-            ip.vid_pid, ip.product, ip.speed
-        )
+        if !mfi_ready {
+            format!(
+                "已检测到 iPhone ({}, {}, {})，但尚未导入离线 MFi 证书：请先在左侧导入 identity.pk8 与 certificate.p7b。",
+                ip.vid_pid, ip.product, ip.speed
+            )
+        } else if phase == "STREAMING" {
+            format!(
+                "已连接 iPhone ({}, {}, {})：有线 USB CarPlay 全屏投屏运行中。",
+                ip.vid_pid, ip.product, ip.speed
+            )
+        } else if lockdown_paired {
+            format!(
+                "已检测到 iPhone ({}, {}, {}) · 手机信任证书已配对就绪：当前状态 — {phase_zh}（若手机已点信任仍长期无画面，可点右侧「重置手机信任」重新配对）。",
+                ip.vid_pid, ip.product, ip.speed
+            )
+        } else if phase == "LOCKDOWN_TRUST" {
+            format!(
+                "已检测到 iPhone ({}, {}, {})：请在手机解锁状态下点击弹窗「信任此电脑」，并输入手机锁屏密码完成首次确认（输入密码期间请勿拔线）。",
+                ip.vid_pid, ip.product, ip.speed
+            )
+        } else if phase == "IPHONE_LOCKED" {
+            format!(
+                "已检测到 iPhone ({}, {}, {})：手机处于锁屏或「USB 配件受限」状态，请解锁 iPhone 屏幕后自动继续握手。",
+                ip.vid_pid, ip.product, ip.speed
+            )
+        } else {
+            format!(
+                "已检测到 iPhone ({}, {}, {})：{phase_zh}",
+                ip.vid_pid, ip.product, ip.speed
+            )
+        }
     } else if usb_power_disabled {
         "检测到车机 /var/etc/usb_power_disabled 标志生效（手套箱 USB 供电被关闭）！请点击右侧「重置手套箱 USB 供电」恢复。".to_owned()
     } else if !ext_non_apple.is_empty() {
@@ -1353,7 +1471,7 @@ fn translate_link_status(prefix: &str, status: &LinkStatus) -> (&'static str, St
                 "请在 iPhone 弹窗点击「使用 CarPlay 车载」...".to_owned()
             },
         ),
-        LinkStatus::Pairing => ("LOCKDOWN_TRUST", "请解锁 iPhone 并点击弹窗中的「信任此电脑」".to_owned()),
+        LinkStatus::Pairing => ("LOCKDOWN_TRUST", "请解锁 iPhone，点击弹窗「信任」并输入手机锁屏密码完成确认...".to_owned()),
         LinkStatus::ConnectingControl => ("IAP2_MFI_AUTH", "正在执行 iAP2 与离线 MFi 加密签名握手...".to_owned()),
         LinkStatus::Locked { .. } => ("IPHONE_LOCKED", "iPhone 已锁屏，请解锁手机以启动 CarPlay".to_owned()),
         LinkStatus::Failed { message, .. } => ("WAITING", format!("{prefix}等待中: {message}")),
@@ -1410,6 +1528,22 @@ fn load_or_create_airplay_identity(path: &Path) -> AirPlayIdentity {
     id
 }
 
+fn regenerate_host_ids(path: &Path) -> HostIds {
+    let ids = HostIds {
+        host_id: uuid::Uuid::new_v4().to_string().to_uppercase(),
+        system_buid: uuid::Uuid::new_v4().to_string().to_uppercase(),
+    };
+    let obj = serde_json::json!({
+        "host_id": ids.host_id,
+        "system_buid": ids.system_buid,
+    });
+    if let Some(p) = path.parent() {
+        let _ = fs::create_dir_all(p);
+    }
+    let _ = fs::write(path, serde_json::to_string_pretty(&obj).unwrap_or_default());
+    ids
+}
+
 fn load_or_create_host_ids(path: &Path) -> HostIds {
     if let Ok(raw) = fs::read_to_string(path) {
         if let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw) {
@@ -1424,19 +1558,7 @@ fn load_or_create_host_ids(path: &Path) -> HostIds {
             }
         }
     }
-    let ids = HostIds {
-        host_id: uuid::Uuid::new_v4().to_string().to_uppercase(),
-        system_buid: uuid::Uuid::new_v4().to_string().to_uppercase(),
-    };
-    let obj = serde_json::json!({
-        "host_id": ids.host_id,
-        "system_buid": ids.system_buid,
-    });
-    if let Some(p) = path.parent() {
-        let _ = fs::create_dir_all(p);
-    }
-    let _ = fs::write(path, serde_json::to_string_pretty(&obj).unwrap_or_default());
-    ids
+    regenerate_host_ids(path)
 }
 
 fn write_heartbeat_and_statusbar(st: &AppState) {
@@ -1507,7 +1629,11 @@ fn write_heartbeat_and_statusbar(st: &AppState) {
 
 async fn api_status(State(st): State<Arc<AppState>>) -> Json<StatusResponse> {
     let (phase, phase_zh) = st.phase.read().clone();
-    let (usb_bus_devices, usb_power_disabled, usb_diagnosis_zh) = inspect_usb_bus();
+    let mfi_st = st.mfi.status();
+    let lockdown_records = count_lockdown_pair_records(&st.data_dir);
+    let lockdown_paired = lockdown_records > 0;
+    let (usb_bus_devices, usb_power_disabled, usb_diagnosis_zh) =
+        inspect_usb_bus(&phase, &phase_zh, mfi_st.ready, lockdown_paired);
     Json(StatusResponse {
         ok: true,
         version: VERSION.to_owned(),
@@ -1516,7 +1642,7 @@ async fn api_status(State(st): State<Arc<AppState>>) -> Json<StatusResponse> {
         connected_transport: st.connected_transport.read().clone(),
         selftest_running: st.selftest.is_running(),
         airplay_paired: !st.pairings.is_empty(),
-        mfi: st.mfi.status(),
+        mfi: mfi_st,
         qr_portal: st.mfi.qr_portal_status(),
         video: st.sink.stats(),
         prefs: st.prefs.read().clone(),
@@ -1527,6 +1653,8 @@ async fn api_status(State(st): State<Arc<AppState>>) -> Json<StatusResponse> {
         usb_bus_devices,
         usb_power_disabled,
         usb_diagnosis_zh,
+        lockdown_paired,
+        lockdown_records,
         logs: st.logs.lock().iter().cloned().collect(),
     })
 }
@@ -1564,7 +1692,10 @@ async fn api_usb_recover(State(st): State<Arc<AppState>>) -> Json<serde_json::Va
 
     st.log(format!("[有线 USB] 已执行手套箱 USB 供电恢复与总线重枚举 ({notes})"));
     st.restart_supervisors();
-    let (usb_bus_devices, usb_power_disabled, usb_diagnosis_zh) = inspect_usb_bus();
+    let (phase, phase_zh) = st.phase.read().clone();
+    let lockdown_paired = count_lockdown_pair_records(&st.data_dir) > 0;
+    let (usb_bus_devices, usb_power_disabled, usb_diagnosis_zh) =
+        inspect_usb_bus(&phase, &phase_zh, st.mfi.status().ready, lockdown_paired);
     Json(serde_json::json!({
         "ok": true,
         "message": format!("已执行手套箱 USB 恢复：{notes}"),
@@ -1704,6 +1835,24 @@ struct ActionReq {
 async fn api_control(State(st): State<Arc<AppState>>, Json(req): Json<ActionReq>) -> Json<serde_json::Value> {
     match req.action.as_str() {
         "restart" => {
+            st.restart_supervisors();
+        }
+        "reset_trust" => {
+            let ldir = st.data_dir.join("lockdown");
+            let mut cleared = 0usize;
+            if let Ok(rd) = fs::read_dir(&ldir) {
+                for entry in rd.flatten() {
+                    let p = entry.path();
+                    if p.extension().and_then(|s| s.to_str()) == Some("pairrecord") && fs::remove_file(&p).is_ok() {
+                        cleared += 1;
+                    }
+                }
+            }
+            let fresh_ids = regenerate_host_ids(&st.host_ids_path);
+            *st.host_ids.write() = fresh_ids;
+            st.log(format!(
+                "[有线 USB] 已清除 {cleared} 条旧 Lockdown 配对记录并生成全新车机 HostID，请解锁 iPhone 重新点击「信任」并输入手机密码"
+            ));
             st.restart_supervisors();
         }
         "keyframe" => {
@@ -2022,7 +2171,8 @@ async fn async_main() {
     }
 
     let identity = load_or_create_airplay_identity(&data_dir.join("airplay_identity.json"));
-    let host_ids = load_or_create_host_ids(&data_dir.join("lockdown_host_ids.json"));
+    let host_ids_path = data_dir.join("lockdown_host_ids.json");
+    let host_ids = RwLock::new(load_or_create_host_ids(&host_ids_path));
     let pairings = load_or_create_pairing_store(data_dir.join("airplay_pairings.json"));
     let netns_status = Arc::new(RwLock::new(NetnsStatus::default()));
     let bt = TeslaBluezBluetooth::new(tokio::runtime::Handle::current());
@@ -2044,6 +2194,7 @@ async fn async_main() {
         supervisors: Mutex::new(RunningSupervisors::empty()),
         identity,
         pairings,
+        host_ids_path,
         host_ids,
         last_iphone: Arc::new(Mutex::new(None)),
         last_wlan_ip: Mutex::new(None),

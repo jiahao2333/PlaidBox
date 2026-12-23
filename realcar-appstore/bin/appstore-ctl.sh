@@ -109,7 +109,7 @@ jq() {
 }
 
 STORE_DIR="${APPSTORE_DIR:-/opt/games/usr/appstore}"
-CUR_VER="$(cat "$STORE_DIR/current_version" 2>/dev/null | tr -d ' \r\n' || echo "2.9.2")"
+CUR_VER="$(cat "$STORE_DIR/current_version" 2>/dev/null | tr -d ' \r\n' || echo "2.9.4")"
 REL_DIR="$STORE_DIR/releases/$CUR_VER"
 RUN_DIR="/run/appstore"
 STATE_LOCK="$RUN_DIR/state.lock"
@@ -1066,8 +1066,13 @@ adapt_webapp_for_firmware() {
 
     if [ -f "$dst/webapp.json" ]; then
         local wtmp="${dst}/webapp.json.tmp.$$"
-        if jq --arg id "$bn" --arg port "$lport" '
-            if (.[$id] | type) == "object" then
+        local has_icon="false"
+        [ -f "$dst/icon.png" ] && has_icon="true"
+        if jq --arg id "$bn" --arg port "$lport" --argjson has_icon "$has_icon" '
+            (if (.[$id] | type) == "object" then .
+             elif (type == "object" and (.url != null or .title != null)) then { ($id): . }
+             else . end)
+            | if (.[$id] | type) == "object" then
                 .[$id] |= (
                     (if (.url | type) == "string" then
                         .url |= (
@@ -1081,10 +1086,15 @@ adapt_webapp_for_firmware() {
                             | split("http://localhost:29941") | join("http://127.0.0.1:" + $port)
                         )
                     else . end)
+                    | (if .showInLauncher == null then .showInLauncher = true else . end)
+                    | (if (.appIconIsVisibleExpression // "") == "" then .appIconIsVisibleExpression = "{true}" else . end)
+                    | (if ($has_icon and ((.iconImage // "") == "")) then .iconImage = "./icon.png" else . end)
                     | .platforms = (((.platforms // ["ice", "infoz"]) + ["ice", "infoz", "krk2e"]) | unique)
                     | .allowedUrls = (((.allowedUrls // []) + [
                         ("^http[s]*://localhost:" + $port + "/.*"),
                         ("^http[s]*://127\\.0\\.0\\.1:" + $port + "/.*"),
+                        "^http[s]*://localhost(:[0-9]+)?/.*",
+                        "^http[s]*://127\\.0\\.0\\.1(:[0-9]+)?/.*",
                         "^http[s]*://localhost:49508/.*",
                         "^http[s]*://127\\.0\\.0\\.1:49508/.*",
                         "^http[s]*://localhost:29941/.*",
@@ -2837,7 +2847,7 @@ cmd_catalog_json() {
     ensure_dirs fast
     # Fast mtime+size RAM cache: avoids recomputing SemVer/compat when sources & installed are unchanged
     local ckey
-    ckey="${CUR_VER}|$(stat -c '%n=%Y:%s' "$INSTALLED_FILE" "$MOCK_PROFILE_FILE" "$DETECTED_PROFILE_FILE" "$CACHE_DIR"/repos/*/index.json 2>/dev/null | tr '\n' ';')|$(jq -c '[.sources[] | {id,enabled,priority,trust_level,pinned_pubkey_sha256,name}]' "$SOURCES_FILE" 2>/dev/null || true)"
+    ckey="${CUR_VER}|$(stat -c '%n=%Y:%s' "$INSTALLED_FILE" "$MOCK_PROFILE_FILE" "$DETECTED_PROFILE_FILE" "$CACHE_DIR"/repos/*/index.json "$WEBAPPS_DIR"/*/tpkg.json "$SERVICES_DIR"/*/tpkg.json 2>/dev/null | tr '\n' ';')|$(jq -c '[.sources[] | {id,enabled,priority,trust_level,pinned_pubkey_sha256,name}]' "$SOURCES_FILE" 2>/dev/null || true)"
     if [ -s "$RUN_DIR/catalog.cache.json" ] && [ -f "$RUN_DIR/catalog.cache.key" ]; then
         if [ "$(cat "$RUN_DIR/catalog.cache.key" 2>/dev/null || true)" = "$ckey" ]; then
             cat "$RUN_DIR/catalog.cache.json"
@@ -2983,6 +2993,164 @@ cmd_catalog_json() {
             ' "$idxf")"
         all_pkgs="$(jq -n --argjson a "$all_pkgs" --argjson b "$enriched" '$a + $b')"
     done < <(jq -c '.sources | sort_by(-.priority)[] | select(.enabled == true)' "$SOURCES_FILE")
+
+    # Synthesize catalog entries for locally sideloaded (LAN Drop / archive) or orphaned-source installed apps
+    local local_icons_updated=0
+    local aid
+    while IFS= read -r aid; do
+        [ -n "$aid" ] || continue
+        case "$aid" in appstore.core|appstore.hub) continue ;; esac
+        if echo "$all_pkgs" | jq -e --arg id "$aid" 'any(.[]; .app_id == $id and .installed == true)' >/dev/null 2>&1; then
+            continue
+        fi
+        local pdir="" meta_json='{}' dir_bytes=0
+        if [ -d "$WEBAPPS_DIR/$aid" ]; then pdir="$WEBAPPS_DIR/$aid"
+        elif [ -d "$SERVICES_DIR/$aid" ]; then pdir="$SERVICES_DIR/$aid"; fi
+        if [ -n "$pdir" ]; then
+            if [ -f "$pdir/tpkg.json" ] && jq -e 'type == "object"' "$pdir/tpkg.json" >/dev/null 2>&1; then
+                meta_json="$(cat "$pdir/tpkg.json")"
+            fi
+            local dkb
+            dkb="$(du -sk "$pdir" 2>/dev/null | awk '{print $1}' || echo 0)"
+            case "$dkb" in ''|*[!0-9]*) dkb=0 ;; esac
+            dir_bytes=$((dkb * 1024))
+
+            local src_ico=""
+            if is_valid_icon_file "$pdir/store_icon.png"; then src_ico="$pdir/store_icon.png"
+            elif is_valid_icon_file "$pdir/icon.png"; then src_ico="$pdir/icon.png"; fi
+            if [ -n "$src_ico" ]; then
+                mkdir -p "$CACHE_DIR/icons/local"
+                local dst_ico="$CACHE_DIR/icons/local/${aid}.png"
+                if [ ! -f "$dst_ico" ] || [ "$src_ico" -nt "$dst_ico" ]; then
+                    cp -f "$src_ico" "$dst_ico" 2>/dev/null || true
+                    chmod 644 "$dst_ico" 2>/dev/null || true
+                    local_icons_updated=1
+                fi
+            fi
+        fi
+
+        local local_entry
+        local_entry="$(jq -n \
+            --arg aid "$aid" \
+            --argjson meta "$meta_json" \
+            --argjson inst "$(cat "$INSTALLED_FILE")" \
+            --argjson vprof "$vprof" \
+            --argjson sz "$dir_bytes" \
+            '
+            def ver_parts:
+                (tostring | ltrimstr("v") | ltrimstr("V") | split("-") as $sp |
+                 ($sp[0] | split(".") | map(tonumber? // 0)) as $nums |
+                 { nums: $nums, pre: ($sp[1:] | join("-")) });
+            def ver_cmp($a; $b):
+                ($a | ver_parts) as $pa | ($b | ver_parts) as $pb |
+                ([($pa.nums|length), ($pb.nums|length)] | max) as $n |
+                (reduce range(0; $n) as $i (0; if . != 0 then . else (($pa.nums[$i] // 0) - ($pb.nums[$i] // 0)) end)) as $nc |
+                if $nc != 0 then $nc
+                elif ($pa.pre == "" and $pb.pre != "") then 1
+                elif ($pa.pre != "" and $pb.pre == "") then -1
+                elif $pa.pre == $pb.pre then 0
+                elif $pa.pre > $pb.pre then 1 else -1 end;
+            ($inst[$aid] // {}) as $in |
+            ($meta.compatibility // {}) as $c |
+            ($c.platforms // ["infoz","ice"]) as $plats |
+            ($c.fw_min // "") as $fw_min |
+            ($c.fw_max // "") as $fw_max |
+            ($c.min_chromium // 0) as $min_ch |
+            ($c.vehicles // ["3","y","s","x","ct"]) as $vehs |
+            ($c.orientations // ["landscape","portrait"]) as $oris |
+            (($plats | length == 0) or ($plats | index($vprof.platform) != null)) as $ok_plat |
+            (($fw_min == "") or (ver_cmp($vprof.firmware_version; $fw_min) >= 0)) as $ok_fwmin |
+            (($fw_max == "") or (ver_cmp($vprof.firmware_version; $fw_max) <= 0)) as $ok_fwmax |
+            (($min_ch <= 0) or (($vprof.chromium_major // 136) >= $min_ch)) as $ok_ch |
+            (($vehs | length == 0) or ($vehs | index($vprof.vehicle_model) != null)) as $ok_veh |
+            (($oris | length == 0) or ($oris | index($vprof.screen_orientation) != null)) as $ok_ori |
+            ([
+                {item:"处理器平台", ok:$ok_plat, detail:(if $ok_plat then ("支持 " + $vprof.platform) else ("仅支持 " + ($plats|join("/")) + "，当前为 " + $vprof.platform) end)},
+                {item:"固件版本范围", ok:($ok_fwmin and $ok_fwmax), detail:(if ($fw_min == "" and $fw_max == "") then "不限固件版本" elif ($ok_fwmin and $ok_fwmax) then ("当前 v" + $vprof.firmware_version + " 符合要求") else ("需注意固件范围要求") end)},
+                {item:"Chromium 内核", ok:$ok_ch, detail:(if $min_ch <= 0 then "无最低内核要求" elif $ok_ch then ("Chromium " + ($vprof.chromium_major|tostring) + " >= " + ($min_ch|tostring)) else ("需 Chromium >= " + ($min_ch|tostring)) end)},
+                {item:"车型与屏幕方向", ok:($ok_veh and $ok_ori), detail:(if ($ok_veh and $ok_ori) then ("Model " + ($vprof.vehicle_model|ascii_upcase) + " · " + $vprof.screen_orientation) else ("不适配当前车型或屏幕方向") end)}
+            ]) as $checks |
+            ([$checks[] | select(.ok | not) | .detail]) as $reasons |
+            {
+                status: (if ($reasons | length) == 0 then "compatible" else "warning" end),
+                badge: (if ($reasons | length) == 0 then "完美兼容本车" else "需注意兼容性" end),
+                reasons: $reasons,
+                checks: $checks
+            } as $cr |
+            ($in.pinned_source_id // "local-archive") as $sid |
+            ($in.pinned_pubkey_sha256 // "") as $fp |
+            (if $sid == "local-signed" then "开发者离线签名包"
+             elif $sid == "local-archive" then "本地扫码离线安装"
+             else ("本地已装 (" + $sid + ")") end) as $sname |
+            (if $sid == "official" then "official"
+             elif $fp != "" then "self-signed"
+             else "local" end) as $trust |
+            ($in.version // $meta.version // "1.0.0") as $ver |
+            ($in.surfaces // $meta.surfaces // ["dock"]) as $surfs |
+            ($meta.name // $in.name // $aid) as $nm |
+            ($meta.summary // "通过手机扫码投送或离线归档包安装的本地应用，可在抽屉中调整 L1~L4 权限、查看日志或一键卸载。") as $sum |
+            ($in.changelog // $meta.changelog // "本地离线包安装") as $cl |
+            {
+                id: $aid,
+                app_id: $aid,
+                name: $nm,
+                summary: $sum,
+                version: $ver,
+                type: ($in.type // $meta.type // "webapp"),
+                category: ($meta.category // "tools"),
+                color: ($meta.color // "linear-gradient(135deg,#0f766e,#0284c7)"),
+                glyph: ($meta.glyph // ($aid[0:2] | ascii_upcase)),
+                permission_level: ($meta.permission_level // $in.permission_level // "L1"),
+                permissions: ($meta.permissions // $in.permissions // []),
+                runtime: ($meta.runtime // {allow_in_drive: false}),
+                compatibility: $c,
+                compat_report: $cr,
+                size_bytes: $sz,
+                sha256: "",
+                changelog: $cl,
+                package_url: "",
+                source_id: $sid,
+                source_name: $sname,
+                trust_level: $trust,
+                pubkey_sha256: $fp,
+                local_icon: ("./repo-cache/local/" + $aid + ".png"),
+                is_local_only: true,
+                installed: true,
+                installed_elsewhere: false,
+                installed_version: $ver,
+                installed_changelog: $cl,
+                rollback_version: ($in.rollback_version // null),
+                granted_level: ($in.permission_level // "L1"),
+                granted_permissions: ($in.permissions // []),
+                update_available: false,
+                hijack_blocked: false,
+                surfaces: $surfs,
+                has_dock: (($surfs | index("dock")) != null),
+                latest_overall_version: $ver,
+                auto_pinned_for_compat: false,
+                version_count: 1,
+                min_store_version: "",
+                store_upgrade_required: false,
+                available_versions: [{
+                    version: $ver,
+                    package_url: "",
+                    sha256: "",
+                    size_bytes: $sz,
+                    changelog: $cl,
+                    surfaces: $surfs,
+                    min_store_version: "",
+                    store_upgrade_required: false,
+                    compatibility: $c,
+                    compat_report: $cr
+                }]
+            }
+            ')"
+        all_pkgs="$(jq -n --argjson a "$all_pkgs" --argjson e "$local_entry" '$a + [$e]')"
+    done < <(jq -r 'keys[]' "$INSTALLED_FILE" 2>/dev/null || true)
+
+    if [ "$local_icons_updated" -eq 1 ]; then
+        mirror_repo_icons
+    fi
 
     local out_cat
     out_cat="$(jq -n --argjson apps "$all_pkgs" --argjson installed "$(cat "$INSTALLED_FILE")" --argjson vp "$vprof" --argjson hero "$official_hero" \
@@ -3383,8 +3551,13 @@ cmd_app_remove() {
     fi
 
     local tmp="${INSTALLED_FILE}.tmp.$$"
+    local was_in_installed=0
+    if jq -e --arg id "$app_id" 'has($id)' "$INSTALLED_FILE" >/dev/null 2>&1; then
+        was_in_installed=1
+    fi
     jq --arg id "$app_id" 'del(.[$id])' "$INSTALLED_FILE" > "$tmp" && mv -f "$tmp" "$INSTALLED_FILE"
-    [ "$removed" -eq 1 ] || die_json 1 "应用未安装: $app_id"
+    rm -f "$CACHE_DIR/icons/local/${app_id}.png" "$RUN_DIR/merged-webapps/appstore.hub/http/repo-cache/local/${app_id}.png" 2>/dev/null || true
+    [ "$removed" -eq 1 ] || [ "$was_in_installed" -eq 1 ] || die_json 1 "应用未安装: $app_id"
     sync_single_webapp "$app_id" >/dev/null
     local rmsg="已卸载 ${app_id}，点击「刷新车机 UI」立即生效"
     if [ "$had_dock" != "true" ]; then

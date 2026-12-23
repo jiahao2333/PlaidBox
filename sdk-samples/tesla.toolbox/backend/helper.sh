@@ -1,5 +1,5 @@
 #!/bin/bash
-# PlaidBox Tesla Engineering Toolbox (tesla.toolbox) v1.1.1 — Real-Firmware L4 Backend Helper
+# PlaidBox Tesla Engineering Toolbox (tesla.toolbox) v1.1.2 — Real-Firmware L4 Backend Helper
 # Zero rootfs patch: all persistent state in /opt/games/var/WebApp.tesla.toolbox, all runtime in /run/appstore/toolbox-sshd
 set -euo pipefail
 
@@ -561,7 +561,27 @@ apply_ota_block_runtime() {
     fi
 }
 
-# Reconcile persisted engineering/scene modes on boot, S3 wake, or QtCar UI restart
+apply_passenger_play_mode() {
+    local enable="$1"
+    if [ "$enable" = "true" ]; then
+        write_dv FEATURE_disablePassengerPlay false || true
+        write_dv FEATURE_ignorePassengerPlaySeatSensor true || true
+        write_dv GUI_arcadePassengerPlayAllowed true || true
+        write_dv GUI_theaterIsLimitedToAudioOnly false || true
+        write_dv GUI_rearTheaterIsLimitedToAudioOnly false || true
+        write_dv GUI_browserIsLimitedToAudioOnly false || true
+    else
+        write_dv GUI_arcadePassengerPlayAllowed false || true
+        write_dv FEATURE_ignorePassengerPlaySeatSensor false || true
+        if [ "$(get_gear)" != "P" ]; then
+            write_dv GUI_theaterIsLimitedToAudioOnly true || true
+            write_dv GUI_rearTheaterIsLimitedToAudioOnly true || true
+            write_dv GUI_browserIsLimitedToAudioOnly true || true
+        fi
+    fi
+}
+
+# Reconcile persisted engineering/scene modes on boot, S3 wake, gear shift, or QtCar UI restart
 reconcile_persisted_modes() {
     local force_reconcile="${1:-false}"
     local persist_en
@@ -589,27 +609,43 @@ reconcile_persisted_modes() {
     fi
 
     [ -x /usr/local/bin/sdv ] || return 0
-    local qt_pid="" prev_qt_pid="" now last_rec=0
+    local qt_pid="" prev_qt_pid="" now last_rec=0 cur_g="" prev_g="" pass_want="false"
     qt_pid="$(pgrep -f '/usr/tesla/UI/bin/QtCar' 2>/dev/null | head -n1 || true)"
     [ -n "$qt_pid" ] || return 0
 
     now="$(date +%s)"
     [ -f "$RT_DIR/last_qtcar.pid" ] && prev_qt_pid="$(cat "$RT_DIR/last_qtcar.pid" 2>/dev/null || true)"
     [ -f "$RT_DIR/modes_reconciled_at" ] && last_rec="$(cat "$RT_DIR/modes_reconciled_at" 2>/dev/null || echo 0)"
+    [ -f "$RT_DIR/last_gear" ] && prev_g="$(cat "$RT_DIR/last_gear" 2>/dev/null || true)"
     case "$last_rec" in ''|*[!0-9]*) last_rec=0 ;; esac
 
-    if [ "$force_reconcile" != "true" ] && [ "$qt_pid" = "$prev_qt_pid" ] && [ $((now - last_rec)) -lt 60 ]; then
+    pass_want="$(cfg_get 'if .persisted_modes.GUI_arcadePassengerPlayAllowed == true then "true" else "false" end' 'false')"
+    cur_g="$(get_gear)"
+    local gear_changed=0
+    if [ -n "$prev_g" ] && [ "$cur_g" != "$prev_g" ]; then gear_changed=1; fi
+    printf '%s\n' "$cur_g" > "$RT_DIR/last_gear" 2>/dev/null || true
+
+    local min_interval=60
+    if [ "$pass_want" = "true" ] && [ "$cur_g" != "P" ]; then
+        min_interval=8
+    fi
+    if [ "$force_reconcile" != "true" ] && [ "$gear_changed" -eq 0 ] && [ "$qt_pid" = "$prev_qt_pid" ] && [ $((now - last_rec)) -lt "$min_interval" ]; then
         return 0
     fi
 
     local dv_snap=""
     if [ -x /usr/local/bin/ldvs ]; then
-        dv_snap="$(timeout 3 /usr/local/bin/ldvs CenterDisplay 2>/dev/null | grep -E '^(GUI_serviceMode|GUI_serviceModePlus|GUI_developerMode|GUI_debugToolsMenu|GUI_dasDebugOn|GUI_chromiumDebugLogsEnabled|GUI_showroomMode|GUI_arcadePassengerPlayAllowed|GUI_007Mode),' || true)"
+        dv_snap="$(timeout 3 /usr/local/bin/ldvs CenterDisplay 2>/dev/null | sed '1s/^[[:space:]]*true[[:space:]]\+//' | grep -E '^(GUI_serviceMode|GUI_serviceModePlus|GUI_developerMode|GUI_debugToolsMenu|GUI_dasDebugOn|GUI_chromiumDebugLogsEnabled|GUI_showroomMode|GUI_arcadePassengerPlayAllowed|GUI_007Mode|FEATURE_disablePassengerPlay|FEATURE_ignorePassengerPlaySeatSensor|GUI_theaterIsLimitedToAudioOnly|GUI_rearTheaterIsLimitedToAudioOnly|GUI_browserIsLimitedToAudioOnly),' || true)"
     fi
     cur_dv_is_true() {
         local val
         val="$(printf '%s\n' "$dv_snap" | awk -F, -v k="$1" '$1 == k {print $2; exit}')"
         [ "$val" = "true" ]
+    }
+    cur_dv_is_false() {
+        local val
+        val="$(printf '%s\n' "$dv_snap" | awk -F, -v k="$1" '$1 == k {print $2; exit}')"
+        [ "$val" = "false" ]
     }
 
     local svc_lv
@@ -623,12 +659,21 @@ reconcile_persisted_modes() {
     fi
 
     local fk want
-    for fk in GUI_developerMode GUI_debugToolsMenu GUI_dasDebugOn GUI_chromiumDebugLogsEnabled GUI_showroomMode GUI_arcadePassengerPlayAllowed GUI_007Mode; do
+    for fk in GUI_developerMode GUI_debugToolsMenu GUI_dasDebugOn GUI_chromiumDebugLogsEnabled GUI_showroomMode GUI_007Mode; do
         want="$(cfg_get "if .persisted_modes.${fk} == true then \"true\" else \"false\" end" 'false')"
         if [ "$want" = "true" ] && ! cur_dv_is_true "$fk"; then
             write_dv "$fk" true || true
         fi
     done
+
+    if [ "$pass_want" = "true" ]; then
+        if ! cur_dv_is_false FEATURE_disablePassengerPlay; then write_dv FEATURE_disablePassengerPlay false || true; fi
+        if ! cur_dv_is_true FEATURE_ignorePassengerPlaySeatSensor; then write_dv FEATURE_ignorePassengerPlaySeatSensor true || true; fi
+        if ! cur_dv_is_true GUI_arcadePassengerPlayAllowed; then write_dv GUI_arcadePassengerPlayAllowed true || true; fi
+        if ! cur_dv_is_false GUI_theaterIsLimitedToAudioOnly; then write_dv GUI_theaterIsLimitedToAudioOnly false || true; fi
+        if ! cur_dv_is_false GUI_rearTheaterIsLimitedToAudioOnly; then write_dv GUI_rearTheaterIsLimitedToAudioOnly false || true; fi
+        if ! cur_dv_is_false GUI_browserIsLimitedToAudioOnly; then write_dv GUI_browserIsLimitedToAudioOnly false || true; fi
+    fi
 
     printf '%s\n' "$qt_pid" > "$RT_DIR/last_qtcar.pid" 2>/dev/null || true
     printf '%s\n' "$now" > "$RT_DIR/modes_reconciled_at" 2>/dev/null || true
@@ -1034,16 +1079,16 @@ emit_full_status() {
     show_tb="$(cfg_get 'if .show_topbar == false then "false" else "true" end' 'true')"
     show_sw="$(cfg_get 'if .show_switch == false then "false" else "true" end' 'true')"
 
-    # Batch-read all CenterDisplay GUI_* mode flags in ONE single ldvs call (~80ms vs 6s!)
+    # Batch-read all CenterDisplay GUI_* / FEATURE_* mode flags in ONE single ldvs call (~80ms vs 6s!)
     local dv_snap
-    dv_snap="$(timeout 3 /usr/local/bin/ldvs CenterDisplay 2>/dev/null | grep -E '^(GUI_serviceMode|GUI_serviceModePlus|GUI_developerMode|GUI_debugToolsMenu|GUI_dasDebugOn|GUI_chromiumDebugLogsEnabled|GUI_factoryMode|GUI_factoryModeLimitOverride|GUI_showroomMode|GUI_screenCleaningMode|GUI_arcadePassengerPlayAllowed|GUI_007Mode),' || true)"
+    dv_snap="$(timeout 3 /usr/local/bin/ldvs CenterDisplay 2>/dev/null | sed '1s/^[[:space:]]*true[[:space:]]\+//' | grep -E '^(GUI_serviceMode|GUI_serviceModePlus|GUI_developerMode|GUI_debugToolsMenu|GUI_dasDebugOn|GUI_chromiumDebugLogsEnabled|GUI_factoryMode|GUI_factoryModeLimitOverride|GUI_showroomMode|GUI_screenCleaningMode|GUI_arcadePassengerPlayAllowed|GUI_007Mode|FEATURE_disablePassengerPlay),' || true)"
     snap_bool() {
         local val
         val="$(printf '%s\n' "$dv_snap" | awk -F, -v k="$1" '$1 == k {print $2; exit}')"
         if [ "$val" = "true" ]; then echo "true"; else echo "false"; fi
     }
 
-    local m_svc m_svcp m_dev m_dbg m_das m_chr m_fac m_fac_ov m_show m_clean m_pass m_007
+    local m_svc m_svcp m_dev m_dbg m_das m_chr m_fac m_fac_ov m_show m_clean m_pass m_pass_dis m_007
     m_svc="$(snap_bool GUI_serviceMode)"
     m_svcp="$(snap_bool GUI_serviceModePlus)"
     m_dev="$(snap_bool GUI_developerMode)"
@@ -1055,6 +1100,8 @@ emit_full_status() {
     m_show="$(snap_bool GUI_showroomMode)"
     m_clean="$(snap_bool GUI_screenCleaningMode)"
     m_pass="$(snap_bool GUI_arcadePassengerPlayAllowed)"
+    m_pass_dis="$(snap_bool FEATURE_disablePassengerPlay)"
+    if [ "$m_pass_dis" = "true" ]; then m_pass="false"; fi
     m_007="$(snap_bool GUI_007Mode)"
 
     local svc_ui_up=0
@@ -1100,7 +1147,7 @@ emit_full_status() {
       --argjson ota "$ota_j" --argjson hw "$hw_j" --argjson keys "$keys_j" \
       '{
         ok: true,
-        version: "1.1.1",
+        version: "1.1.2",
         message: $msg,
         gear: $gear,
         persist_modes: $persist_m,
@@ -1143,6 +1190,9 @@ emit_full_status() {
 
 is_safe_editable_gui_dv() {
     local k="$1"
+    case "$k" in
+        FEATURE_disablePassengerPlay|FEATURE_ignorePassengerPlaySeatSensor) return 0 ;;
+    esac
     if ! [[ "$k" =~ ^GUI_[A-Za-z0-9_]+$ ]]; then return 1; fi
     case "$k" in
         *PIN*|*Password*|*factoryReset*|*FactoryReset*|*Erase*|*FactoryWake*) return 1 ;;
@@ -1466,7 +1516,16 @@ case "$CMD" in
         bval="false"
         if [ "$fv" = "true" ] || [ "$fv" = "on" ] || [ "$fv" = "1" ]; then bval="true"; fi
         case "$fk" in
-            GUI_developerMode|GUI_debugToolsMenu|GUI_dasDebugOn|GUI_chromiumDebugLogsEnabled|GUI_showroomMode|GUI_arcadePassengerPlayAllowed|GUI_007Mode)
+            GUI_arcadePassengerPlayAllowed)
+                cfg_update ".persisted_modes.GUI_arcadePassengerPlayAllowed = \$v" --argjson v "$bval"
+                apply_passenger_play_mode "$bval"
+                if [ "$bval" = "true" ]; then
+                    emit_full_status "已开启副驾行车娱乐解锁（已解除国行 FEATURE 限制、免副驾座椅感应，并同步放行行车游戏/剧院/浏览器视频）"
+                else
+                    emit_full_status "已关闭副驾行车娱乐解锁（已同步更新持久化状态）"
+                fi
+                ;;
+            GUI_developerMode|GUI_debugToolsMenu|GUI_dasDebugOn|GUI_chromiumDebugLogsEnabled|GUI_showroomMode|GUI_007Mode)
                 cfg_update ".persisted_modes.${fk} = \$v" --argjson v "$bval"
                 write_dv "$fk" "$bval" || true
                 emit_full_status "已设置 ${fk} = ${bval}（重启持久化已保存）"
@@ -1504,6 +1563,7 @@ case "$CMD" in
         for k in GUI_factoryModeLimitOverride GUI_serviceModePlus GUI_serviceMode GUI_developerMode GUI_debugToolsMenu GUI_debugMenuMode GUI_dasDebugOn GUI_chromiumDebugLogsEnabled GUI_showroomMode GUI_screenCleaningMode GUI_arcadePassengerPlayAllowed GUI_007Mode; do
             write_dv "$k" false || true
         done
+        apply_passenger_play_mode false
         sv down service-ui >/dev/null 2>&1 || true
         cfg_update '
             .temp_pwd_enabled = false | .temp_pwd = "" | .temp_pwd_expires = 0

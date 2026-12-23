@@ -42,6 +42,7 @@ do_build() {
     fi
 
     cd "$WORK_DIR/cars"
+    git checkout -- Cargo.toml crates/cars-platform crates/cars-session crates/cars-usb 2>/dev/null || true
 
     # 1. Replace `cars-media` with a pure-Rust zero-C stub (all H.264/HEVC decoding runs in Tesla Chromium WebCodecs)
     cat > crates/cars-media/Cargo.toml <<'EOF'
@@ -108,6 +109,397 @@ new = """            disable_audio_output: !config.microphone && !config.buffere
             microphone_opus: config.microphone,"""
 if old in ctxt:
     cfg_p.write_text(ctxt.replace(old, new, 1))
+
+# 2b. Patch cars-usb Lockdown X.509 certificate validity (backdate notBefore by 24h for MCU/iPhone clock skew + positive serial 1)
+pr_p = Path("crates/cars-usb/src/lockdown/pair_record.rs")
+pr_txt = pr_p.read_text()
+old_cert_block = """    let tbs = sequence(&[
+        &explicit(0, &integer(&[2])),
+        &integer(&[]),
+        &sha256_with_rsa,
+        issuer,
+        &sequence(&[&certificate_time(now_millis)?, &certificate_time(not_after_millis)?]),"""
+new_cert_block = """    let not_before_millis = now_millis.saturating_sub(86_400_000);
+    let tbs = sequence(&[
+        &explicit(0, &integer(&[2])),
+        &integer(&[1]),
+        &sha256_with_rsa,
+        issuer,
+        &sequence(&[&certificate_time(not_before_millis)?, &certificate_time(not_after_millis)?]),"""
+assert old_cert_block in pr_txt, "pair_record.rs certificate() pattern not found"
+pr_p.write_text(pr_txt.replace(old_cert_block, new_cert_block, 1))
+
+# 2c. Patch cars-usb LockdownPairingClient: iOS 16+ passcode-after-trust timeout (15s), 2.5s poll,
+#     in-memory pending PairRecord reuse, StartSession already-paired probe, and transient PasswordProtected/TimedOut resilience
+pair_p = Path("crates/cars-usb/src/lockdown/pairing.rs")
+pair_txt = pair_p.read_text()
+old_consts = """const RETRY_INTERVAL_MILLIS: u64 = 1_000;
+const RETRY_CHECK_MILLIS: u64 = 100;
+const MAXIMUM_STEP_TIMEOUT_MILLIS: u64 = 5_000;"""
+new_consts = """const RETRY_INTERVAL_MILLIS: u64 = 2_500;
+const RETRY_CHECK_MILLIS: u64 = 100;
+const MAXIMUM_STEP_TIMEOUT_MILLIS: u64 = 15_000;
+
+struct PendingPairCache {
+    device_public_key: Vec<u8>,
+    host_id: String,
+    system_buid: String,
+    record: LockdownPairRecord,
+}
+
+fn pending_pair_cache() -> &'static parking_lot::Mutex<Option<PendingPairCache>> {
+    static CACHE: std::sync::OnceLock<parking_lot::Mutex<Option<PendingPairCache>>> = std::sync::OnceLock::new();
+    CACHE.get_or_init(|| parking_lot::Mutex::new(None))
+}
+
+fn clear_pending_pair_cache() {
+    *pending_pair_cache().lock() = None;
+}
+
+fn probe_already_paired(
+    connector: &Arc<dyn DeviceConnector>,
+    label: &str,
+    record: &LockdownPairRecord,
+    deadline: &Deadline,
+    is_cancelled: &dyn Fn() -> bool,
+) -> bool {
+    if is_cancelled() {
+        return false;
+    }
+    let Ok(rem) = deadline.remaining_millis() else { return false };
+    let step_ms = 4_000u64.min(rem);
+    let Ok(conn) = connector.connect(LOCKDOWN_PORT, step_ms) else { return false };
+    let ch = LockdownPlistChannel::new(conn);
+    let req = LockdownPlistDict::new()
+        .with("Label", LockdownPlistValue::text(label))
+        .with("Request", LockdownPlistValue::text("StartSession"))
+        .with("HostID", LockdownPlistValue::text(record.host_id()))
+        .with("SystemBUID", LockdownPlistValue::text(record.system_buid()));
+    let Ok(resp) = ch.request(&req, step_ms) else { return false };
+    let no_err = matches!(error_code_or_none(&resp), Ok(None));
+    let ssl_on = resp
+        .get("EnableSessionSSL")
+        .and_then(LockdownPlistValue::as_boolean)
+        .unwrap_or(false);
+    if no_err && ssl_on {
+        if let Some(sid) = resp.get("SessionID").and_then(LockdownPlistValue::as_text) {
+            let stop = LockdownPlistDict::new()
+                .with("Label", LockdownPlistValue::text(label))
+                .with("Request", LockdownPlistValue::text("StopSession"))
+                .with("SessionID", LockdownPlistValue::text(sid));
+            let _ = ch.request(&stop, 1_000);
+        }
+        return true;
+    }
+    false
+}"""
+assert old_consts in pair_txt, "pairing.rs consts pattern not found"
+pair_txt = pair_txt.replace(old_consts, new_consts, 1)
+
+old_loop = """        let deadline = Deadline::new(total_timeout_millis);
+        let mut pair_record: Option<LockdownPairRecord> = None;
+        let mut attempt = 0u32;
+        loop {
+            check_cancelled(is_cancelled)?;
+            attempt += 1;
+            let connection = self.connector.connect(LOCKDOWN_PORT, step_timeout_millis(&deadline)?)?;
+            let channel = LockdownPlistChannel::new(connection);
+            set_untrusted_host_buid(&channel, label, system_buid, &deadline, is_cancelled)?;
+            let record = match &pair_record {
+                Some(record) => record.clone(),
+                None => {
+                    let record = generate_pair_record(&channel, label, host_id, system_buid, &deadline, is_cancelled)?;
+                    tracing::info!(
+                        "lockdown pair prepared hostId=uuid systemBuid=uuid deviceKey={} deviceCert={} hostCert={} rootCert={}",
+                        record.device_public_key_pem().len(),
+                        record.device_certificate_pem().len(),
+                        record.host_certificate_pem().len(),
+                        record.root_certificate_pem().len()
+                    );
+                    pair_record = Some(record.clone());
+                    record
+                }
+            };
+            tracing::info!("lockdown pair attempt={attempt}");
+            let response = channel.request(&pair_request(label, &record)?, step_timeout_millis(&deadline)?)?;
+            check_cancelled(is_cancelled)?;
+            match error_code_or_none(&response)? {
+                None => {
+                    return Ok(PairedRecord {
+                        pair_record: record,
+                        escrow_bag: optional_data(response.get("EscrowBag"))?,
+                    });
+                }
+                Some(code) => match code.as_str() {
+                    "PairingDialogResponsePending" => {}
+                    "UserDeniedPairing" => return Err(LockdownPairingError::UserDeniedPairing.into()),
+                    "PasswordProtected" => return Err(LockdownPairingError::PasswordProtected.into()),
+                    _ => return Err(LockdownPairingError::RemoteError { code }.into()),
+                },
+            }
+            drop(channel);
+            tracing::info!("lockdown trust pending; reconnecting before retry");
+            wait_for_retry(&deadline, is_cancelled)?;
+        }"""
+new_loop = """        let deadline = Deadline::new(total_timeout_millis);
+        let mut pair_record: Option<LockdownPairRecord> = None;
+        let mut reused_cached = false;
+        let mut attempt = 0u32;
+        loop {
+            check_cancelled(is_cancelled)?;
+            attempt += 1;
+            if let Some(rec) = &pair_record
+                && (attempt >= 2 || reused_cached)
+                && probe_already_paired(&self.connector, label, rec, &deadline, is_cancelled)
+            {
+                tracing::info!("lockdown pair confirmed via StartSession probe on attempt={attempt}");
+                clear_pending_pair_cache();
+                return Ok(PairedRecord {
+                    pair_record: rec.clone(),
+                    escrow_bag: None,
+                });
+            }
+            let connection = self.connector.connect(LOCKDOWN_PORT, step_timeout_millis(&deadline)?)?;
+            let channel = LockdownPlistChannel::new(connection);
+            let _ = set_untrusted_host_buid(&channel, label, system_buid, &deadline, is_cancelled);
+            let record = match &pair_record {
+                Some(record) => record.clone(),
+                None => {
+                    let (record, from_cache) = generate_or_reuse_pair_record(
+                        &channel, label, host_id, system_buid, &deadline, is_cancelled
+                    )?;
+                    reused_cached = from_cache;
+                    tracing::info!(
+                        "lockdown pair prepared reused={} deviceKey={} deviceCert={} hostCert={} rootCert={}",
+                        from_cache,
+                        record.device_public_key_pem().len(),
+                        record.device_certificate_pem().len(),
+                        record.host_certificate_pem().len(),
+                        record.root_certificate_pem().len()
+                    );
+                    pair_record = Some(record.clone());
+                    if from_cache {
+                        drop(channel);
+                        if probe_already_paired(&self.connector, label, &record, &deadline, is_cancelled) {
+                            tracing::info!("lockdown cached pending pair record already accepted by iPhone");
+                            clear_pending_pair_cache();
+                            return Ok(PairedRecord {
+                                pair_record: record,
+                                escrow_bag: None,
+                            });
+                        }
+                        let conn2 = self.connector.connect(LOCKDOWN_PORT, step_timeout_millis(&deadline)?)?;
+                        let ch2 = LockdownPlistChannel::new(conn2);
+                        let _ = set_untrusted_host_buid(&ch2, label, system_buid, &deadline, is_cancelled);
+                        let pair_res = ch2.request(&pair_request(label, &record)?, step_timeout_millis(&deadline)?);
+                        check_cancelled(is_cancelled)?;
+                        match pair_res {
+                            Ok(response) => match error_code_or_none(&response)? {
+                                None => {
+                                    clear_pending_pair_cache();
+                                    return Ok(PairedRecord {
+                                        pair_record: record,
+                                        escrow_bag: optional_data(response.get("EscrowBag"))?,
+                                    });
+                                }
+                                Some(code) => match code.as_str() {
+                                    "PairingDialogResponsePending" | "PasswordProtected" => {}
+                                    "UserDeniedPairing" => {
+                                        clear_pending_pair_cache();
+                                        return Err(LockdownPairingError::UserDeniedPairing.into());
+                                    }
+                                    "InvalidPairRecord" | "InvalidHostID" => {
+                                        clear_pending_pair_cache();
+                                        pair_record = None;
+                                    }
+                                    _ => return Err(LockdownPairingError::RemoteError { code }.into()),
+                                },
+                            },
+                            Err(UsbError::TimedOut(_)) => {
+                                tracing::info!("lockdown pair step timed out during passcode entry; keeping pending record");
+                            }
+                            Err(e) => return Err(e),
+                        }
+                        drop(ch2);
+                        wait_for_retry(&deadline, is_cancelled)?;
+                        continue;
+                    }
+                    record
+                }
+            };
+            tracing::info!("lockdown pair attempt={attempt}");
+            let pair_res = channel.request(&pair_request(label, &record)?, step_timeout_millis(&deadline)?);
+            check_cancelled(is_cancelled)?;
+            match pair_res {
+                Ok(response) => match error_code_or_none(&response)? {
+                    None => {
+                        clear_pending_pair_cache();
+                        return Ok(PairedRecord {
+                            pair_record: record,
+                            escrow_bag: optional_data(response.get("EscrowBag"))?,
+                        });
+                    }
+                    Some(code) => match code.as_str() {
+                        "PairingDialogResponsePending" => {}
+                        "PasswordProtected" if attempt >= 2 => {
+                            tracing::info!("lockdown pair saw PasswordProtected while waiting for passcode; retrying");
+                        }
+                        "PasswordProtected" => return Err(LockdownPairingError::PasswordProtected.into()),
+                        "UserDeniedPairing" => {
+                            clear_pending_pair_cache();
+                            return Err(LockdownPairingError::UserDeniedPairing.into());
+                        }
+                        "InvalidPairRecord" | "InvalidHostID" => {
+                            clear_pending_pair_cache();
+                            pair_record = None;
+                        }
+                        _ => return Err(LockdownPairingError::RemoteError { code }.into()),
+                    },
+                },
+                Err(UsbError::TimedOut(_)) => {
+                    tracing::info!("lockdown pair attempt={attempt} timed out waiting for user passcode; keeping pending record");
+                }
+                Err(e) => return Err(e),
+            }
+            drop(channel);
+            tracing::info!("lockdown trust pending; reconnecting before retry");
+            wait_for_retry(&deadline, is_cancelled)?;
+        }"""
+assert old_loop in pair_txt, "pairing.rs pair() loop pattern not found"
+pair_txt = pair_txt.replace(old_loop, new_loop, 1)
+
+old_gen = """fn generate_pair_record(
+    channel: &LockdownPlistChannel,
+    label: &str,
+    host_id: &str,
+    system_buid: &str,
+    deadline: &Deadline,
+    is_cancelled: &dyn Fn() -> bool,
+) -> Result<LockdownPairRecord, UsbError> {
+    let device_public_key = match get_value(channel, label, "DevicePublicKey", deadline, is_cancelled)? {
+        LockdownPlistValue::Data(bytes) => bytes,
+        _ => return Err(invalid_response("DevicePublicKey was not data")),
+    };
+    let wifi_address = match get_value(channel, label, "WiFiAddress", deadline, is_cancelled)? {
+        LockdownPlistValue::Text(text) => text,
+        _ => return Err(invalid_response("WiFiAddress was not text")),
+    };
+    LockdownPairRecordGenerator::generate(&device_public_key, &wifi_address, host_id, system_buid)
+}"""
+new_gen = """fn generate_or_reuse_pair_record(
+    channel: &LockdownPlistChannel,
+    label: &str,
+    host_id: &str,
+    system_buid: &str,
+    deadline: &Deadline,
+    is_cancelled: &dyn Fn() -> bool,
+) -> Result<(LockdownPairRecord, bool), UsbError> {
+    let device_public_key = match get_value(channel, label, "DevicePublicKey", deadline, is_cancelled)? {
+        LockdownPlistValue::Data(bytes) => bytes,
+        _ => return Err(invalid_response("DevicePublicKey was not data")),
+    };
+    {
+        let cache = pending_pair_cache().lock();
+        if let Some(cached) = cache.as_ref()
+            && cached.device_public_key == device_public_key
+            && cached.host_id == host_id
+            && cached.system_buid == system_buid
+        {
+            return Ok((cached.record.clone(), true));
+        }
+    }
+    let wifi_address = match get_value(channel, label, "WiFiAddress", deadline, is_cancelled)? {
+        LockdownPlistValue::Text(text) => text,
+        _ => return Err(invalid_response("WiFiAddress was not text")),
+    };
+    let generated = LockdownPairRecordGenerator::generate(&device_public_key, &wifi_address, host_id, system_buid)?;
+    *pending_pair_cache().lock() = Some(PendingPairCache {
+        device_public_key,
+        host_id: host_id.to_owned(),
+        system_buid: system_buid.to_owned(),
+        record: generated.clone(),
+    });
+    Ok((generated, false))
+}"""
+assert old_gen in pair_txt, "pairing.rs generate_pair_record pattern not found"
+pair_p.write_text(pair_txt.replace(old_gen, new_gen, 1))
+
+# 2d. Patch cars-session WiredBootstrap::open_carkit for post-pair settle & transient StartSession/StartService retry
+boot_p = Path("crates/cars-session/src/wired/bootstrap.rs")
+boot_txt = boot_p.read_text()
+old_open = """        let carkit = LockdownCarKitClient::with_tls(connector.clone(), self.parts.tls());
+        match carkit.open(&record, LOCKDOWN_LABEL) {
+            Ok(stream) => Ok(stream),
+            Err(error) => {
+                let rejection = rejected_pair_record_error(&error);
+                let Some(rejection) = rejection.filter(|_| saved.is_some()) else {
+                    return Err(error.into());
+                };
+                if !records.can_pair() {
+                    return Err(SessionError::IllegalState(format!(
+                        "Lockdown rejected the system usbmuxd's pair record ({rejection}), and cars cannot pair \\
+                         through it: trust this computer on the iPhone again, then reconnect it"
+                    )));
+                }
+                self.log(&format!(
+                    "saved Lockdown pair record rejected by Lockdown error={rejection}; clearing and pairing again"
+                ));
+                records.clear()?;
+                record = self.pair_new_record(stack, connector, records)?;
+                Ok(carkit.open(&record, LOCKDOWN_LABEL)?)
+            }
+        }"""
+new_open = """        let carkit = LockdownCarKitClient::with_tls(connector.clone(), self.parts.tls());
+        let open_with_settle = |rec: &LockdownPairRecord, freshly_paired: bool| -> Result<Arc<dyn DuplexStream>, UsbError> {
+            if freshly_paired {
+                std::thread::sleep(Duration::from_millis(250));
+            }
+            let max_tries = if freshly_paired { 3 } else { 1 };
+            let mut last_err = None;
+            for try_idx in 0..max_tries {
+                match carkit.open(rec, LOCKDOWN_LABEL) {
+                    Ok(stream) => return Ok(stream),
+                    Err(e) => {
+                        let msg = e.to_string().to_ascii_lowercase();
+                        let transient = msg.contains("passwordprotected")
+                            || msg.contains("invalidservice")
+                            || msg.contains("timed out")
+                            || msg.contains("eof");
+                        last_err = Some(e);
+                        if try_idx + 1 < max_tries && transient && !stack.is_closed() {
+                            self.log(&format!("wired carkit post-pair transient open retry={}", try_idx + 1));
+                            std::thread::sleep(Duration::from_millis(500));
+                            continue;
+                        }
+                        break;
+                    }
+                }
+            }
+            Err(last_err.unwrap_or_else(|| UsbError::Protocol("carkit open failed".into())))
+        };
+        match open_with_settle(&record, saved.is_none()) {
+            Ok(stream) => Ok(stream),
+            Err(error) => {
+                let rejection = rejected_pair_record_error(&error);
+                let Some(rejection) = rejection.filter(|_| saved.is_some()) else {
+                    return Err(error.into());
+                };
+                if !records.can_pair() {
+                    return Err(SessionError::IllegalState(format!(
+                        "Lockdown rejected the system usbmuxd's pair record ({rejection}), and cars cannot pair \\
+                         through it: trust this computer on the iPhone again, then reconnect it"
+                    )));
+                }
+                self.log(&format!(
+                    "saved Lockdown pair record rejected by Lockdown error={rejection}; clearing and pairing again"
+                ));
+                records.clear()?;
+                record = self.pair_new_record(stack, connector, records)?;
+                Ok(open_with_settle(&record, true)?)
+            }
+        }"""
+assert old_open in boot_txt, "bootstrap.rs open_carkit pattern not found"
+boot_p.write_text(boot_txt.replace(old_open, new_open, 1))
 PY
 
     cat > crates/cars-platform/src/bluetooth/linux.rs <<'EOF'

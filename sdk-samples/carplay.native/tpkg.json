@@ -17,7 +17,7 @@
     "subtitle_off": "CarPlay 后台引擎已暂停（0 占用）",
     "default_enabled": true
   },
-  "version": "1.0.6",
+  "version": "1.0.7",
   "glyph": "CP",
   "color": "linear-gradient(135deg,#10b981,#059669)",
   "permission_level": "L4",
@@ -36,7 +36,7 @@
     "allowed_domains": [],
     "cgroup_memory_mb": 512
   },
-  "changelog": "v1.0.6 全屏 16:10 零黑边、mDNS 5353 彻底解冲突、有线 USB 稳连与左滚轮媒体控制修复：① 恢复原车 16:10 点对点满屏分辨率（默认 1920×1200 并自动迁移 v1.0.5 配置，物理尺寸按 16:10 等比映射，彻底消除上下 60px 黑边，同时在设置抽屉新增 1920×1200 / 1792×1120 / 1920×1080 预设与画面填充切换，保持全挡位满屏不缩半屏）；② 新增内核旁路 RawPacketMdns 引擎（AF_PACKET + cBPF 过滤 + SOCK_RAW IPPROTO_UDP），当车机系统进程无 SO_REUSEPORT 独占 5353 端口导致 Address in use (os error 98) 时自动零冲突收发 Bonjour 广播与发现，不干扰原车小程序；③ 深度修复有线 USB 偶发断连与 0x52 模式切换误报错：新增 320ms 插入防抖与 sysfs 序列号补全、关闭苹果设备 USB autosuspend、正确识别 iPhone 接受 0x52 后立即断开重枚举的行为并支持自动重试、Wi-Fi 切换仅热重载无线通道不再打断有线握手，「重置手套箱 USB 供电」升级为真 VBUS 断电再上电免拔插重连；④ 修复方向盘左滚轮控制：移除 onboarding 独占音频标记并桥接 HTML5 MediaSession 音轨，支持左滚轮上下调节车机音量、左右切歌、按下播放/暂停。",
+  "changelog": "v1.0.7 彻底修复有线 USB「手机已点信任但车机一直提示信任」死循环：① 消除车机与 iPhone 时钟偏差导致的 X.509 Lockdown 证书被拒：将生成证书的 notBefore 回调 24 小时并使用合法正数序列号，杜绝刚信任完就被 StartSession 判 InvalidPairRecord 清库重配；② 适配 iOS 16/17/18/26 点「信任」后输入 6 位锁屏密码流程：单步超时由 5 秒延长至 15 秒、轮询间隔放宽至 2.5 秒，进程内缓存待确认 PairRecord 并在重试前主动探测 StartSession 是否已由手机提交信任，避免输入密码期间被中断或重生成证书触发重复弹窗；③ 修复首次配对完成后立刻握手 carkit 的竞态与 UDID/iphone.pairrecord 跨枚举回退；④ 车机诊断栏改为实时感知阶段与已配对状态（不再对已信任设备误报“请点信任”），并新增「重置手机信任」一键排障按钮。",
   "compatibility": {
     "platforms": [
       "infoz"

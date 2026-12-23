@@ -556,7 +556,7 @@
     <header class="topbar">
       <div class="top-left">
         <span class="top-title">PlaidBox 应用商店</span>
-        <span class="ver-chip mono" id="verChip">v2.9.3</span>
+        <span class="ver-chip mono" id="verChip">v2.9.4</span>
         <span class="status-pill"><span class="dot" id="daemonDot"></span><span id="daemonTxt">连接中...</span></span>
         <span class="status-pill mono" id="profilePill" onclick="switchTab('dev')" style="cursor:pointer;" title="点击进入兼容模拟台与硬件画像">探测车机画像...</span>
       </div>
@@ -904,7 +904,7 @@ function updateHeaderFromStatus(st) {
     state.status = st;
     if (st.vehicle_profile) state.vehicleProfile = st.vehicle_profile;
     if (st.autostart) state.autostart = st.autostart;
-    document.getElementById('verChip').textContent = 'v' + (st.version || '2.9.2');
+    document.getElementById('verChip').textContent = 'v' + (st.version || '2.9.4');
     document.getElementById('daemonDot').className = 'dot ok';
     document.getElementById('daemonTxt').textContent = ':49509 · ' + (st.active_mounts ? st.active_mounts.length : 0) + ' 挂载';
     if (typeof st.error_report_enabled === 'boolean') {
@@ -945,7 +945,7 @@ function updateHeaderFromStatus(st) {
     return true;
   }
   state._failStreak = (state._failStreak || 0) + 1;
-  const knownVer = (state.status && state.status.version) || '2.9.2';
+  const knownVer = (state.status && state.status.version) || '2.9.4';
   document.getElementById('verChip').textContent = 'v' + knownVer;
   if (state._failStreak === 2 && state.wasOnline && state.errorReportEnabled) {
     state._offlineIncidentQueued = true;
@@ -961,6 +961,8 @@ function updateHeaderFromStatus(st) {
 function trustBadge(level) {
   if (level === 'official') return '<span class="tag tag-official">官方 ECDSA 验签</span>';
   if (level === 'signed') return '<span class="tag tag-signed">社区 TOFU 验签</span>';
+  if (level === 'self-signed') return '<span class="tag tag-signed">开发者离线签名</span>';
+  if (level === 'local') return '<span class="tag tag-l1">本地离线安装</span>';
   return '<span class="tag tag-unverified">未签名源</span>';
 }
 
@@ -1274,7 +1276,13 @@ function getUpdatableApps() {
 function filteredApps() {
   return state.apps.filter(a => {
     if (state.tab === 'installed' && !a.installed) return false;
-    if (state.sourceFilter !== 'all' && a.source_id !== state.sourceFilter) return false;
+    if (state.tab !== 'installed' && state.sourceFilter !== 'all') {
+      if (state.sourceFilter === '__local__') {
+        if (!a.is_local_only && a.source_id !== 'local-archive' && a.source_id !== 'local-signed') return false;
+      } else if (a.source_id !== state.sourceFilter) {
+        return false;
+      }
+    }
     if (state.search) {
       const q = state.search.toLowerCase();
       const hay = `${a.app_id} ${a.name} ${a.summary} ${a.source_name}`.toLowerCase();
@@ -1541,6 +1549,7 @@ await window.TeslaAppStoreBridge.setStatusBar({ label: "家里内网", detail: "
          </div>`
       : `<span class="mono" style="font-size:11px;color:#93c5fd;">${heroApp && heroApp.pubkey_sha256 ? ('指纹 ' + heroApp.pubkey_sha256.slice(0,10) + '...' + heroApp.pubkey_sha256.slice(-4)) : '官方 ECDSA 签名推送'}</span>`;
 
+    const localAppsCnt = state.apps.filter(a => a.is_local_only || a.source_id === 'local-archive' || a.source_id === 'local-signed').length;
     const srcRows = [
       `<div class="source-row ${state.sourceFilter === 'all' ? 'active' : ''}" onclick="setSourceFilter('all')">
         <div style="display:flex;align-items:center;gap:8px;"><span class="s-dot" style="background:#3b82f6"></span><b style="font-size:13px;">全部已启用源</b></div>
@@ -1554,7 +1563,15 @@ await window.TeslaAppStoreBridge.setStatusBar({ label: "家里内网", detail: "
         </div>
         <span style="font-size:12px;color:var(--muted);white-space:nowrap;">${s.package_count || 0} 款 · ${s.trust_level === 'unverified' ? '!' : '✓'}</span>
       </div>
-    `)).join('');
+    `)).concat(localAppsCnt > 0 ? [`
+      <div class="source-row ${state.sourceFilter === '__local__' ? 'active' : ''}" onclick="setSourceFilter('__local__')">
+        <div style="display:flex;align-items:center;gap:8px;min-width:0;">
+          <span class="s-dot" style="background:#14b8a6"></span>
+          <span style="font-size:13px;font-weight:700;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">本地扫码离线安装</span>
+        </div>
+        <span style="font-size:12px;color:var(--muted);white-space:nowrap;">${localAppsCnt} 款 · 本地</span>
+      </div>
+    `] : []).join('');
 
     topHtml = `
       <div class="bento-top">
@@ -1818,7 +1835,7 @@ function renderDrawer() {
         </div>`).join('')}
     </div>` : '';
 
-  const showSwitchBtn = a.installed && selVer !== a.installed_version;
+  const showSwitchBtn = a.installed && !a.is_local_only && selVer !== a.installed_version;
   const isUpgradeAction = a.installed && (selVer === a.version ? a.update_available : selVer !== a.installed_version);
   const changelogBox = (a.installed && a.update_available)
     ? `<div class="changelog-box">
@@ -1910,13 +1927,15 @@ function renderDrawer() {
 
   const surfs = a.surfaces || ['dock'];
   const hasDock = surfs.includes('dock');
-  const launchHint = a.installed
+    const launchHint = a.installed
     ? `<div style="padding:11px 13px;border-radius:13px;background:rgba(59,130,246,0.12);border:1px solid rgba(96,165,250,0.42);font-size:12px;line-height:1.55;">
         <b>使用入口提示：</b>${!hasDock
           ? '本组件为<b>免图标形态</b>（不占启动器格子，安装/卸载免刷新车机 UI）：' + (surfs.includes('switch') ? '请点击屏幕最上方状态栏的 <b>「开关」控制中心</b> 或左侧 <b>「开关台」</b> 直接启停。' : '已直接在屏幕最上方状态栏显示实时微胶囊，轻触胶囊可切换样式。')
           : (a.app_id === 'zerotier.one'
             ? '全形态已激活：顶栏点击 <b>ZT 胶囊</b> 可快捷开关或改 16 位网络 ID；顶栏 <b>「开关」</b> 与左侧 <b>「开关台」</b> 均可同步开关；底部 <b>「...」→ ZeroTier</b> 可自定义顶栏样式。'
-            : '本抽屉用于管理权限与查看日志；请点击屏幕底部 <b>「...」应用启动器</b> 中的应用图标打开使用。')}
+            : (a.is_local_only
+              ? '本地扫码离线安装应用：若刚安装完未在底部 <b>「...」应用启动器</b> 看到图标，请点击顶栏 <b>「刷新车机 UI」</b>；可随时在此调整 L1~L4 权限、查看日志或一键卸载。'
+              : '本抽屉用于管理权限与查看日志；请点击屏幕底部 <b>「...」应用启动器</b> 中的应用图标打开使用。'))}
       </div>`
     : '';
 
@@ -2376,6 +2395,7 @@ async function pollPairStatus() {
 }
 
 async function confirmPair(action) {
+  const wasPkg = Boolean(state._lastPairData && state._lastPairData.pending && state._lastPairData.pending.type === 'package');
   const payload = { action };
   if (action === 'accept' && state.pairPermLevel) {
     payload.permission_level = state.pairPermLevel;
@@ -2384,8 +2404,22 @@ async function confirmPair(action) {
   const res = await apiFetch('/api/v2/pair/confirm', {
     method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify(payload)
   });
-  toast(res.message || '已处理', 5000);
   await refreshAll();
+  if (action === 'accept' && wasPkg && res && res.ok && res.id) {
+    closeSourcesModal();
+    switchTab('installed');
+    const instApp = state.apps.find(x => x.app_id === res.id && x.installed);
+    if (instApp) {
+      openDrawer(instApp.app_id, instApp.source_id);
+    }
+    if (res.needs_ui_reload) {
+      toast(`已安装 ${res.id}！已切至「已装」列表；如需在底部「...」显示图标，请点击顶部「刷新车机 UI」`, 6500);
+    } else {
+      toast(res.message || `已安装 ${res.id}`, 5000);
+    }
+    return;
+  }
+  toast(res.message || '已处理', 5000);
   renderSourcesModal();
   pollPairStatus();
 }
