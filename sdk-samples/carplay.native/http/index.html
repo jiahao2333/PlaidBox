@@ -377,6 +377,7 @@
         <span class="badge" id="stat-codec">Codec: --</span>
         <span class="badge" id="stat-fps">FPS: 0</span>
         <span class="badge" id="stat-decode">解码: 自动</span>
+        <span class="badge" id="stat-audio">音频: 原车音响待命</span>
         <button class="btn sm" onclick="recoverUsbPower()">重置手套箱 USB 供电</button>
         <button class="btn sm" onclick="resetUsbTrust()">重置手机信任</button>
         <button class="btn sm" onclick="sendAction('restart')">重启会话</button>
@@ -816,6 +817,21 @@
     return new Uint8Array([(val >> 8) & 0xff, val & 0xff]);
   }
 
+  function makeOpusHead(sampleRate, channels) {
+    const buf = new ArrayBuffer(19);
+    const bytes = new Uint8Array(buf);
+    const view = new DataView(buf);
+    // "OpusHead" RFC 7845 identification header
+    bytes.set([0x4f, 0x70, 0x75, 0x73, 0x48, 0x65, 0x61, 0x64], 0);
+    bytes[8] = 1; // version
+    bytes[9] = Math.max(1, Math.min(2, channels || 1));
+    view.setUint16(10, 0, true); // pre-skip
+    view.setUint32(12, sampleRate || 48000, true);
+    view.setInt16(16, 0, true); // output gain
+    bytes[18] = 0; // mapping family
+    return bytes;
+  }
+
   function getOrCreateAudioDecoder(streamKind, codecId, sampleRate, channels) {
     if (typeof AudioDecoder === 'undefined') return null;
     const key = codecId + ':' + sampleRate + ':' + channels;
@@ -836,7 +852,15 @@
     const cfg = codecId === 1
       ? { codec: 'mp4a.40.2', sampleRate, numberOfChannels: channels, description: makeAacAsc(sampleRate, channels) }
       : { codec: 'opus', sampleRate, numberOfChannels: channels };
-    dec.configure(cfg);
+    try {
+      dec.configure(cfg);
+    } catch (e) {
+      if (codecId === 2) {
+        dec.configure(Object.assign({}, cfg, { description: makeOpusHead(sampleRate, channels) }));
+      } else {
+        throw e;
+      }
+    }
     slot = { key, dec, tsUs: 0 };
     audioDecoders.set(streamKind, slot);
     return slot;
@@ -1298,7 +1322,7 @@
     });
   }
 
-  const UI_VERSION = '1.0.12';
+  const UI_VERSION = '1.0.13';
   let nativeBtBusy = false;
   let carApBusy = false;
 
@@ -1318,6 +1342,21 @@
       document.getElementById('hdr-ver').textContent = 'UI v' + UI_VERSION + ' · carplay-d v' + st.version + ' · netns=' + (st.netns.attached_netns.length + 1);
       document.getElementById('idle-phase-text').textContent = st.phase_zh;
       document.getElementById('idle-dot').className = 'dot ' + (st.video.stream_active ? 'ok' : (st.mfi.ready ? 'blue' : ''));
+
+      const audioBadge = document.getElementById('stat-audio');
+      if (audioBadge) {
+        if (st.prefs && st.prefs.tesla_bt_audio_bypass) {
+          audioBadge.textContent = '音频: 原车蓝牙直通';
+          audioBadge.className = 'badge blue';
+        } else if (st.video && (st.video.audio_packets_total > 0 || audioPacketsRx > 0)) {
+          const desc = st.video.audio_desc || ('已收 ' + Math.max(st.video.audio_packets_total || 0, audioPacketsRx) + ' 包');
+          audioBadge.textContent = '音频: 车机音响直出 · ' + desc;
+          audioBadge.className = 'badge ok';
+        } else {
+          audioBadge.textContent = '音频: 原车音响就绪';
+          audioBadge.className = 'badge';
+        }
+      }
 
       const wp = st.wireless_probe || {};
       const ap = st.car_ap || {};

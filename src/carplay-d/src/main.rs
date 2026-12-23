@@ -771,7 +771,7 @@ impl AppState {
                 Some(p.iphone_bt_mac.trim().to_owned())
             },
             hevc: p.hevc,
-            microphone: false,
+            microphone: !p.tesla_bt_audio_bypass,
             buffered_music: !p.tesla_bt_audio_bypass,
             speech_without_8_and_16_khz: false,
             right_hand_drive: false,
@@ -850,7 +850,9 @@ impl AppState {
                     wb.set_on_status(Arc::new(move |status| {
                         if let Some(st) = st_weak.upgrade() {
                             let (code, zh) = translate_link_status("有线", &status);
-                            st.set_phase(code, &zh);
+                            if *st.connected_transport.read() == "none" {
+                                st.set_phase(code, &zh);
+                            }
                             st.log(format!("[有线 USB] {zh}"));
                         }
                     }));
@@ -1100,8 +1102,8 @@ impl AppState {
                 if let Ok(mut air_play) = CarPlayConfig::air_play(&cfg) {
                     air_play.disable_audio_output = prefs.tesla_bt_audio_bypass;
                     air_play.main_buffered_audio = !prefs.tesla_bt_audio_bypass;
-                    air_play.microphone = false;
-                    air_play.microphone_opus = false;
+                    air_play.microphone = !prefs.tesla_bt_audio_bypass;
+                    air_play.microphone_opus = !prefs.tesla_bt_audio_bypass;
                     let os = OsNetStack::shared();
                     let binds = collect_wlan_bind_addrs(bind_iface, wlan_ip);
 
@@ -1137,7 +1139,10 @@ impl AppState {
                         state: Arc::downgrade(self),
                         links: links.clone(),
                     });
-                    let base_media = CarPlayMediaEngine::new(self.sink.clone() as Arc<dyn MediaSink>, false);
+                    let base_media = CarPlayMediaEngine::new(
+                        self.sink.clone() as Arc<dyn MediaSink>,
+                        !prefs.tesla_bt_audio_bypass,
+                    );
                     let links_fb = links.clone();
                     let media: Arc<dyn AirPlayMediaHandler> = reporting_feedback(
                         base_media as Arc<dyn AirPlayMediaHandler>,
@@ -2795,7 +2800,7 @@ async fn async_main() {
                 let probe_now = probe_tesla_wireless();
                 if want_car_ap && is_softap_supported() && !st_hb.car_ap.status().active {
                     let due = last_car_ap_retry
-                        .map(|t| t.elapsed() >= Duration::from_secs(30))
+                        .map(|t| t.elapsed() >= Duration::from_secs(8))
                         .unwrap_or(true);
                     if due {
                         last_car_ap_retry = Some(Instant::now());
@@ -2810,7 +2815,7 @@ async fn async_main() {
                                 continue;
                             }
                             Ok(Err(e)) => {
-                                st_hb.log(format!("[车载热点] 自动拉起失败（30 秒后重试）: {e}"));
+                                st_hb.log(format!("[车载热点] 自动拉起失败（8 秒后重试）: {e}"));
                             }
                             Err(_) => {}
                         }

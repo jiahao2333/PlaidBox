@@ -24,6 +24,7 @@ use cars_core::{Closeable, no_diag};
 use cars_crypto::{OsRandom, RandomSource};
 use cars_iap2::{Iap2IdentificationConfig, Iap2WirelessIdentification, Iap2WirelessLinkRole};
 use cars_mfi::{LocalMfiAuthenticationClient, MfiAuthenticator};
+use cars_plist::Value;
 use cars_session::carplay::config::CarPlayConfig;
 use cars_session::carplay::link::{CarPlayLinks, reporting_feedback};
 use cars_session::listener::{AirPlayListener, SessionFactory};
@@ -280,7 +281,7 @@ fn run_single_loopback(use_ncm: bool) -> Result<usize, String> {
     });
     let heard = links.clone();
     let media = reporting_feedback(
-        CarPlayMediaEngine::new(sink.clone() as Arc<dyn MediaSink>, false),
+        CarPlayMediaEngine::new(sink.clone() as Arc<dyn MediaSink>, true),
         Arc::new(move |s| heard.heard(s)),
     );
 
@@ -305,16 +306,13 @@ fn run_single_loopback(use_ncm: bool) -> Result<usize, String> {
         wifi: None,
         iphone_bluetooth_address: None,
         hevc: false,
-        microphone: false,
-        buffered_music: false,
+        microphone: true,
+        buffered_music: true,
         speech_without_8_and_16_khz: false,
         right_hand_drive: false,
         join_timeout_millis: 15_000,
     };
-    let mut air_play = CarPlayConfig::air_play(&cfg).map_err(|e| format!("air_play cfg: {e}"))?;
-    air_play.disable_audio_output = true;
-    air_play.microphone = false;
-    air_play.microphone_opus = false;
+    let air_play = CarPlayConfig::air_play(&cfg).map_err(|e| format!("air_play cfg: {e}"))?;
 
     // Also verify wireless iAP2 identification config builds cleanly
     let mut wireless_id = Iap2IdentificationConfig::new(
@@ -406,8 +404,33 @@ fn run_single_loopback(use_ncm: bool) -> Result<usize, String> {
         .map_err(|e| format!("fake phone connect: {e}"))?;
 
     let info = phone.info().map_err(|e| format!("info: {e}"))?;
-    if info.get("audioFormats").is_some() {
-        return Err("expected audioFormats omitted in NativeCarBluetoothOnly mode".to_owned());
+    let Some(Value::Array(audio_formats)) = info.get("audioFormats") else {
+        return Err("missing audioFormats array in /info".to_owned());
+    };
+    if audio_formats.len() < 10 {
+        return Err(format!("expected >=10 audioFormats entries, got {}", audio_formats.len()));
+    }
+    if !matches!(info.get("audioLatencies"), Some(Value::Array(arr)) if !arr.is_empty()) {
+        return Err("missing audioLatencies array in /info".to_owned());
+    }
+    if !matches!(info.get("mainBufferedInfo"), Some(Value::Dict(_))) {
+        return Err("missing mainBufferedInfo dict in /info".to_owned());
+    }
+    for req_audio_type in ["compatibility", "default", "telephony", "speechRecognition"] {
+        let has_input = audio_formats.iter().any(|entry| {
+            let Value::Dict(d) = entry else { return false };
+            let t = d.get("type").and_then(Value::as_i64);
+            let at = match d.get("audioType") {
+                Some(Value::String(s)) => Some(s.as_str()),
+                _ => None,
+            };
+            t == Some(100) && at == Some(req_audio_type) && d.contains_key("audioInputFormats")
+        });
+        if !has_input {
+            return Err(format!(
+                "/info audioFormats type=100 audioType={req_audio_type} missing audioInputFormats"
+            ));
+        }
     }
     let acc = phone.pair_setup().map_err(|e| format!("pair_setup: {e}"))?;
     phone.pair_verify(&acc).map_err(|e| format!("pair_verify: {e}"))?;
@@ -457,6 +480,28 @@ fn run_single_loopback(use_ncm: bool) -> Result<usize, String> {
         return Err(format!("cached IDR must carry SPS+IDR (is_idr={is_idr}, has_sps={has_sps})"));
     }
 
+    // Verify encrypted CarPlay audio stream setup & RTP delivery (48kHz 16-bit stereo LPCM, 0x8000)
+    let mut audio = phone
+        .setup_audio(100, 2, "media", 0x8000)
+        .map_err(|e| format!("setup_audio: {e}"))?;
+    let pcm_frame = vec![0x01u8; 240 * 4];
+    for _ in 0..3 {
+        audio
+            .send_packet(&pcm_frame, 240)
+            .map_err(|e| format!("audio send_packet: {e}"))?;
+    }
+    let a_deadline = Instant::now() + Duration::from_secs(2);
+    while sink.stats().audio_packets_total < 3 && Instant::now() < a_deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let st_audio = sink.stats();
+    if st_audio.audio_packets_total < 3 || st_audio.audio_desc.is_empty() {
+        return Err(format!(
+            "expected >=3 audio RTP packets and non-empty audio_desc, got count={} desc={:?}",
+            st_audio.audio_packets_total, st_audio.audio_desc
+        ));
+    }
+
     // Verify 2-finger HID touch reaches FakePhone
     let link = links.live().ok_or_else(|| "missing live link".to_owned())?;
     let control = link.control();
@@ -479,7 +524,8 @@ fn run_single_loopback(use_ncm: bool) -> Result<usize, String> {
         return Err("2-finger HID touch did not arrive at FakePhone".to_owned());
     }
 
-    let _ = phone.teardown_streams(&[110]);
+    let _ = phone.teardown_streams(&[110, 100]);
+    drop(audio);
     drop(screen);
     let _ = phone.teardown();
     listener.close();
@@ -494,10 +540,11 @@ fn run_single_loopback(use_ncm: bool) -> Result<usize, String> {
 pub fn run_cli_selftest() -> Result<String, String> {
     let wired_frames = run_single_loopback(true).map_err(|e| format!("wired loopback failed: {e}"))?;
     let wireless_frames = run_single_loopback(false).map_err(|e| format!("wireless loopback failed: {e}"))?;
+    crate::media_ws::selftest_aac_decode().map_err(|e| format!("aac decode selftest failed: {e}"))?;
     crate::mdns_tesla::run_mdns_conflict_selftest().map_err(|e| format!("raw mdns conflict selftest failed: {e}"))?;
     crate::car_ap::selftest_dhcp_packet().map_err(|e| format!("routerless dhcp selftest failed: {e}"))?;
     Ok(format!(
-        "CARPLAY_SELFTEST_OK wired=pass({wired_frames}f) wireless=pass({wireless_frames}f) mdns5353=pass dhcp=routerless mfi=ecdsa-p256 hid=2finger"
+        "CARPLAY_SELFTEST_OK wired=pass({wired_frames}f) wireless=pass({wireless_frames}f) audio=aac+lpcm mdns5353=pass dhcp=routerless mfi=ecdsa-p256 hid=2finger"
     ))
 }
 
@@ -561,7 +608,7 @@ impl LiveSelfTest {
                 });
                 let heard = links.clone();
                 let media = reporting_feedback(
-                    CarPlayMediaEngine::new(sink.clone() as Arc<dyn MediaSink>, false),
+                    CarPlayMediaEngine::new(sink.clone() as Arc<dyn MediaSink>, true),
                     Arc::new(move |s| heard.heard(s)),
                 );
                 let cfg = SessionConfig {
@@ -585,18 +632,16 @@ impl LiveSelfTest {
                     wifi: None,
                     iphone_bluetooth_address: None,
                     hevc: false,
-                    microphone: false,
-                    buffered_music: false,
+                    microphone: true,
+                    buffered_music: true,
                     speech_without_8_and_16_khz: false,
                     right_hand_drive: false,
                     join_timeout_millis: 15_000,
                 };
-                let Ok(mut air_play) = CarPlayConfig::air_play(&cfg) else {
+                let Ok(air_play) = CarPlayConfig::air_play(&cfg) else {
                     running.store(false, Ordering::Release);
                     return;
                 };
-                air_play.disable_audio_output = true;
-                air_play.microphone = false;
                 let os = OsNetStack::shared();
                 let bind = ScopedAddress::unscoped(IpAddr::V4(Ipv4Addr::LOCALHOST));
                 let listener = AirPlayListener::new(

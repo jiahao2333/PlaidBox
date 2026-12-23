@@ -19,12 +19,23 @@ export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:${PATH
 # Pure-pipe jq wrapper for Tesla OS AppArmor (`usr.bin.jq` allows only anonymous
 # pipefs stdin/stdout and zero direct regular-file open() or inherited file fds).
 jq() {
-    local args=() files=() filter_seen=0 has_null_in=0
+    local args=() files=() big_jsons=()
+    local filter_seen=0 filter_idx=-1 has_null_in=0 has_slurp=0 has_raw_in=0
+    local filter_prefix=""
     while [ $# -gt 0 ]; do
         if [ "$filter_seen" -eq 0 ]; then
             case "$1" in
-                --arg|--argjson)
+                --arg)
                     args+=("$1" "${2:-}" "${3:-}")
+                    shift 3 || break
+                    ;;
+                --argjson)
+                    if [ "${#3}" -ge 16384 ]; then
+                        big_jsons+=("${3:-}")
+                        filter_prefix="${filter_prefix}(input) as \$${2:-} | "
+                    else
+                        args+=("$1" "${2:-}" "${3:-}")
+                    fi
                     shift 3 || break
                     ;;
                 --indent)
@@ -36,9 +47,20 @@ jq() {
                     args+=("$1")
                     shift
                     ;;
+                --slurp)
+                    has_slurp=1
+                    args+=("$1")
+                    shift
+                    ;;
+                --raw-input)
+                    has_raw_in=1
+                    args+=("$1")
+                    shift
+                    ;;
                 --)
                     shift
                     if [ $# -gt 0 ]; then
+                        filter_idx="${#args[@]}"
                         args+=("$1")
                         filter_seen=1
                         shift
@@ -51,10 +73,13 @@ jq() {
                     ;;
                 -?*)
                     case "$1" in *n*) has_null_in=1 ;; esac
+                    case "$1" in *s*) has_slurp=1 ;; esac
+                    case "$1" in *R*) has_raw_in=1 ;; esac
                     args+=("$1")
                     shift
                     ;;
                 *)
+                    filter_idx="${#args[@]}"
                     args+=("$1")
                     filter_seen=1
                     shift
@@ -75,6 +100,79 @@ jq() {
                 return 2
             fi
         done
+    fi
+
+    # Stream any >=16KB --argjson payloads via anonymous pipefs stdin (avoids Linux 128KB MAX_ARG_STRLEN E2BIG
+    # while obeying Tesla OS AppArmor usr.bin.jq pipe-only confinement).
+    if [ "${#big_jsons[@]}" -gt 0 ] && [ "$filter_idx" -ge 0 ] && [ "$has_raw_in" -eq 0 ]; then
+        if [ "$has_null_in" -eq 1 ]; then
+            args[$filter_idx]="${filter_prefix}${args[$filter_idx]}"
+            if {
+                local _bj
+                for _bj in "${big_jsons[@]}"; do
+                    printf '%s\n' "$_bj"
+                done
+            } | /usr/bin/jq "${args[@]}" 8>&- 9>&- | /bin/cat 2>/dev/null; then
+                rc=0
+            else
+                _ps=("${PIPESTATUS[@]}")
+                rc="${_ps[1]:-1}"
+            fi
+            return "$rc"
+        else
+            local new_args=("-n") i=0 orig_filter="${args[$filter_idx]}"
+            while [ "$i" -lt "${#args[@]}" ]; do
+                if [ "$i" -eq "$filter_idx" ]; then
+                    if [ "$has_slurp" -eq 1 ]; then
+                        new_args+=("${filter_prefix}[inputs] | (${orig_filter})")
+                    else
+                        new_args+=("${filter_prefix}inputs | (${orig_filter})")
+                    fi
+                elif [ "${args[$i]}" = "--slurp" ]; then
+                    :
+                elif [ "$i" -lt "$filter_idx" ] && [[ "${args[$i]}" == -* ]] && [[ "${args[$i]}" != --* ]] && [[ "${args[$i]}" == *s* ]]; then
+                    local stripped="${args[$i]//s/}"
+                    [ "$stripped" != "-" ] && new_args+=("$stripped")
+                else
+                    new_args+=("${args[$i]}")
+                fi
+                i=$((i + 1))
+            done
+            if [ "${#files[@]}" -gt 0 ]; then
+                if {
+                    local _bj _f
+                    for _bj in "${big_jsons[@]}"; do
+                        printf '%s\n' "$_bj"
+                    done
+                    for _f in "${files[@]}"; do
+                        /bin/cat -- "$_f" 2>/dev/null
+                        printf '\n'
+                    done
+                } | /usr/bin/jq "${new_args[@]}" 8>&- 9>&- | /bin/cat 2>/dev/null; then
+                    rc=0
+                else
+                    _ps=("${PIPESTATUS[@]}")
+                    rc="${_ps[1]:-1}"
+                fi
+            else
+                if {
+                    local _bj
+                    for _bj in "${big_jsons[@]}"; do
+                        printf '%s\n' "$_bj"
+                    done
+                    /bin/cat 2>/dev/null
+                } | /usr/bin/jq "${new_args[@]}" 8>&- 9>&- | /bin/cat 2>/dev/null; then
+                    rc=0
+                else
+                    _ps=("${PIPESTATUS[@]}")
+                    rc="${_ps[1]:-1}"
+                fi
+            fi
+            return "$rc"
+        fi
+    fi
+
+    if [ "${#files[@]}" -gt 0 ]; then
         if [ "${#files[@]}" -eq 1 ]; then
             if /bin/cat -- "${files[0]}" 2>/dev/null | /usr/bin/jq "${args[@]}" 8>&- 9>&- | /bin/cat 2>/dev/null; then
                 rc=0
@@ -109,7 +207,7 @@ jq() {
 }
 
 STORE_DIR="${APPSTORE_DIR:-/opt/games/usr/appstore}"
-CUR_VER="$(cat "$STORE_DIR/current_version" 2>/dev/null | tr -d ' \r\n' || echo "2.9.4")"
+CUR_VER="$(cat "$STORE_DIR/current_version" 2>/dev/null | tr -d ' \r\n' || echo "2.9.5")"
 REL_DIR="$STORE_DIR/releases/$CUR_VER"
 RUN_DIR="/run/appstore"
 STATE_LOCK="$RUN_DIR/state.lock"
@@ -667,7 +765,7 @@ fetch_url_to_file() {
     cf_prepare_curl_opts "$url"
     local rc=0
     if curl -fsSL --http1.1 --connect-timeout 8 --max-time 45 --retry 1 --retry-delay 1 --max-filesize "$max_sz" \
-        "${CF_CURL_OPTS[@]}" -H "$chdr" -o "$dst" "$url" 2>/dev/null; then
+        ${CF_CURL_OPTS[@]+"${CF_CURL_OPTS[@]}"} -H "$chdr" -o "$dst" "$url" 2>/dev/null; then
         return 0
     else
         rc=$?
@@ -687,7 +785,7 @@ fetch_url_to_file() {
         fi
     fi
     if curl -fsSL --http1.1 --connect-timeout 10 --max-time 60 --max-filesize "$max_sz" \
-        "${CF_CURL_OPTS[@]}" "${resume_opt[@]}" -H "$chdr" -o "$dst" "$url" 2>/dev/null; then
+        ${CF_CURL_OPTS[@]+"${CF_CURL_OPTS[@]}"} ${resume_opt[@]+"${resume_opt[@]}"} -H "$chdr" -o "$dst" "$url" 2>/dev/null; then
         return 0
     else
         rc=$?
@@ -695,7 +793,7 @@ fetch_url_to_file() {
     if [ "$rc" -eq 33 ]; then
         rm -f "$dst" 2>/dev/null || true
         curl -fsSL --http1.1 --connect-timeout 10 --max-time 60 --max-filesize "$max_sz" \
-            "${CF_CURL_OPTS[@]}" -H "$chdr" -o "$dst" "$url" 2>/dev/null && return 0
+            ${CF_CURL_OPTS[@]+"${CF_CURL_OPTS[@]}"} -H "$chdr" -o "$dst" "$url" 2>/dev/null && return 0
     fi
     return 1
 }
@@ -758,7 +856,7 @@ sync_one_source() {
         if [ -n "$cur_etag" ]; then
             cf_prepare_curl_opts "$url"
             hcode="$(curl -sSL --http1.1 --connect-timeout 6 --max-time 15 --max-filesize 5242880 \
-                "${CF_CURL_OPTS[@]}" -H "$client_hdr" -H "If-None-Match: $cur_etag" \
+                ${CF_CURL_OPTS[@]+"${CF_CURL_OPTS[@]}"} -H "$client_hdr" -H "If-None-Match: $cur_etag" \
                 -D "$hdr_tmp" -w '%{http_code}' -o "$idx_tmp" "$url" 2>/dev/null || echo 000)"
             if [ "$hcode" = "304" ]; then
                 # Check if any icon is missing; only fetch missing icons
@@ -800,9 +898,9 @@ sync_one_source() {
             for sync_try in 1 2; do
                 c_rc=0
                 curl -fsSL --http1.1 --connect-timeout 6 --max-time 18 --max-filesize 5242880 \
-                    "${CF_CURL_OPTS[@]}" -H "$client_hdr" -D "$hdr_tmp" -o "$idx_tmp" "$url" \
+                    ${CF_CURL_OPTS[@]+"${CF_CURL_OPTS[@]}"} -H "$client_hdr" -D "$hdr_tmp" -o "$idx_tmp" "$url" \
                     --next -sSL --http1.1 --connect-timeout 6 --max-time 12 --max-filesize 4096 \
-                    "${CF_CURL_OPTS[@]}" -H "$client_hdr" -o "$sig_tmp" "${url}.sig" 2>/dev/null || c_rc=$?
+                    ${CF_CURL_OPTS[@]+"${CF_CURL_OPTS[@]}"} -H "$client_hdr" -o "$sig_tmp" "${url}.sig" 2>/dev/null || c_rc=$?
                 if [ -s "$idx_tmp" ] && jq -e '.schema == "tesla-appstore-index/v2"' "$idx_tmp" >/dev/null 2>&1; then
                     got_idx=1
                     break
@@ -2837,10 +2935,8 @@ cmd_sync_sources() {
 
     mirror_repo_icons
 
-    local boot
-    boot="$(cmd_bootstrap_json)"
-    jq -n --argjson okc "$ok_cnt" --argjson fc "$fail_cnt" --argjson boot "$boot" \
-        '{ok:true, synced:$okc, failed:$fc, sources:($boot.sources // []), bootstrap:$boot, message:("已并发同步 " + ($okc|tostring) + " 个软件源" + (if $fc > 0 then ("，" + ($fc|tostring) + " 个失败") else "" end))}'
+    cmd_bootstrap_json | jq --argjson okc "$ok_cnt" --argjson fc "$fail_cnt" \
+        '{ok:true, synced:$okc, failed:$fc, sources:(.sources // []), bootstrap:., message:("已并发同步 " + ($okc|tostring) + " 个软件源" + (if $fc > 0 then ("，" + ($fc|tostring) + " 个失败") else "" end))}'
 }
 
 cmd_catalog_json() {
@@ -2867,7 +2963,9 @@ cmd_catalog_json() {
         official_hero="$(jq -c '.hero // null' "$REL_DIR/builtin/official-index.json" 2>/dev/null || echo 'null')"
     fi
 
-    local all_pkgs='[]'
+    local cdir
+    cdir="$(mktemp -d /run/appstore/cat.XXXXXX)"
+    : > "$cdir/arrays.ndjson"
     while IFS= read -r src; do
         local sid sname strust spinned
         sid="$(echo "$src" | jq -r '.id')"
@@ -2877,8 +2975,7 @@ cmd_catalog_json() {
         local idxf="$CACHE_DIR/repos/$sid/index.json"
         [ -f "$idxf" ] || continue
 
-        local enriched
-        enriched="$(jq \
+        jq -c \
             --arg sid "$sid" --arg sname "$sname" --arg strust "$strust" --arg spinned "$spinned" \
             --arg cur_store_ver "$CUR_VER" \
             --argjson off_ids "$official_ids" \
@@ -2990,8 +3087,7 @@ cmd_catalog_json() {
                     } ]
                 }
             )
-            ' "$idxf")"
-        all_pkgs="$(jq -n --argjson a "$all_pkgs" --argjson b "$enriched" '$a + $b')"
+            ' "$idxf" >> "$cdir/arrays.ndjson"
     done < <(jq -c '.sources | sort_by(-.priority)[] | select(.enabled == true)' "$SOURCES_FILE")
 
     # Synthesize catalog entries for locally sideloaded (LAN Drop / archive) or orphaned-source installed apps
@@ -3000,7 +3096,7 @@ cmd_catalog_json() {
     while IFS= read -r aid; do
         [ -n "$aid" ] || continue
         case "$aid" in appstore.core|appstore.hub) continue ;; esac
-        if echo "$all_pkgs" | jq -e --arg id "$aid" 'any(.[]; .app_id == $id and .installed == true)' >/dev/null 2>&1; then
+        if [ -s "$cdir/arrays.ndjson" ] && jq -se --arg id "$aid" '(add // []) | any(.[]; .app_id == $id and .installed == true)' "$cdir/arrays.ndjson" >/dev/null 2>&1; then
             continue
         fi
         local pdir="" meta_json='{}' dir_bytes=0
@@ -3145,19 +3241,32 @@ cmd_catalog_json() {
                 }]
             }
             ')"
-        all_pkgs="$(jq -n --argjson a "$all_pkgs" --argjson e "$local_entry" '$a + [$e]')"
+        printf '[%s]\n' "$local_entry" >> "$cdir/arrays.ndjson"
     done < <(jq -r 'keys[]' "$INSTALLED_FILE" 2>/dev/null || true)
 
     if [ "$local_icons_updated" -eq 1 ]; then
         mirror_repo_icons
     fi
 
-    local out_cat
-    out_cat="$(jq -n --argjson apps "$all_pkgs" --argjson installed "$(cat "$INSTALLED_FILE")" --argjson vp "$vprof" --argjson hero "$official_hero" \
-        '{ok:true, vehicle_profile:$vp, hero:$hero, apps:$apps, installed:$installed}')"
-    printf '%s\n' "$out_cat" > "$RUN_DIR/catalog.cache.json.tmp.$$" && mv -f "$RUN_DIR/catalog.cache.json.tmp.$$" "$RUN_DIR/catalog.cache.json"
+    if [ -s "$cdir/arrays.ndjson" ]; then
+        jq -sc 'add // []' "$cdir/arrays.ndjson" > "$cdir/apps.json"
+    else
+        printf '[]\n' > "$cdir/apps.json"
+    fi
+
+    {
+        printf '%s\n' "$vprof"
+        printf '%s\n' "$official_hero"
+        /bin/cat "$cdir/apps.json"
+        printf '\n'
+        /bin/cat "$INSTALLED_FILE"
+        printf '\n'
+    } | jq -n '(input) as $vp | (input) as $hero | (input) as $apps | (input) as $installed | {ok:true, vehicle_profile:$vp, hero:$hero, apps:$apps, installed:$installed}' \
+        > "$RUN_DIR/catalog.cache.json.tmp.$$"
+    rm -rf "$cdir"
+    mv -f "$RUN_DIR/catalog.cache.json.tmp.$$" "$RUN_DIR/catalog.cache.json"
     printf '%s' "$ckey" > "$RUN_DIR/catalog.cache.key.tmp.$$" && mv -f "$RUN_DIR/catalog.cache.key.tmp.$$" "$RUN_DIR/catalog.cache.key"
-    printf '%s\n' "$out_cat"
+    /bin/cat "$RUN_DIR/catalog.cache.json"
 }
 
 cmd_bootstrap_json() {
@@ -3179,24 +3288,21 @@ cmd_bootstrap_json() {
     cmd_storage_json > "$bdir/stg.json" &
     local p7=$!
     wait "$p1" "$p2" "$p3" "$p4" "$p5" "$p6" "$p7" 2>/dev/null || true
-    local st srcs catj jobs sw sb stg
-    st="$(cat "$bdir/st.json" 2>/dev/null || echo '{"ok":false}')"
-    srcs="$(cat "$bdir/srcs.json" 2>/dev/null || echo '{"ok":false,"sources":[]}')"
-    catj="$(cat "$bdir/cat.json" 2>/dev/null || echo '{"ok":false,"apps":[],"installed":{}}')"
-    jobs="$(cat "$bdir/jobs.json" 2>/dev/null || echo '{"ok":false,"jobs":[]}')"
-    sw="$(cat "$bdir/sw.json" 2>/dev/null || echo '{"ok":false,"switches":[]}')"
-    sb="$(cat "$bdir/sb.json" 2>/dev/null || echo '{"ok":false,"items":[]}')"
-    stg="$(cat "$bdir/stg.json" 2>/dev/null || echo 'null')"
+    [ -s "$bdir/st.json" ]   || printf '{"ok":false}\n' > "$bdir/st.json"
+    [ -s "$bdir/srcs.json" ] || printf '{"ok":false,"sources":[]}\n' > "$bdir/srcs.json"
+    [ -s "$bdir/cat.json" ]  || printf '{"ok":false,"apps":[],"installed":{}}\n' > "$bdir/cat.json"
+    [ -s "$bdir/jobs.json" ] || printf '{"ok":false,"jobs":[]}\n' > "$bdir/jobs.json"
+    [ -s "$bdir/sw.json" ]   || printf '{"ok":false,"switches":[]}\n' > "$bdir/sw.json"
+    [ -s "$bdir/sb.json" ]   || printf '{"ok":false,"items":[]}\n' > "$bdir/sb.json"
+    [ -s "$bdir/stg.json" ]  || printf 'null\n' > "$bdir/stg.json"
+    {
+        local _bf
+        for _bf in "$bdir/st.json" "$bdir/srcs.json" "$bdir/cat.json" "$bdir/jobs.json" "$bdir/sw.json" "$bdir/sb.json" "$bdir/stg.json"; do
+            /bin/cat "$_bf"
+            printf '\n'
+        done
+    } | jq -n '(input) as $st | (input) as $srcs | (input) as $cat | (input) as $jobs | (input) as $sw | (input) as $sb | (input) as $stg | {ok:true, status:$st, sources:($srcs.sources // []), catalog:$cat, jobs:($jobs.jobs // []), switches:($sw.switches // []), statusbar:$sb, storage:$stg}'
     rm -rf "$bdir"
-    jq -n \
-        --argjson st "$st" \
-        --argjson srcs "$srcs" \
-        --argjson cat "$catj" \
-        --argjson jobs "$jobs" \
-        --argjson sw "$sw" \
-        --argjson sb "$sb" \
-        --argjson stg "$stg" \
-        '{ok:true, status:$st, sources:($srcs.sources // []), catalog:$cat, jobs:($jobs.jobs // []), switches:($sw.switches // []), statusbar:$sb, storage:$stg}'
 }
 
 install_extracted_pkg() {
@@ -4067,7 +4173,7 @@ cmd_job_worker_install() {
     if [ "${total_sz:-0}" -le 0 ] && [[ "$purl" == http* ]]; then
         cf_prepare_curl_opts "$purl"
         local cl
-        cl="$(curl -fsSI --http1.1 --connect-timeout 4 --max-time 6 "${CF_CURL_OPTS[@]}" "$purl" 2>/dev/null | awk 'tolower($1)=="content-length:" {gsub(/\r/,"",$2); print $2; exit}' || true)"
+        cl="$(curl -fsSI --http1.1 --connect-timeout 4 --max-time 6 ${CF_CURL_OPTS[@]+"${CF_CURL_OPTS[@]}"} "$purl" 2>/dev/null | awk 'tolower($1)=="content-length:" {gsub(/\r/,"",$2); print $2; exit}' || true)"
         if [[ "$cl" =~ ^[0-9]+$ ]] && [ "$cl" -gt 0 ]; then
             total_sz="$cl"
         fi
@@ -5772,7 +5878,7 @@ send_error_report_now() {
     local chdr resp=""
     chdr="$(plaidbox_client_hdr 2>/dev/null || echo "PlaidBox/${CUR_VER}")"
     cf_prepare_curl_opts "$endpoint"
-    if resp="$(curl -fsSL --http1.1 --connect-timeout 5 --max-time 10 "${CF_CURL_OPTS[@]}" -X POST \
+    if resp="$(curl -fsSL --http1.1 --connect-timeout 5 --max-time 10 ${CF_CURL_OPTS[@]+"${CF_CURL_OPTS[@]}"} -X POST \
         -H "Content-Type: application/json" \
         -H "X-PlaidBox-Client: $chdr" \
         --data-binary "$payload" \

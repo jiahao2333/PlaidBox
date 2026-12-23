@@ -17,7 +17,7 @@
     "subtitle_off": "CarPlay 后台引擎已暂停（0 占用）",
     "default_enabled": true
   },
-  "version": "1.0.12",
+  "version": "1.0.13",
   "glyph": "CP",
   "color": "linear-gradient(135deg,#10b981,#059669)",
   "permission_level": "L4",
@@ -36,7 +36,7 @@
     "allowed_domains": [],
     "cgroup_memory_mb": 512
   },
-  "changelog": "v1.0.12 新增「车机自建 5GHz 专属热点 + 无网关 DHCP」彻底解决 iPhone 个人热点无法自连无线 CarPlay：① 基于特斯拉 AMD Ryzen QCA6595 芯片的双频 DBS STA+AP 硬件并发能力，在 ConnMan 原生黑名单虚拟网卡 ve-cp0 (192.168.49.1/24) 上自建 5GHz Ch149 (5745MHz) WPA2 专属热点，完全不干扰原车 wlan0 与 4G LTE 联网；② 绕过车机 dnsmasq no-DHCP 限制，内置纯 Rust 无网关 DHCPv4 服务端（省略 Option 3 网关与 Option 6 DNS），iPhone 连上车机热点后仍保持自身 5G 蜂窝流量上网，彻底告别手机开热点或第三方热点；③ 蓝牙 iAP2 自动下发车机热点凭证、精确 5GHz 信道与 AP BSSID 实现秒连，并固定在 ve-cp0 上走裸包 mDNS 与防火墙自动放行。",
+  "changelog": "v1.0.13 修复 iOS 26.1 无线/有线 CarPlay 音频设备缺失、车机音响直出及 wlan0 5GHz 并发建热点：① 修复 AirPlay /info 中 audioFormats 与 AudioInput 能力位不一致（补齐 type=100 audioInputFormats 与 CarPlayMediaEngine 麦克风通道），使 iOS 正确注册「CarPlay」音频输出设备并打开 type=103/102/101/100 音频流，彻底解决声音只从手机扬声器播放的问题；② carplay-d 守护进程内置纯 Rust symphonia AAC-LC 实时解码器，直接将 CarPlay 48kHz 立体声音乐解为 16-bit LPCM 推送至车机 Chromium PipeWire (plug:browser) 原车音响与方向盘左滚轮媒控；③ 新增 OpusHead WebCodecs 兼容回退与实时音频状态徽章，同时修复无线投屏期间 USB 轮询覆盖状态栏；④ 修复 wlan0 已占 5GHz Ch149 时 ve-cp0 创建 AP 卡在 managed 的问题（自动对齐 wlan0 Beacon Interval 满足 STA/AP BI must match、移除 ap_scan=2、加 HT20 避让并按候选频点重建干净网卡自动回退 2.4GHz 独立 DBS 射频）。",
   "compatibility": {
     "platforms": [
       "infoz"

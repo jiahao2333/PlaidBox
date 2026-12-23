@@ -153,25 +153,41 @@ fn run_cmd(bin: &str, args: &[&str]) -> bool {
         .unwrap_or(false)
 }
 
-fn read_wlan0_5ghz_freq() -> Option<u32> {
-    let out = Command::new("/usr/sbin/iw")
+#[derive(Debug, Clone, Copy, Default)]
+struct Wlan0LinkInfo {
+    freq_mhz: Option<u32>,
+    beacon_int: Option<u32>,
+}
+
+fn read_wlan0_link() -> Wlan0LinkInfo {
+    let mut info = Wlan0LinkInfo::default();
+    let Ok(out) = Command::new("/usr/sbin/iw")
         .args(["dev", "wlan0", "link"])
         .output()
-        .ok()?;
+    else {
+        return info;
+    };
     if !out.status.success() {
-        return None;
+        return info;
     }
     let txt = String::from_utf8_lossy(&out.stdout);
     for line in txt.lines() {
         let t = line.trim();
         if let Some(rest) = t.strip_prefix("freq:") {
-            let f = rest.trim().split('.').next()?.parse::<u32>().ok()?;
-            if (5745..=5825).contains(&f) && (f - 5000) % 5 == 0 {
-                return Some(f);
+            if let Some(f) = rest.trim().split('.').next().and_then(|s| s.parse::<u32>().ok()) {
+                if (2412..=2484).contains(&f) || (5180..=5885).contains(&f) {
+                    info.freq_mhz = Some(f);
+                }
+            }
+        } else if let Some(rest) = t.strip_prefix("int:") {
+            if let Some(bi) = rest.split_whitespace().next().and_then(|s| s.parse::<u32>().ok()) {
+                if (15..=1000).contains(&bi) {
+                    info.beacon_int = Some(bi);
+                }
             }
         }
     }
-    None
+    info
 }
 
 fn freq_to_channel(freq_mhz: u32) -> u8 {
@@ -289,6 +305,8 @@ async fn wpa_configure_ap_dbus(
     ssid: &str,
     passphrase: &str,
     freq_mhz: u32,
+    beacon_int: Option<u32>,
+    narrow_20mhz: bool,
 ) -> Result<(), String> {
     let conn = open_system_dbus().await?;
     let iface = zbus::Proxy::new(
@@ -301,23 +319,52 @@ async fn wpa_configure_ap_dbus(
     .map_err(|e| format!("打开 wpa_supplicant Interface 失败: {e}"))?;
 
     let _: Result<(), _> = iface.call("RemoveAllNetworks", &()).await;
-    let _: Result<(), _> = iface.set_property("ApScan", 2u32).await;
+    // Keep default ap_scan=1: wpa_supplicant v2.10 handles mode=2 AP directly under nl80211
+    // and warns that ap_scan=2 can break nl80211 concurrency.
 
-    let mut net_args: HashMap<&str, Value<'_>> = HashMap::new();
-    // In wpa_supplicant D-Bus `set_network_properties`, `ssid` & `psk` strings are auto-quoted.
-    net_args.insert("ssid", Value::from(ssid));
-    net_args.insert("mode", Value::I32(2));
-    net_args.insert("frequency", Value::I32(freq_mhz as i32));
-    net_args.insert("key_mgmt", Value::from("WPA-PSK"));
-    net_args.insert("proto", Value::from("RSN"));
-    net_args.insert("pairwise", Value::from("CCMP"));
-    net_args.insert("group", Value::from("CCMP"));
-    net_args.insert("psk", Value::from(passphrase));
+    let build_net_args = |with_ht20: bool, with_bi: bool| {
+        let mut net_args: HashMap<&str, Value<'_>> = HashMap::new();
+        // In wpa_supplicant D-Bus `set_network_properties`, `ssid` & `psk` strings are auto-quoted.
+        net_args.insert("ssid", Value::from(ssid));
+        net_args.insert("mode", Value::I32(2));
+        net_args.insert("frequency", Value::I32(freq_mhz as i32));
+        net_args.insert("key_mgmt", Value::from("WPA-PSK"));
+        net_args.insert("proto", Value::from("RSN"));
+        net_args.insert("pairwise", Value::from("CCMP"));
+        net_args.insert("group", Value::from("CCMP"));
+        net_args.insert("psk", Value::from(passphrase));
+        if with_ht20 {
+            net_args.insert("ht40", Value::I32(0));
+            net_args.insert("max_oper_chwidth", Value::I32(0));
+        }
+        if with_bi {
+            if let Some(bi) = beacon_int.filter(|&b| (15..=1000).contains(&b)) {
+                net_args.insert("beacon_int", Value::I32(bi as i32));
+            }
+        }
+        net_args
+    };
 
-    let net_path: OwnedObjectPath = iface
-        .call("AddNetwork", &(net_args,))
+    let want_bi = beacon_int.is_some();
+    let net_path: OwnedObjectPath = match iface
+        .call("AddNetwork", &(build_net_args(narrow_20mhz, want_bi),))
         .await
-        .map_err(|e| format!("wpa_supplicant AddNetwork 失败: {e}"))?;
+    {
+        Ok(p) => p,
+        Err(_) if narrow_20mhz => match iface.call("AddNetwork", &(build_net_args(false, want_bi),)).await {
+            Ok(p) => p,
+            Err(_) if want_bi => iface
+                .call("AddNetwork", &(build_net_args(false, false),))
+                .await
+                .map_err(|e| format!("wpa_supplicant AddNetwork 失败: {e}"))?,
+            Err(e) => return Err(format!("wpa_supplicant AddNetwork 失败: {e}")),
+        },
+        Err(_) if want_bi => iface
+            .call("AddNetwork", &(build_net_args(false, false),))
+            .await
+            .map_err(|e| format!("wpa_supplicant AddNetwork 失败: {e}"))?,
+        Err(e) => return Err(format!("wpa_supplicant AddNetwork 失败: {e}")),
+    };
 
     let net = zbus::Proxy::new(
         &conn,
@@ -783,24 +830,42 @@ impl CarSoftApManager {
         let last_client_ip = self.last_client_ip.lock().clone();
         let err = self.last_error.lock().clone();
         if let Some(ref a) = *g {
-            let live = read_iw_ap_info(CAR_AP_IFACE)
-                .map(|i| i.is_ap)
-                .unwrap_or(false)
+            let live_iw = read_iw_ap_info(CAR_AP_IFACE);
+            let live = live_iw.as_ref().map(|i| i.is_ap).unwrap_or(false)
                 && iface_has_ipv4(CAR_AP_IFACE, CAR_AP_IPV4);
+            let cur_freq = live_iw
+                .as_ref()
+                .filter(|i| i.is_ap && i.frequency_mhz > 0)
+                .map(|i| i.frequency_mhz)
+                .unwrap_or(a.frequency_mhz);
+            let cur_ch = live_iw
+                .as_ref()
+                .filter(|i| i.is_ap && i.frequency_mhz > 0)
+                .map(|i| {
+                    if i.channel > 0 {
+                        i.channel
+                    } else {
+                        freq_to_channel(i.frequency_mhz)
+                    }
+                })
+                .unwrap_or(a.channel);
             CarSoftApStatus {
                 supported: is_softap_supported(),
                 active: live,
                 iface: CAR_AP_IFACE.to_owned(),
                 ssid: a.ssid.clone(),
-                channel: a.channel,
-                frequency_mhz: a.frequency_mhz,
-                band: if a.frequency_mhz >= 5000 {
+                channel: cur_ch,
+                frequency_mhz: cur_freq,
+                band: if cur_freq >= 5000 {
                     "5 GHz".to_owned()
                 } else {
                     "2.4 GHz".to_owned()
                 },
                 ipv4: CAR_AP_IPV4.to_string(),
-                bssid: a.bssid.clone(),
+                bssid: live_iw
+                    .as_ref()
+                    .and_then(|i| i.addr.clone())
+                    .or_else(|| a.bssid.clone()),
                 dhcp_leases: leases,
                 last_client_ip,
                 error: if live { None } else { err },
@@ -873,52 +938,73 @@ impl CarSoftApManager {
         let ap_mac = derive_ap_mac();
         let ap_mac_str = format_mac(ap_mac);
 
-        let created = run_cmd(
-            "/usr/sbin/iw",
-            &["phy", "phy0", "interface", "add", CAR_AP_IFACE, "type", "managed", "addr", &ap_mac_str],
-        ) || run_cmd(
-            "/usr/sbin/iw",
-            &["phy", "phy0", "interface", "add", CAR_AP_IFACE, "type", "__ap", "addr", &ap_mac_str],
-        );
-        if !created {
-            let err = "iw phy0 创建虚拟热点网卡 ve-cp0 失败".to_owned();
-            *self.last_error.lock() = Some(err.clone());
-            return Err(err);
-        }
-        let _ = run_cmd("/sbin/sysctl", &["-w", "net.ipv6.conf.ve-cp0.disable_ipv6=0"]);
-        let _ = run_cmd("/sbin/ip", &["link", "set", "dev", CAR_AP_IFACE, "up"]);
-
-        let if_path = match self.run_async(wpa_ensure_iface(CAR_AP_IFACE)) {
-            Ok(p) => p,
-            Err(e) => {
-                let _ = run_cmd("/usr/sbin/iw", &["dev", CAR_AP_IFACE, "del"]);
-                *self.last_error.lock() = Some(e.clone());
-                return Err(e);
+        let wlan0 = read_wlan0_link();
+        let mut freqs: Vec<u32> = Vec::new();
+        let push_uniq = |list: &mut Vec<u32>, f: u32| {
+            if !list.contains(&f) {
+                list.push(f);
             }
         };
-
-        let mut freqs = Vec::new();
-        if let Some(f5) = read_wlan0_5ghz_freq() {
-            freqs.push(f5);
+        if let Some(f5) = wlan0.freq_mhz.filter(|&f| f >= 5000) {
+            // wlan0 is already on 5GHz: try same-channel 5GHz SCC (with matching BI + HT20) first,
+            // then immediately fall back to the independent 2.4GHz DBS MAC (Ch 6 / Ch 1).
+            push_uniq(&mut freqs, f5);
+            push_uniq(&mut freqs, 2437);
+            push_uniq(&mut freqs, 2412);
+            push_uniq(&mut freqs, 5745);
+        } else {
+            // wlan0 is idle or on 2.4GHz: 5GHz DBS MAC is completely free.
+            push_uniq(&mut freqs, 5745); // 5GHz Ch 149 (UNII-3 33dBm)
+            push_uniq(&mut freqs, 5805); // 5GHz Ch 161
+            push_uniq(&mut freqs, 2437); // 2.4GHz Ch 6 fallback
         }
-        if !freqs.contains(&5745) {
-            freqs.push(5745); // 5GHz Ch 149 (UNII-3 33dBm)
-        }
-        freqs.push(2437); // 2.4GHz Ch 6 fallback
 
         let mut started_info: Option<IwApInfo> = None;
         let mut last_cfg_err: Option<String> = None;
 
-        for freq in freqs {
+        for (attempt_idx, freq) in freqs.into_iter().enumerate() {
+            if attempt_idx > 0 {
+                self.run_async(wpa_remove_iface(CAR_AP_IFACE));
+                let _ = run_cmd("/usr/sbin/iw", &["dev", CAR_AP_IFACE, "del"]);
+                std::thread::sleep(Duration::from_millis(150));
+            }
+
+            let created = run_cmd(
+                "/usr/sbin/iw",
+                &["phy", "phy0", "interface", "add", CAR_AP_IFACE, "type", "managed", "addr", &ap_mac_str],
+            ) || run_cmd(
+                "/usr/sbin/iw",
+                &["phy", "phy0", "interface", "add", CAR_AP_IFACE, "type", "managed"],
+            ) || run_cmd(
+                "/usr/sbin/iw",
+                &["phy", "phy0", "interface", "add", CAR_AP_IFACE, "type", "__ap"],
+            );
+            if !created {
+                last_cfg_err = Some("iw phy0 创建虚拟热点网卡 ve-cp0 失败".to_owned());
+                continue;
+            }
+            let _ = run_cmd("/sbin/sysctl", &["-w", "net.ipv6.conf.ve-cp0.disable_ipv6=0"]);
+            let _ = run_cmd("/sbin/ip", &["link", "set", "dev", CAR_AP_IFACE, "up"]);
+
+            let if_path = match self.run_async(wpa_ensure_iface(CAR_AP_IFACE)) {
+                Ok(p) => p,
+                Err(e) => {
+                    last_cfg_err = Some(e);
+                    continue;
+                }
+            };
+
             let path_c = if_path.clone();
             let ssid_c = ssid_clean.to_owned();
             let pass_c = passphrase.to_owned();
+            let bi = wlan0.beacon_int;
+            let narrow_20mhz = wlan0.freq_mhz.is_some();
             if let Err(e) = self.run_async(async move {
-                wpa_configure_ap_dbus(&path_c, &ssid_c, &pass_c, freq).await
+                wpa_configure_ap_dbus(&path_c, &ssid_c, &pass_c, freq, bi, narrow_20mhz).await
             }) {
                 last_cfg_err = Some(e);
             }
-            for _ in 0..11 {
+            for _ in 0..14 {
                 std::thread::sleep(Duration::from_millis(200));
                 if let Some(info) = read_iw_ap_info(CAR_AP_IFACE) {
                     if info.is_ap && info.frequency_mhz > 0 {
@@ -932,7 +1018,7 @@ impl CarSoftApManager {
             }
             // Fallback via wpa_cli control socket if D-Bus AP setup did not transition to AP mode
             if wpa_configure_ap_cli(CAR_AP_IFACE, ssid_clean, passphrase, freq) {
-                for _ in 0..12 {
+                for _ in 0..10 {
                     std::thread::sleep(Duration::from_millis(200));
                     if let Some(info) = read_iw_ap_info(CAR_AP_IFACE) {
                         if info.is_ap && info.frequency_mhz > 0 {

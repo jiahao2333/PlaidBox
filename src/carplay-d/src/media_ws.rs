@@ -6,12 +6,18 @@
 //! so Chromium WebCodecs `VideoDecoder` (configured in Annex-B mode without `description`) decodes
 //! cleanly on the very first keyframe and recovers instantly on reconnect or D-gear fallback.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use bytes::{BufMut, Bytes, BytesMut};
 use cars_airplay::{AudioCodecKind, AudioFormat, AudioStreamId, MediaSink, VideoCodec};
 use parking_lot::{Mutex, RwLock};
+use symphonia::core::codecs::audio::well_known::CODEC_ID_AAC;
+use symphonia::core::codecs::audio::{AudioCodecParameters, AudioDecoder, AudioDecoderOptions};
+use symphonia::core::packet::PacketRef;
+use symphonia::core::units::{Duration, Timestamp};
+use symphonia::default::codecs::AacDecoder;
 use tokio::sync::broadcast;
 
 pub const WS_TAG_CODEC_CONFIG: u8 = 0x01;
@@ -37,10 +43,80 @@ pub struct VideoStatsSnapshot {
     pub audio_desc: String,
 }
 
+struct AacStreamDecoder {
+    sample_rate: u32,
+    channels: u16,
+    decoder: AacDecoder,
+    floats: Vec<f32>,
+}
+
+impl AacStreamDecoder {
+    fn new(sample_rate: u32, channels: u16) -> Result<Self, String> {
+        let mut params = AudioCodecParameters::new();
+        params
+            .for_codec(CODEC_ID_AAC)
+            .with_sample_rate(sample_rate)
+            .with_extra_data(audio_specific_config(sample_rate, channels).into());
+        let decoder = AacDecoder::try_new(&params, &AudioDecoderOptions::default())
+            .map_err(|e| format!("open AAC decoder: {e}"))?;
+        Ok(Self {
+            sample_rate,
+            channels,
+            decoder,
+            floats: Vec::new(),
+        })
+    }
+
+    fn decode_to_be_pcm(&mut self, payload: &[u8]) -> Result<Vec<u8>, String> {
+        if payload.is_empty() {
+            return Ok(Vec::new());
+        }
+        let packet = PacketRef::new(0, Timestamp::from(0i64), Duration::from(0u64), payload);
+        let decoded = self
+            .decoder
+            .decode_ref(&packet)
+            .map_err(|e| format!("AAC decode: {e}"))?;
+        decoded.copy_to_vec_interleaved(&mut self.floats);
+        let mut out = Vec::with_capacity(self.floats.len() * 2);
+        for &v in &self.floats {
+            let s = ((v * 32768.0) as i32).clamp(-32768, 32767) as i16;
+            out.extend_from_slice(&s.to_be_bytes());
+        }
+        Ok(out)
+    }
+}
+
+fn aac_frequency_index(sample_rate: u32) -> u8 {
+    match sample_rate {
+        96_000 => 0,
+        88_200 => 1,
+        64_000 => 2,
+        48_000 => 3,
+        44_100 => 4,
+        32_000 => 5,
+        24_000 => 6,
+        22_050 => 7,
+        16_000 => 8,
+        12_000 => 9,
+        11_025 => 10,
+        8_000 => 11,
+        7_350 => 12,
+        _ => 3,
+    }
+}
+
+fn audio_specific_config(sample_rate: u32, channels: u16) -> [u8; 2] {
+    let object_type: u16 = 2; // AAC-LC
+    let freq_idx = u16::from(aac_frequency_index(sample_rate));
+    let ch_cfg = channels.clamp(1, 7);
+    ((object_type << 11) | (freq_idx << 7) | (ch_cfg << 3)).to_be_bytes()
+}
+
 pub struct WebCodecsMediaSink {
     codec_state: RwLock<CachedCodec>,
     cached_idr: Mutex<Option<Bytes>>,
     recovery_cb: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+    aac_decoders: Mutex<HashMap<AudioStreamId, AacStreamDecoder>>,
     stream_active: AtomicBool,
     frames_total: AtomicU64,
     keyframes_total: AtomicU64,
@@ -61,6 +137,7 @@ impl WebCodecsMediaSink {
             }),
             cached_idr: Mutex::new(None),
             recovery_cb: Mutex::new(None),
+            aac_decoders: Mutex::new(HashMap::new()),
             stream_active: AtomicBool::new(false),
             frames_total: AtomicU64::new(0),
             keyframes_total: AtomicU64::new(0),
@@ -108,6 +185,8 @@ impl WebCodecsMediaSink {
     pub fn clear_stream(&self) {
         self.stream_active.store(false, Ordering::Release);
         *self.cached_idr.lock() = None;
+        self.aac_decoders.lock().clear();
+        *self.audio_desc.write() = String::new();
     }
 
     pub fn stats(&self) -> VideoStatsSnapshot {
@@ -225,14 +304,20 @@ impl MediaSink for WebCodecsMediaSink {
         }
     }
 
-    fn on_audio_started(&self, _id: &AudioStreamId, format: &AudioFormat, _first_sample: u32) {
+    fn on_audio_started(&self, id: &AudioStreamId, format: &AudioFormat, _first_sample: u32) {
+        self.aac_decoders.lock().remove(id);
+        let decoded_tag = if format.codec == AudioCodecKind::AacLc {
+            "->PCM"
+        } else {
+            ""
+        };
         *self.audio_desc.write() = format!(
-            "{:?} {}Hz {}ch ({})",
+            "{:?}{decoded_tag} {}Hz {}ch ({})",
             format.codec, format.sample_rate, format.channels, format.audio_type
         );
     }
 
-    fn on_audio_rtp(&self, _id: &AudioStreamId, format: &AudioFormat, rtp: &[u8], _sample: u32) {
+    fn on_audio_rtp(&self, id: &AudioStreamId, format: &AudioFormat, rtp: &[u8], _sample: u32) {
         if rtp.len() <= 12 {
             return;
         }
@@ -245,13 +330,64 @@ impl MediaSink for WebCodecsMediaSink {
         if payload.is_empty() {
             return;
         }
+        if format.codec == AudioCodecKind::Opus && payload.len() < 4 {
+            // Skip Opus DTX filler packets.
+            return;
+        }
+
+        let channels: u8 = format.channels.clamp(1, 2) as u8;
+        let stream_kind: u8 = if format.audio_type == "media" { 0 } else { 1 };
+
+        if format.codec == AudioCodecKind::AacLc {
+            let decoded_pcm = {
+                let mut map = self.aac_decoders.lock();
+                let need_init = match map.get(id) {
+                    Some(d) => d.sample_rate != format.sample_rate || d.channels != format.channels,
+                    None => true,
+                };
+                if need_init {
+                    match AacStreamDecoder::new(format.sample_rate, format.channels) {
+                        Ok(dec) => {
+                            map.insert(id.clone(), dec);
+                        }
+                        Err(_) => {
+                            map.remove(id);
+                        }
+                    }
+                }
+                match map.get_mut(id) {
+                    Some(dec) => match dec.decode_to_be_pcm(payload) {
+                        Ok(pcm) => Some(pcm),
+                        Err(_) => {
+                            map.remove(id);
+                            None
+                        }
+                    },
+                    None => None,
+                }
+            };
+            if let Some(pcm) = decoded_pcm {
+                if pcm.is_empty() {
+                    return;
+                }
+                let mut buf = BytesMut::with_capacity(8 + pcm.len());
+                buf.put_u8(WS_TAG_AUDIO_FRAME);
+                buf.put_u8(0); // LPCM 16-bit big-endian (decoded in Rust from AAC-LC)
+                buf.put_u8(channels);
+                buf.put_u8(stream_kind);
+                buf.put_u32(format.sample_rate);
+                buf.extend_from_slice(&pcm);
+                self.audio_packets_total.fetch_add(1, Ordering::Relaxed);
+                let _ = self.tx.send(buf.freeze());
+                return;
+            }
+        }
+
         let codec_id: u8 = match format.codec {
             AudioCodecKind::Lpcm => 0,
             AudioCodecKind::AacLc => 1,
             AudioCodecKind::Opus => 2,
         };
-        let channels: u8 = format.channels.clamp(1, 2) as u8;
-        let stream_kind: u8 = if format.audio_type == "media" { 0 } else { 1 };
         let mut buf = BytesMut::with_capacity(8 + payload.len());
         buf.put_u8(WS_TAG_AUDIO_FRAME);
         buf.put_u8(codec_id);
@@ -263,7 +399,9 @@ impl MediaSink for WebCodecsMediaSink {
         let _ = self.tx.send(buf.freeze());
     }
 
-    fn on_audio_stopped(&self, _id: &AudioStreamId) {}
+    fn on_audio_stopped(&self, id: &AudioStreamId) {
+        self.aac_decoders.lock().remove(id);
+    }
 }
 
 fn build_codec_packet(codec: VideoCodec, codec_str: &str) -> Bytes {
@@ -396,4 +534,38 @@ pub fn inspect_annex_b(data: &[u8], is_hevc: bool) -> (bool, bool) {
         }
     }
     (is_idr, has_sps)
+}
+
+/// Offline self-test verifying pure-Rust `symphonia` AAC-LC access-unit decoding to 16-bit big-endian LPCM.
+pub fn selftest_aac_decode() -> Result<(), String> {
+    // Two authentic 44.1 kHz stereo ADTS frames (440 Hz sine wave; frame 0 is encoder priming, frame 1 carries tone).
+    const ADTS_FRAMES: [&str; 2] = [
+        "fff1508014bffcde02004c61766336332e32342e3130300042589fffffffe000055b311c2f0419af555c71f522ee4924968dcb492222033b3b3d3aafe1fb504848495cd2532348cec0c6c18181818181818d83030303220606366c181912206366c181819122446cd9b06448914b29b372cb2c008402b084215ad4054405484056a8420ad6b084215ad484056b08420ad4056a8420ad4056b084215ad4400007c1f2000007",
+        "fff150800d1ffc2149eefffff456608e03658921afa9c69c6bfbbae1ae3561bfc49cbd618ccd2c5d5f9e0cd2aa07ce263fce7ea7f39fa9fcdea202230088f388bc07eecd9e11fd0df7789d04eb8ff094bfac678b9e89e2fa5084c413041ac107c00130000741d0e0",
+    ];
+    let mut dec = AacStreamDecoder::new(44_100, 2)?;
+    let mut last_pcm = Vec::new();
+    for (idx, frame_hex) in ADTS_FRAMES.iter().enumerate() {
+        let adts = hex::decode(frame_hex).map_err(|e| format!("hex decode frame {idx}: {e}"))?;
+        if adts.len() <= 7 {
+            return Err(format!("ADTS frame {idx} too short"));
+        }
+        let pcm = dec.decode_to_be_pcm(&adts[7..])?;
+        if pcm.len() != 1024 * 2 * 2 {
+            return Err(format!(
+                "frame {idx}: expected 4096 PCM bytes, got {}",
+                pcm.len()
+            ));
+        }
+        last_pcm = pcm;
+    }
+    let peak = last_pcm
+        .chunks_exact(2)
+        .map(|b| i16::from_be_bytes([b[0], b[1]]).unsigned_abs())
+        .max()
+        .unwrap_or(0);
+    if peak < 100 {
+        return Err(format!("decoded AAC frame 1 had near-zero peak amplitude ({peak})"));
+    }
+    Ok(())
 }
