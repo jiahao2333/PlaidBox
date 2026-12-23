@@ -489,12 +489,14 @@ fn run_single_loopback(use_ncm: bool) -> Result<usize, String> {
     Ok(st.frames_total as usize)
 }
 
-/// Runs the CLI `--self-test` verifying both Wired (`NcmNetStack`) and Wireless (`OsNetStack`) paths.
+/// Runs the CLI `--self-test` verifying Wired (`NcmNetStack`), Wireless (`OsNetStack`), and
+/// kernel-bypass `RawPacketMdns` under port 5353 `EADDRINUSE` conflict.
 pub fn run_cli_selftest() -> Result<String, String> {
     let wired_frames = run_single_loopback(true).map_err(|e| format!("wired loopback failed: {e}"))?;
     let wireless_frames = run_single_loopback(false).map_err(|e| format!("wireless loopback failed: {e}"))?;
+    crate::mdns_tesla::run_mdns_conflict_selftest().map_err(|e| format!("raw mdns conflict selftest failed: {e}"))?;
     Ok(format!(
-        "CARPLAY_SELFTEST_OK wired=pass({wired_frames}f) wireless=pass({wireless_frames}f) mfi=ecdsa-p256 hid=2finger"
+        "CARPLAY_SELFTEST_OK wired=pass({wired_frames}f) wireless=pass({wireless_frames}f) mdns5353=pass mfi=ecdsa-p256 hid=2finger"
     ))
 }
 

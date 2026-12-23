@@ -1,7 +1,7 @@
 {
     "carplay.native": {
         "title": "CarPlay",
-        "url": "http://127.0.0.1:49508/?v=1.0.5",
+        "url": "http://127.0.0.1:49508/?v=1.0.6",
         "platforms": [
             "infoz",
             "ice",
@@ -22,7 +22,9 @@
         "showInLauncher": true,
         "appIconIsVisibleExpression": "{true}",
         "allowInDrive": true,
-        "appAudioBehavior": "1",
+        "mediaCardDisplayAppName": true,
+        "disableVideoBlocking": true,
+        "showVideoIsLimitedNotification": false,
         "supportScrollWheelNavigation": false,
         "allowBackgroundAudioWhenDismissed": true,
         "canMaximizeAppWindow": true,

@@ -6,19 +6,20 @@
 //! Tesla Chromium network namespaces.
 
 mod bt_tesla;
+mod mdns_tesla;
 mod media_ws;
 mod mfi_store;
 mod netns;
 mod selftest;
 mod upstream_relay;
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::fs;
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use axum::Router;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
@@ -36,7 +37,6 @@ use cars_core::Closeable;
 use cars_core::net::{OsNetStack, ScopedAddress};
 use cars_crypto::OsRandom;
 use cars_iap2::Iap2WirelessSecurity;
-use cars_platform::{Mdns, MdnsEvent, MdnsService};
 use cars_session::carplay::config::CarPlayConfig;
 use cars_session::carplay::link::{CarPlayLinks, reporting_feedback};
 use cars_session::data::feed::NoPhoneDataTap;
@@ -51,13 +51,16 @@ use cars_session::wireless::bootstrap::{RETRY_DELAY_MILLIS as WIRELESS_RETRY_MS,
 use cars_session::wireless::parts::{DesktopParts, LastIphone};
 use cars_session::{SessionConfig, WifiConfig};
 use cars_usb::direct::DirectPairRecords;
-use cars_usb::{PairRecordSource, UsbDeviceHandle, UsbDeviceInfo, UsbError, UsbHost};
+use cars_usb::{
+    PairRecordSource, UsbConfigurationDesc, UsbDeviceHandle, UsbDeviceInfo, UsbError, UsbHost, UsbInterfaceHandle,
+};
 use futures_util::{SinkExt, StreamExt};
 use parking_lot::{Mutex, RwLock};
 use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
 
 use crate::bt_tesla::{TeslaBluezBluetooth, TeslaWirelessProbe, ensure_isolated_bluez, probe_tesla_wireless};
+use crate::mdns_tesla::TeslaSharedMdns;
 use crate::media_ws::{VideoStatsSnapshot, WebCodecsMediaSink};
 use crate::mfi_store::{MfiStatus, MfiStore, QrPortalStatus, UploadMfiPayload};
 use crate::netns::{NetnsStatus, spawn_multi_netns_acceptor};
@@ -94,6 +97,11 @@ pub struct CarPlayPrefs {
     pub tesla_bt_audio_bypass: bool,
     #[serde(default)]
     pub audio_migrated_v104: bool,
+    #[serde(default)]
+    pub res_migrated_v106: bool,
+    /// "contain" (1:1 aspect ratio, zero black bars at 16:10) | "fill" (stretch to fill viewport)
+    #[serde(default = "def_canvas_fit")]
+    pub canvas_fit: String,
     #[serde(default = "def_true")]
     pub statusbar_visible: bool,
     #[serde(default)]
@@ -110,9 +118,10 @@ pub struct CarPlayPrefs {
 
 fn def_mode() -> String { "auto".to_owned() }
 fn def_width() -> u32 { 1920 }
-fn def_height() -> u32 { 1080 }
+fn def_height() -> u32 { 1200 }
 fn def_fps() -> u32 { 60 }
 fn def_width_mm() -> u32 { 240 }
+fn def_canvas_fit() -> String { "contain".to_owned() }
 fn def_true() -> bool { true }
 
 impl Default for CarPlayPrefs {
@@ -126,6 +135,8 @@ impl Default for CarPlayPrefs {
             hevc: false,
             tesla_bt_audio_bypass: false,
             audio_migrated_v104: true,
+            res_migrated_v106: true,
+            canvas_fit: def_canvas_fit(),
             statusbar_visible: true,
             wifi_ssid: String::new(),
             wifi_passphrase: String::new(),
@@ -137,6 +148,22 @@ impl Default for CarPlayPrefs {
 }
 
 impl CarPlayPrefs {
+    fn sanitize(&mut self) -> bool {
+        let mut dirty = false;
+        let sw = self.width.clamp(800, 2560) & !1;
+        let sh = self.height.clamp(480, 1600) & !1;
+        if sw != self.width || sh != self.height {
+            self.width = sw;
+            self.height = sh;
+            dirty = true;
+        }
+        if self.canvas_fit != "contain" && self.canvas_fit != "fill" {
+            self.canvas_fit = "contain".to_owned();
+            dirty = true;
+        }
+        dirty
+    }
+
     fn load(path: &Path) -> Self {
         let mut p: Self = fs::read_to_string(path)
             .ok()
@@ -148,9 +175,15 @@ impl CarPlayPrefs {
             p.audio_migrated_v104 = true;
             dirty = true;
         }
-        if p.width != 1920 || p.height != 1080 {
-            p.width = 1920;
-            p.height = 1080;
+        if !p.res_migrated_v106 {
+            if (p.width == 1920 && p.height == 1080) || p.width < 800 || p.height < 480 {
+                p.width = 1920;
+                p.height = 1200;
+            }
+            p.res_migrated_v106 = true;
+            dirty = true;
+        }
+        if p.sanitize() {
             dirty = true;
         }
         if dirty {
@@ -182,134 +215,131 @@ struct UsbBusDevice {
     is_storage: bool,
 }
 
-// ---------------- Tesla Shared mDNS (Port 5353 Cross-UID SO_REUSEPORT Sharing) ----------------
+// ---------------- Resilient Tesla USB Host (Handles Plug Bounce, 0x52 Disconnect-on-Accept & Sysfs Settle) ----------------
 
-static MDNS_BIND_LOCK: Mutex<()> = Mutex::new(());
-
-fn find_udp_port_owner_uid(port: u16) -> Option<u32> {
-    let hex_suffix = format!(":{port:04X}");
-    for path in ["/proc/net/udp", "/proc/net/udp6"] {
-        let Ok(content) = fs::read_to_string(path) else { continue };
-        for line in content.lines().skip(1) {
-            let cols: Vec<&str> = line.split_whitespace().collect();
-            if cols.len() <= 7 {
-                continue;
-            }
-            if cols[1].to_ascii_uppercase().ends_with(&hex_suffix) {
-                if let Ok(uid) = cols[7].parse::<u32>() {
-                    if uid > 0 {
-                        return Some(uid);
-                    }
-                }
-            }
-        }
-    }
-    None
-}
-
-struct ThreadEuidGuard {
-    switched: bool,
-}
-
-impl ThreadEuidGuard {
-    fn enter_for_udp_port(port: u16) -> Self {
-        let is_root = unsafe { libc::geteuid() == 0 };
-        if !is_root {
-            return Self { switched: false };
-        }
-        if let Some(uid) = find_udp_port_owner_uid(port) {
-            let r = unsafe { libc::syscall(libc::SYS_setresuid, -1i32, uid as libc::uid_t, -1i32) };
-            if r == 0 {
-                return Self { switched: true };
-            }
-        }
-        Self { switched: false }
-    }
-}
-
-impl Drop for ThreadEuidGuard {
-    fn drop(&mut self) {
-        if self.switched {
-            unsafe {
-                let _ = libc::syscall(libc::SYS_setresuid, -1i32, 0 as libc::uid_t, -1i32);
-            }
-        }
-    }
-}
-
-struct TeslaSharedMdns {
-    inner: Arc<dyn Mdns>,
-}
-
-impl TeslaSharedMdns {
-    fn open() -> std::io::Result<Arc<dyn Mdns>> {
-        let inner = cars_platform::mdns()?;
-        Ok(Arc::new(Self { inner }))
-    }
-}
-
-impl Mdns for TeslaSharedMdns {
-    fn advertise(&self, service: &MdnsService) -> std::io::Result<Box<dyn Closeable>> {
-        let _lock = MDNS_BIND_LOCK.lock();
-        let _euid = ThreadEuidGuard::enter_for_udp_port(5353);
-        self.inner.advertise(service)
-    }
-
-    fn browse(
-        &self,
-        service_type: &str,
-        on_event: Arc<dyn Fn(MdnsEvent) + Send + Sync>,
-    ) -> std::io::Result<Box<dyn Closeable>> {
-        let _lock = MDNS_BIND_LOCK.lock();
-        let _euid = ThreadEuidGuard::enter_for_udp_port(5353);
-        self.inner.browse(service_type, on_event)
-    }
-}
-
-// ---------------- Resilient Tesla USB Host (Handles Plug Bounce & USB3->USB2 Fallback) ----------------
-
-fn authorize_apple_sysfs_devices() {
-    let Ok(rd) = fs::read_dir("/sys/bus/usb/devices") else { return };
+fn authorize_and_read_apple_sysfs() -> HashMap<String, String> {
+    let mut serials = HashMap::new();
+    let Ok(rd) = fs::read_dir("/sys/bus/usb/devices") else {
+        return serials;
+    };
     for entry in rd.flatten() {
         let fname = entry.file_name().to_string_lossy().to_string();
         if !fname.as_bytes().first().is_some_and(|b| b.is_ascii_digit()) || fname.contains(':') {
             continue;
         }
         let p = entry.path();
-        if read_sys_attr(&p, "idVendor").eq_ignore_ascii_case("05ac")
-            && read_sys_attr(&p, "authorized") == "0"
-        {
+        if !read_sys_attr(&p, "idVendor").eq_ignore_ascii_case("05ac") {
+            continue;
+        }
+        if read_sys_attr(&p, "authorized") == "0" {
             let _ = fs::write(p.join("authorized"), "1");
         }
+        if read_sys_attr(&p, "power/control") == "auto" {
+            let _ = fs::write(p.join("power/control"), "on");
+        }
+        let ser = read_sys_attr(&p, "serial");
+        if !ser.is_empty() {
+            let bus = read_sys_attr(&p, "busnum").parse::<u32>().ok();
+            let dev = read_sys_attr(&p, "devnum").parse::<u32>().ok();
+            if let (Some(b), Some(d)) = (bus, dev) {
+                serials.insert(format!("{b:03}:{d:03}"), ser.clone());
+                serials.insert(format!("{b}:{d:03}"), ser);
+            }
+        }
     }
+    serials
 }
 
 struct ResilientTeslaUsbHost {
     inner: Arc<dyn UsbHost>,
+    first_seen: Mutex<HashMap<String, Instant>>,
+    on_log: Arc<dyn Fn(String) + Send + Sync>,
 }
 
 impl ResilientTeslaUsbHost {
-    fn open_host() -> Result<Arc<dyn UsbHost>, UsbError> {
+    fn open_host(on_log: Arc<dyn Fn(String) + Send + Sync>) -> Result<Arc<dyn UsbHost>, UsbError> {
         let inner = cars_platform::usb_host()?;
-        Ok(Arc::new(Self { inner }))
+        Ok(Arc::new(Self {
+            inner,
+            first_seen: Mutex::new(HashMap::new()),
+            on_log,
+        }))
     }
 }
 
 impl UsbHost for ResilientTeslaUsbHost {
     fn devices(&self) -> Result<Vec<UsbDeviceInfo>, UsbError> {
-        authorize_apple_sysfs_devices();
-        self.inner.devices()
+        let mut serial_map = authorize_and_read_apple_sysfs();
+        let mut devs = self.inner.devices()?;
+
+        // Stabilize newly inserted Apple devices (~320ms) so plug-in contact bounce & sysfs serial
+        // attributes finish populating before IphoneUsbHost sends 0x52 or compares serials.
+        let now = Instant::now();
+        let apple_keys: Vec<String> = devs
+            .iter()
+            .filter(|d| d.vendor_id == 0x05ac)
+            .map(|d| d.key.clone())
+            .collect();
+        let need_settle = {
+            let mut seen = self.first_seen.lock();
+            seen.retain(|k, _| apple_keys.contains(k));
+            let mut wait_needed = false;
+            for d in &devs {
+                if d.vendor_id != 0x05ac {
+                    continue;
+                }
+                let first = *seen.entry(d.key.clone()).or_insert(now);
+                if first.elapsed() < Duration::from_millis(320) || d.serial.is_none() {
+                    wait_needed = true;
+                }
+            }
+            wait_needed
+        };
+
+        if need_settle {
+            let deadline = Instant::now() + Duration::from_millis(320);
+            while Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(80));
+                serial_map = authorize_and_read_apple_sysfs();
+                if let Ok(next) = self.inner.devices() {
+                    devs = next;
+                }
+                let all_have_serial = devs
+                    .iter()
+                    .filter(|d| d.vendor_id == 0x05ac)
+                    .all(|d| d.serial.is_some() || serial_map.contains_key(&d.key));
+                let all_old_enough = {
+                    let seen = self.first_seen.lock();
+                    devs.iter()
+                        .filter(|d| d.vendor_id == 0x05ac)
+                        .all(|d| seen.get(&d.key).is_some_and(|t| t.elapsed() >= Duration::from_millis(280)))
+                };
+                if all_have_serial && all_old_enough {
+                    break;
+                }
+            }
+        }
+
+        for d in &mut devs {
+            if d.vendor_id == 0x05ac && d.serial.is_none()
+                && let Some(ser) = serial_map.get(&d.key)
+            {
+                d.serial = Some(ser.clone());
+            }
+        }
+        Ok(devs)
     }
 
     fn open(&self, device: &UsbDeviceInfo) -> Result<Arc<dyn UsbDeviceHandle>, UsbError> {
-        authorize_apple_sysfs_devices();
-        match self.inner.open(device) {
-            Ok(h) => Ok(h),
+        let _ = authorize_and_read_apple_sysfs();
+        let raw_handle = match self.inner.open(device) {
+            Ok(h) => h,
             Err(UsbError::DeviceUnavailable(orig)) if device.vendor_id == 0x05ac => {
-                let deadline = std::time::Instant::now() + Duration::from_millis(2_500);
-                while std::time::Instant::now() < deadline {
+                let deadline = Instant::now() + Duration::from_millis(2_500);
+                let mut found_h = None;
+                while Instant::now() < deadline {
                     std::thread::sleep(Duration::from_millis(120));
-                    authorize_apple_sysfs_devices();
+                    let _ = authorize_and_read_apple_sysfs();
                     let Ok(devs) = self.inner.devices() else { continue };
                     let apple_devs: Vec<UsbDeviceInfo> = devs
                         .into_iter()
@@ -317,9 +347,7 @@ impl UsbHost for ResilientTeslaUsbHost {
                         .collect();
                     let candidate = apple_devs
                         .iter()
-                        .find(|cand| {
-                            device.serial.is_some() && cand.serial == device.serial
-                        })
+                        .find(|cand| device.serial.is_some() && cand.serial == device.serial)
                         .or_else(|| {
                             if device.serial.is_none() || apple_devs.len() == 1 {
                                 apple_devs.first()
@@ -327,15 +355,187 @@ impl UsbHost for ResilientTeslaUsbHost {
                                 None
                             }
                         });
-                    if let Some(cand) = candidate {
-                        if let Ok(h) = self.inner.open(cand) {
-                            return Ok(h);
+                    if let Some(cand) = candidate
+                        && let Ok(h) = self.inner.open(cand)
+                    {
+                        found_h = Some(h);
+                        break;
+                    }
+                }
+                match found_h {
+                    Some(h) => h,
+                    None => return Err(UsbError::DeviceUnavailable(orig)),
+                }
+            }
+            Err(e) => return Err(e),
+        };
+        Ok(Arc::new(ResilientTeslaUsbDevice {
+            inner: raw_handle,
+            host: self.inner.clone(),
+            on_log: self.on_log.clone(),
+        }))
+    }
+}
+
+struct ResilientTeslaUsbDevice {
+    inner: Arc<dyn UsbDeviceHandle>,
+    host: Arc<dyn UsbHost>,
+    on_log: Arc<dyn Fn(String) + Send + Sync>,
+}
+
+impl ResilientTeslaUsbDevice {
+    fn key_still_attached(&self, key: &str) -> bool {
+        self.host
+            .devices()
+            .map(|devs| devs.iter().any(|d| d.key == key && d.vendor_id == 0x05ac))
+            .unwrap_or(false)
+    }
+}
+
+impl UsbDeviceHandle for ResilientTeslaUsbDevice {
+    fn info(&self) -> UsbDeviceInfo {
+        self.inner.info()
+    }
+
+    fn configurations(&self) -> Result<Vec<UsbConfigurationDesc>, UsbError> {
+        self.inner.configurations()
+    }
+
+    fn active_configuration(&self) -> Result<u8, UsbError> {
+        self.inner.active_configuration()
+    }
+
+    fn set_configuration(&self, value: u8) -> Result<(), UsbError> {
+        let mut last_err = None;
+        for attempt in 0..3 {
+            match self.inner.set_configuration(value) {
+                Ok(()) => return Ok(()),
+                Err(e) => {
+                    last_err = Some(e);
+                    if attempt < 2 {
+                        std::thread::sleep(Duration::from_millis(120));
+                    }
+                }
+            }
+        }
+        Err(last_err.unwrap_or_else(|| UsbError::Protocol("set_configuration failed".into())))
+    }
+
+    fn control_in(
+        &self,
+        request_type: u8,
+        request: u8,
+        value: u16,
+        index: u16,
+        length: usize,
+        timeout_millis: u64,
+    ) -> Result<Vec<u8>, UsbError> {
+        // Apple CarPlay USB role-switch request (0xc0, 0x52, wValue=0, wIndex=4)
+        if request_type == 0xc0 && request == 0x52 && index == 0x0004 {
+            let key = self.inner.info().key;
+            let req_to = timeout_millis.max(1_500);
+            match self.inner.control_in(request_type, request, value, index, length, req_to) {
+                Ok(bytes) => {
+                    if bytes.is_empty() {
+                        return Ok(vec![0u8]);
+                    }
+                    return Ok(bytes);
+                }
+                Err(first_err) => {
+                    // On AMD Ryzen xHCI, iPhone often drops D+/D- immediately upon accepting 0x52
+                    // to re-enumerate into CarPlay NCM mode, causing usbfs to return -ENODEV/-EPROTO.
+                    std::thread::sleep(Duration::from_millis(200));
+                    if !self.key_still_attached(&key) {
+                        (self.on_log)(
+                            "[有线 USB] 检测到 iPhone 已接受 CarPlay 模式切换并断开重枚举，正在等待 NCM 通道上线..."
+                                .to_owned(),
+                        );
+                        return Ok(vec![0u8]);
+                    }
+                    // Device stayed attached: retry once to clear transient udev/gvfs EP0 contention
+                    std::thread::sleep(Duration::from_millis(150));
+                    match self.inner.control_in(request_type, request, value, index, length, req_to) {
+                        Ok(bytes) => {
+                            if bytes.is_empty() {
+                                return Ok(vec![0u8]);
+                            }
+                            return Ok(bytes);
+                        }
+                        Err(_) => {
+                            std::thread::sleep(Duration::from_millis(180));
+                            if !self.key_still_attached(&key) {
+                                (self.on_log)(
+                                    "[有线 USB] iPhone 已进入 CarPlay USB 重枚举阶段，等待重新接入...".to_owned(),
+                                );
+                                return Ok(vec![0u8]);
+                            }
+                            if self.inner.control_in(0xc0, 0x45, 0, 0, 4, 800).is_ok() {
+                                (self.on_log)(
+                                    "[有线 USB] iPhone 处于锁屏或「USB 配件受限」状态拒绝切换 CarPlay：请先解锁手机屏幕，若仍无反应可点「重置手套箱 USB 供电」免拔插重连"
+                                        .to_owned(),
+                                );
+                            }
+                            return Err(first_err);
                         }
                     }
                 }
-                Err(UsbError::DeviceUnavailable(orig))
             }
-            Err(e) => Err(e),
+        }
+        self.inner
+            .control_in(request_type, request, value, index, length, timeout_millis)
+    }
+
+    fn control_out(
+        &self,
+        request_type: u8,
+        request: u8,
+        value: u16,
+        index: u16,
+        data: &[u8],
+        timeout_millis: u64,
+    ) -> Result<(), UsbError> {
+        self.inner
+            .control_out(request_type, request, value, index, data, timeout_millis)
+    }
+
+    fn claim_interface(&self, number: u8) -> Result<Arc<dyn UsbInterfaceHandle>, UsbError> {
+        let mut last_err = None;
+        for attempt in 0..3 {
+            match self.inner.claim_interface(number) {
+                Ok(h) => return Ok(h),
+                Err(e) => {
+                    last_err = Some(e);
+                    if attempt < 2 {
+                        std::thread::sleep(Duration::from_millis(120));
+                    }
+                }
+            }
+        }
+        Err(last_err.unwrap_or_else(|| UsbError::DeviceUnavailable(format!("claim interface {number} failed"))))
+    }
+
+    fn close(&self) {
+        self.inner.close();
+    }
+}
+
+fn run_usb_power_bounded(arg: &str, max_wait: Duration) -> bool {
+    let Ok(mut child) = std::process::Command::new("/usr/bin/usb-power").arg(arg).spawn() else {
+        return false;
+    };
+    let deadline = Instant::now() + max_wait;
+    loop {
+        match child.try_wait() {
+            Ok(Some(st)) => return st.success(),
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return false;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            Err(_) => return false,
         }
     }
 }
@@ -380,11 +580,7 @@ impl RunningSupervisors {
         }
     }
 
-    fn stop_all(&mut self) {
-        if let Some(w) = self.wired.take() {
-            w.stop();
-            w.close();
-        }
+    fn stop_wireless(&mut self) {
         if let Some(wl) = self.wireless.take() {
             wl.stop();
             wl.close();
@@ -395,6 +591,14 @@ impl RunningSupervisors {
         if let Some(l) = self.lan_mdns_listener.take() {
             l.close();
         }
+    }
+
+    fn stop_all(&mut self) {
+        if let Some(w) = self.wired.take() {
+            w.stop();
+            w.close();
+        }
+        self.stop_wireless();
     }
 }
 
@@ -446,9 +650,10 @@ impl AppState {
 
     fn build_session_config(&self) -> SessionConfig {
         let p = self.prefs.read().clone();
-        let (w, h) = (1920i32, 1080i32);
+        let w = (p.width.clamp(800, 2560) & !1) as i32;
+        let h = (p.height.clamp(480, 1600) & !1) as i32;
         let mm_w = p.width_mm.clamp(120, 420) as i32;
-        let mm_h = ((mm_w as f64) * 1080.0 / 1920.0).round().max(80.0) as i32;
+        let mm_h = ((mm_w as f64) * (h as f64) / (w as f64)).round().max(80.0) as i32;
         let probe = probe_tesla_wireless();
         let ssid = if !p.wifi_ssid.trim().is_empty() {
             p.wifi_ssid.trim().to_owned()
@@ -538,7 +743,12 @@ impl AppState {
 
         // Step 1: Pure-software DirectUsb Wired CarPlay (`auto` or `wired`)
         if prefs.mode == "auto" || prefs.mode == "wired" {
-            match ResilientTeslaUsbHost::open_host() {
+            let st_usb_log = Arc::downgrade(self);
+            match ResilientTeslaUsbHost::open_host(Arc::new(move |msg| {
+                if let Some(st) = st_usb_log.upgrade() {
+                    st.log(msg);
+                }
+            })) {
                 Ok(usb_host) => {
                     let lockdown_dir = self.data_dir.join("lockdown");
                     let _ = fs::create_dir_all(&lockdown_dir);
@@ -604,6 +814,36 @@ impl AppState {
         }
 
         // Step 2: Pure-software Wireless CarPlay (`auto` or `wireless`)
+        self.start_wireless_locked(&mut sup, &prefs, &cfg, &mfi_auth);
+    }
+
+    /// Re-binds only the wireless AirPlay + mDNS / BlueZ supervisor (e.g. on Wi-Fi IP change or
+    /// USB Bluetooth dongle hotplug) without interrupting an active or handshaking wired USB session.
+    fn restart_wireless_only(self: &Arc<Self>) {
+        if self.selftest.is_running() {
+            return;
+        }
+        let prefs = self.prefs.read().clone();
+        if prefs.mode != "auto" && prefs.mode != "wireless" {
+            return;
+        }
+        let Some(mfi_auth) = self.mfi.authenticator() else {
+            return;
+        };
+        let cfg = self.build_session_config();
+        let mut sup = self.supervisors.lock();
+        sup.stop_wireless();
+        set_wireless_firewall(false);
+        self.start_wireless_locked(&mut sup, &prefs, &cfg, &mfi_auth);
+    }
+
+    fn start_wireless_locked(
+        self: &Arc<Self>,
+        sup: &mut RunningSupervisors,
+        prefs: &CarPlayPrefs,
+        cfg: &SessionConfig,
+        mfi_auth: &Arc<dyn cars_mfi::MfiAuthenticator>,
+    ) {
         if prefs.mode == "auto" || prefs.mode == "wireless" {
             let probe = probe_tesla_wireless();
             *self.last_wlan_ip.lock() = probe.wlan_ip.clone();
@@ -1299,17 +1539,11 @@ async fn api_usb_recover(State(st): State<Arc<AppState>>) -> Json<serde_json::Va
             msgs.push("已清除 usb_power_disabled 标志".to_owned());
         }
         if Path::new("/usr/bin/usb-power").exists() {
-            let on_ok = std::process::Command::new("/usr/bin/usb-power")
-                .arg("on")
-                .status()
-                .map(|s| s.success())
-                .unwrap_or(false);
-            let boost_ok = std::process::Command::new("/usr/bin/usb-power")
-                .arg("boost")
-                .status()
-                .map(|s| s.success())
-                .unwrap_or(false);
-            msgs.push(format!("usb-power on={on_ok} boost={boost_ok}"));
+            let off_ok = run_usb_power_bounded("off", Duration::from_secs(2));
+            std::thread::sleep(Duration::from_millis(700));
+            let on_ok = run_usb_power_bounded("on", Duration::from_secs(2));
+            let boost_ok = run_usb_power_bounded("boost", Duration::from_secs(3));
+            msgs.push(format!("VBUS 断电重上电 off={off_ok} on={on_ok} boost={boost_ok}"));
         } else {
             msgs.push("未发现 /usr/bin/usb-power（跳过硬件供电命令）".to_owned());
         }
@@ -1422,18 +1656,40 @@ async fn api_mfi_qr_portal(State(st): State<Arc<AppState>>, Json(req): Json<QrTo
 }
 
 async fn api_prefs_update(State(st): State<Arc<AppState>>, Json(mut new_prefs): Json<CarPlayPrefs>) -> Json<serde_json::Value> {
-    new_prefs.width = 1920;
-    new_prefs.height = 1080;
-    {
+    new_prefs.res_migrated_v106 = true;
+    new_prefs.sanitize();
+    let need_restart = {
         let mut p = st.prefs.write();
+        let session_changed = p.mode != new_prefs.mode
+            || p.width != new_prefs.width
+            || p.height != new_prefs.height
+            || p.fps != new_prefs.fps
+            || p.width_mm != new_prefs.width_mm
+            || p.hevc != new_prefs.hevc
+            || p.tesla_bt_audio_bypass != new_prefs.tesla_bt_audio_bypass
+            || p.wifi_ssid != new_prefs.wifi_ssid
+            || p.wifi_passphrase != new_prefs.wifi_passphrase
+            || p.iphone_bt_mac != new_prefs.iphone_bt_mac
+            || p.uart_bt_tty != new_prefs.uart_bt_tty
+            || p.upstream_ws_url != new_prefs.upstream_ws_url;
         *p = new_prefs.clone();
         p.save(&st.prefs_path);
-    }
+        session_changed
+    };
     st.log(format!(
-        "已更新配置: mode={} {}x{}@{}fps dpi={}mm hevc={} bt_bypass={}",
-        new_prefs.mode, new_prefs.width, new_prefs.height, new_prefs.fps, new_prefs.width_mm, new_prefs.hevc, new_prefs.tesla_bt_audio_bypass
+        "已更新配置: mode={} {}x{}@{}fps fit={} dpi={}mm hevc={} bt_bypass={}",
+        new_prefs.mode,
+        new_prefs.width,
+        new_prefs.height,
+        new_prefs.fps,
+        new_prefs.canvas_fit,
+        new_prefs.width_mm,
+        new_prefs.hevc,
+        new_prefs.tesla_bt_audio_bypass
     ));
-    st.restart_supervisors();
+    if need_restart {
+        st.restart_supervisors();
+    }
     write_heartbeat_and_statusbar(&st);
     Json(serde_json::json!({"ok": true, "prefs": new_prefs}))
 }
@@ -1604,9 +1860,9 @@ fn dispatch_key_action(st: &AppState, action: &str) {
         "knob_left" => ctrl.knob(KnobInput { wheel: -1, ..Default::default() }, true),
         "knob_right" => ctrl.knob(KnobInput { wheel: 1, ..Default::default() }, true),
         "siri" => ctrl.voice_assistant(),
-        "play_pause" => ctrl.media(MediaKey::PlayPause),
-        "next" => ctrl.media(MediaKey::Next),
-        "prev" => ctrl.media(MediaKey::Previous),
+        "play" | "pause" | "play_pause" => ctrl.media(MediaKey::PlayPause),
+        "next" | "seek_forward" => ctrl.media(MediaKey::Next),
+        "prev" | "seek_backward" => ctrl.media(MediaKey::Previous),
         _ => {}
     }
 }
@@ -1806,6 +2062,16 @@ async fn async_main() {
         "PlaidBox carplay-d v{VERSION} 启动 (pid={} port=:{CARPLAY_PORT})",
         std::process::id()
     ));
+    // Ensure glovebox USB port is powered on at startup (non-blocking)
+    std::thread::spawn(|| {
+        if Path::new("/var/etc/usb_power_disabled").exists() {
+            let _ = fs::remove_file("/var/etc/usb_power_disabled");
+        }
+        if Path::new("/usr/bin/usb-power").exists() {
+            let _ = run_usb_power_bounded("on", Duration::from_secs(2));
+            let _ = run_usb_power_bounded("boost", Duration::from_secs(2));
+        }
+    });
     state.restart_supervisors();
     write_heartbeat_and_statusbar(&state);
 
@@ -1816,10 +2082,11 @@ async fn async_main() {
             tokio::time::sleep(Duration::from_secs(3)).await;
             write_heartbeat_and_statusbar(&st_hb);
             let mode = st_hb.prefs.read().mode.clone();
+            let cur_transport = st_hb.connected_transport.read().clone();
             if (mode == "auto" || mode == "wireless")
                 && st_hb.mfi.status().ready
                 && !st_hb.selftest.is_running()
-                && *st_hb.connected_transport.read() == "none"
+                && cur_transport == "none"
             {
                 let probe_now = probe_tesla_wireless();
                 if !probe_now.usb_bt_dongles.is_empty() && probe_now.hci_adapters.is_empty() && probe_now.vhci_available {
@@ -1829,7 +2096,7 @@ async fn async_main() {
                     ));
                     if let Ok(Ok(msg)) = tokio::task::spawn_blocking(|| ensure_isolated_bluez(None)).await {
                         st_hb.log(format!("[无线蓝牙] {msg}"));
-                        st_hb.restart_supervisors();
+                        st_hb.restart_wireless_only();
                         continue;
                     }
                 }
@@ -1840,10 +2107,10 @@ async fn async_main() {
                 };
                 if changed {
                     st_hb.log(format!(
-                        "[无线] 检测到车机 Wi-Fi 地址变更为 {}，自动重绑无线 AirPlay 与 Bonjour...",
+                        "[无线] 检测到车机 Wi-Fi 地址变更为 {}，自动重绑无线 AirPlay 与 Bonjour（不影响有线 USB）...",
                         cur_ip.as_deref().unwrap_or("未连接")
                     ));
-                    st_hb.restart_supervisors();
+                    st_hb.restart_wireless_only();
                 }
             }
         }

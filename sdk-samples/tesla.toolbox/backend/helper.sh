@@ -1,19 +1,24 @@
 #!/bin/bash
-# PlaidBox Tesla Engineering Toolbox (tesla.toolbox) v1.1.0 — Real-Firmware L4 Backend Helper
+# PlaidBox Tesla Engineering Toolbox (tesla.toolbox) v1.1.1 — Real-Firmware L4 Backend Helper
 # Zero rootfs patch: all persistent state in /opt/games/var/WebApp.tesla.toolbox, all runtime in /run/appstore/toolbox-sshd
 set -euo pipefail
 
 # Pure-pipe jq wrapper for Tesla OS AppArmor (`usr.bin.jq` pure-pipe confinement)
 jq() {
-    local args=() files=() filter_seen=0 has_null_in=0
+    local args=() files=() filter_seen=0 has_null_in=0 has_raw_in=0
     while [ $# -gt 0 ]; do
         if [ "$filter_seen" -eq 0 ]; then
             case "$1" in
                 --arg|--argjson) args+=("$1" "${2:-}" "${3:-}"); shift 3 || break ;;
                 --indent)        args+=("$1" "${2:-}"); shift 2 || break ;;
                 --null-input)    has_null_in=1; args+=("$1"); shift ;;
+                --raw-input)     has_raw_in=1; args+=("$1"); shift ;;
                 --) shift; if [ $# -gt 0 ]; then args+=("$1"); filter_seen=1; shift; fi; while [ $# -gt 0 ]; do files+=("$1"); shift; done; break ;;
-                -?*) case "$1" in *n*) has_null_in=1 ;; esac; args+=("$1"); shift ;;
+                -?*)
+                    case "$1" in *n*) has_null_in=1 ;; esac
+                    case "$1" in *R*) has_raw_in=1 ;; esac
+                    args+=("$1"); shift
+                    ;;
                 *)   args+=("$1"); filter_seen=1; shift ;;
             esac
         else
@@ -31,7 +36,7 @@ jq() {
         else
             if { for f in "${files[@]}"; do /bin/cat -- "$f"; printf '\n'; done; } | /usr/bin/jq "${args[@]}" 9>&- | /bin/cat; then rc=0; else rc="${PIPESTATUS[1]:-1}"; [ "$rc" -ne 0 ] || rc=1; fi
         fi
-    elif [ "$has_null_in" -eq 1 ]; then
+    elif [ "$has_null_in" -eq 1 ] && [ "$has_raw_in" -eq 0 ]; then
         if printf '' | /usr/bin/jq "${args[@]}" 9>&- | /bin/cat; then rc=0; else rc="${PIPESTATUS[1]:-1}"; [ "$rc" -ne 0 ] || rc=1; fi
     else
         if /bin/cat | /usr/bin/jq "${args[@]}" 9>&- | /bin/cat; then rc=0; else rc="${PIPESTATUS[1]:-1}"; [ "$rc" -ne 0 ] || rc=1; fi
@@ -882,11 +887,25 @@ read_hw_json() {
         fi
     fi
 
-    v16="$(read_dv VehicleService VAPI_lvBatteryVoltage)"
-    if [ -z "$v16" ] || [ "$v16" = "<invalid>" ]; then
-        v16="$(read_dv CenterDisplay BMS_lvBatteryVoltage)"
-    fi
-    if [ -z "$v16" ] || [ "$v16" = "<invalid>" ]; then v16="--"; else v16="${v16} V"; fi
+    local lv_cand lv_raw
+    v16=""
+    for lv_cand in ETH_VC_LVBMS_packVoltage ETH_VC_LVBMS_sumCellVoltageFiltered ETH_VCBATT1_LVBMS_packVoltage VAPI_12VBatteryVoltage VAPI_batteryVoltage VAPI_lvBatteryVoltage; do
+        lv_raw=""
+        if [ -x /usr/local/bin/lv ]; then
+            lv_raw="$(timeout 1 /usr/local/bin/lv "$lv_cand" 1 2>/dev/null | tr -d '"\r\n ' || true)"
+        fi
+        if [ -z "$lv_raw" ] || [ "$lv_raw" = "<invalid>" ] || [ "$lv_raw" = "@invalid" ] || [ "$lv_raw" = "SNA" ]; then
+            lv_raw="$(read_dv CarServer "$lv_cand" | tr -d '"\r\n ')"
+        fi
+        if [ -z "$lv_raw" ] || [ "$lv_raw" = "<invalid>" ] || [ "$lv_raw" = "@invalid" ] || [ "$lv_raw" = "SNA" ]; then
+            lv_raw="$(read_dv VehicleService "$lv_cand" | tr -d '"\r\n ')"
+        fi
+        if [ -n "$lv_raw" ] && awk -v x="$lv_raw" 'BEGIN{exit !(x ~ /^[0-9]+(\.[0-9]+)?$/ && x+0 > 5.0 && x+0 < 25.0)}'; then
+            v16="$(awk -v x="$lv_raw" 'BEGIN{printf "%.2f V", x+0}')"
+            break
+        fi
+    done
+    [ -n "$v16" ] || v16="--"
 
     local cpu_model fw_ver
     cpu_model="$(awk -F: '/model name/ {gsub(/^[ \t]+/, "", $2); print $2; exit}' /proc/cpuinfo 2>/dev/null || echo 'x86_64')"
@@ -1081,7 +1100,7 @@ emit_full_status() {
       --argjson ota "$ota_j" --argjson hw "$hw_j" --argjson keys "$keys_j" \
       '{
         ok: true,
-        version: "1.1.0",
+        version: "1.1.1",
         message: $msg,
         gear: $gear,
         persist_modes: $persist_m,
@@ -1144,27 +1163,38 @@ do_dv_query() {
     local tmp_raw="$RT_DIR/dv_raw.$$"
     : > "$tmp_raw"
     if [ -x /usr/local/bin/ldvs ]; then
-        timeout 3 /usr/local/bin/ldvs CenterDisplay 2>/dev/null | /bin/cat >> "$tmp_raw" || true
-        if [ "$cat" = "VAPI" ] || [ "$cat" = "BMS" ] || [ "$cat" = "all" ] || [ "$star_only" = "true" ]; then
-            timeout 3 /usr/local/bin/ldvs VehicleService 2>/dev/null | tail -n +2 >> "$tmp_raw" || true
-        fi
+        # /usr/local/bin/ldvs queries com.tesla.Debug.get_data_values (single full-bus CSV dump);
+        # dbus-send --print-reply=literal prefixes line 1 with "   true   " before "Name,Value".
+        timeout 6 /usr/local/bin/ldvs 2>/dev/null | sed '1s/^[[:space:]]*true[[:space:]]\+//' > "$tmp_raw" || true
+    fi
+    if [ ! -s "$tmp_raw" ] && [ -x /usr/local/bin/get-local-dv ]; then
+        local fk fv
+        for fk in GUI_developerMode GUI_serviceMode GUI_serviceModePlus GUI_debugToolsMenu GUI_dasDebugOn GUI_factoryMode GUI_factoryModeLimitOverride GUI_softwareUpdateState GUI_softwareUpdateVersion GUI_shiftState VAPI_gear VAPI_12VBatteryVoltage ETH_VC_LVBMS_packVoltage BMS_nominalFullPackEnergy BMS_nominalEnergyRemaining; do
+            fv="$(read_dv CenterDisplay "$fk")"
+            if [ -z "$fv" ]; then fv="$(read_dv VehicleService "$fk")"; fi
+            if [ -z "$fv" ]; then fv="$(read_dv CarServer "$fk")"; fi
+            if [ -n "$fv" ]; then
+                printf '%s,%s\n' "$fk" "$fv" >> "$tmp_raw"
+            fi
+        done
     fi
 
     awk -v q="$q" -v cat="$cat" -v star_only="$star_only" -v star_csv="|${star_csv}|" '
     BEGIN { total=0; emitted=0 }
     {
+        gsub(/\r$/, "")
         pos = index($0, ",")
         if (pos <= 1) next
         k = substr($0, 1, pos - 1)
         v = substr($0, pos + 1)
-        if (k == "Name" || k ~ /^[[:space:]]*Name$/) next
+        gsub(/^[[:space:]]+|[[:space:]]+$/, "", k)
+        if (k == "" || k == "Name" || k ~ /^true[[:space:]]+Name$/) next
         if (seen[k]) next
         seen[k] = 1
-        gsub(/^[[:space:]]+|[[:space:]]+$/, "", k)
         is_star = (index(star_csv, "|" k "|") > 0) ? 1 : 0
         if (star_only == "true" && !is_star) next
         if (cat != "all" && cat != "star") {
-            if (index(k, cat "_") != 1) next
+            if (index(k, cat "_") != 1 && index(k, "ETH_" cat "_") != 1) next
         }
         if (q != "" && index(tolower(k), q) == 0 && index(tolower(v), q) == 0) next
         total++

@@ -254,6 +254,7 @@
 
 <div id="stage">
   <canvas id="cp-canvas"></canvas>
+  <audio id="cp-audio-el" autoplay playsinline style="display:none"></audio>
 </div>
 
 <div id="selftest-banner" class="selftest-banner">
@@ -356,7 +357,7 @@
         <button class="btn sm" data-mode="lan_relay" onclick="setMode('lan_relay')">局域网桥接</button>
       </div>
       <div class="hint" id="conn-guide">
-        • <b>有线零盒子（推荐 · 1080p 60fps + 车机音响）</b>：请将支持数据传输的 USB-A 数据线插入<b>副驾手套箱 USB-A 口</b>（中控扶手箱与后排 Type-C 均为纯充电口），解锁 iPhone 点「信任此电脑」即可直出车机音响，方向盘左滚轮正常调节音量；U 盘证书扫描与本地选择已自动优先适配 <code>/mnt/usb</code> 与 <code>/media</code>。<br>
+        • <b>有线零盒子（推荐 · 1920×1200 16:10 满屏 60fps + 车机音响）</b>：请将支持数据传输的 USB-A 数据线插入<b>副驾手套箱 USB-A 口</b>（中控扶手箱与后排 Type-C 均为纯充电口），解锁 iPhone 点「信任此电脑」即可满屏直出车机音响，方向盘左滚轮正常调节音量；若换线/锁屏后无反应，直接点右侧「重置手套箱 USB 供电」免拔插硬重连。<br>
         • <b>无线 CarPlay 说明（iOS 协议限制）</b>：苹果 iOS 要求无线 CarPlay <b>必须通过蓝牙 Classic RFCOMM (iAP2)</b> 由车机下发 Wi-Fi 凭据才会开启同网连接，有线 USB 会话与纯 Wi-Fi 广播都不会触发 iOS 自动同网回连。车机原厂蓝牙被 Tesla 闭源守护进程独占，但本机内核已内置 <code>/dev/vhci</code>——只需在手套箱分线器插一个 <b>¥15 免驱 USB 蓝牙棒（推荐 CSR8510 0a12:0001）</b>，引擎即自动桥接启动独立 BlueZ 无线引导。
       </div>
       <div class="hint" id="hw-probe-line" style="color:#a7f3d0"></div>
@@ -388,7 +389,14 @@
       <button class="btn sm" onclick="closeDrawer()">收起</button>
     </div>
 
-    <div class="sec-title">画面与图标密度（DPI）</div>
+    <div class="sec-title">分辨率与全屏填充（原车 16:10 零黑边）</div>
+    <div class="row">
+      <button class="btn sm res-opt" data-w="1920" data-h="1200" onclick="pickRes(1920,1200)">1920×1200 (16:10 满屏)</button>
+      <button class="btn sm res-opt" data-w="1792" data-h="1120" onclick="pickRes(1792,1120)">1792×1120 (16:10 均衡)</button>
+      <button class="btn sm res-opt" data-w="1920" data-h="1080" onclick="pickRes(1920,1080)">1920×1080 (16:9 标准)</button>
+      <button class="btn sm" id="btn-canvas-fit" onclick="toggleCanvasFit()">画面填充: 等比原画</button>
+    </div>
+    <div class="sec-title">图标密度（DPI）与解码</div>
     <div class="row">
       <button class="btn sm dpi-opt" data-mm="175" onclick="pickDpi(175)">4×3 大图标 (175mm)</button>
       <button class="btn sm dpi-opt" data-mm="240" onclick="pickDpi(240)">5×4 标准 (240mm)</button>
@@ -483,17 +491,115 @@
   let prefsDraft = null;
   let lastNightSent = null;
 
-  // ---- CarPlay Native Car-Speaker WebAudio + WebCodecs Audio Pipeline (WS tag 0x03) ----
+  // ---- CarPlay Native Car-Speaker WebAudio + <audio> MediaSession Bridge (WS tag 0x03) ----
+  const audioEl = document.getElementById('cp-audio-el');
   let audioCtx = null;
+  let mediaStreamDest = null;
+  let keepaliveSource = null;
+  let btBypassActive = false;
+  let mediaSessionBound = false;
+  let virtualMediaPlaying = true;
+  let lastMediaKeyAction = '';
+  let lastMediaKeyAt = 0;
   let audioPacketsRx = 0;
   let audioNextTime = [0, 0]; // [0]=media, [1]=voice/alert
   const audioDecoders = new Map(); // streamKind -> { key, dec, tsUs }
   const AAC_RATES = [96000, 88200, 64000, 48000, 44100, 32000, 24000, 22050, 16000, 12000, 11025, 8000, 7350];
 
+  function sendMediaKey(action) {
+    const now = performance.now();
+    const isPlayToggle = (a) => a === 'play' || a === 'pause' || a === 'play_pause';
+    const sameGroup = (action === lastMediaKeyAction) || (isPlayToggle(action) && isPlayToggle(lastMediaKeyAction));
+    const windowMs = isPlayToggle(action) ? 160 : 120;
+    if (sameGroup && (now - lastMediaKeyAt) < windowMs) return;
+    lastMediaKeyAction = action;
+    lastMediaKeyAt = now;
+    sendWsJson({ type: 'key', action });
+  }
+
   function updateAudioUnlockPill() {
     if (!audioUnlockPill) return;
-    const needTap = audioPacketsRx > 0 && (!audioCtx || audioCtx.state !== 'running');
+    const needTap = !btBypassActive && audioPacketsRx > 0 && (!audioCtx || audioCtx.state !== 'running');
     audioUnlockPill.classList.toggle('show', needTap);
+  }
+
+  function resumeAudioBridge() {
+    if (btBypassActive || !audioEl || !mediaStreamDest) return;
+    try {
+      if (audioEl.srcObject !== mediaStreamDest.stream) {
+        audioEl.srcObject = mediaStreamDest.stream;
+      }
+      audioEl.muted = false;
+      audioEl.volume = 1.0;
+      if (audioEl.paused) {
+        const p = audioEl.play();
+        if (p && typeof p.then === 'function') {
+          p.then(() => updateAudioUnlockPill()).catch(() => updateAudioUnlockPill());
+        }
+      }
+    } catch (_) {}
+  }
+
+  function setupMediaSession() {
+    if (btBypassActive || !('mediaSession' in navigator)) return;
+    try {
+      if (!mediaSessionBound) {
+        mediaSessionBound = true;
+        if (typeof MediaMetadata !== 'undefined') {
+          try {
+            navigator.mediaSession.metadata = new MediaMetadata({
+              title: 'Apple CarPlay',
+              artist: 'PlaidBox 车载互联',
+              album: 'CarPlay',
+            });
+          } catch (_) {}
+        }
+        const bind = (act, fn) => {
+          try { navigator.mediaSession.setActionHandler(act, fn); } catch (_) {}
+        };
+        bind('play', () => {
+          virtualMediaPlaying = true;
+          try { navigator.mediaSession.playbackState = 'playing'; } catch (_) {}
+          resumeAudioBridge();
+          sendMediaKey('play');
+        });
+        bind('pause', () => {
+          virtualMediaPlaying = false;
+          try { navigator.mediaSession.playbackState = 'paused'; } catch (_) {}
+          setTimeout(resumeAudioBridge, 20);
+          sendMediaKey('pause');
+        });
+        bind('previoustrack', () => sendMediaKey('prev'));
+        bind('nexttrack', () => sendMediaKey('next'));
+        bind('seekbackward', () => sendMediaKey('prev'));
+        bind('seekforward', () => sendMediaKey('next'));
+      }
+      navigator.mediaSession.playbackState = virtualMediaPlaying ? 'playing' : 'paused';
+    } catch (_) {}
+  }
+
+  function syncBtBypassMediaState(bypass) {
+    const next = !!bypass;
+    if (next === btBypassActive) return;
+    btBypassActive = next;
+    if (btBypassActive) {
+      try { if (audioEl && !audioEl.paused) audioEl.pause(); } catch (_) {}
+      if ('mediaSession' in navigator) {
+        try { navigator.mediaSession.playbackState = 'none'; } catch (_) {}
+      }
+    } else if (audioCtx && audioCtx.state === 'running') {
+      resumeAudioBridge();
+      setupMediaSession();
+    }
+    updateAudioUnlockPill();
+  }
+
+  if (audioEl) {
+    audioEl.addEventListener('pause', () => {
+      if (!btBypassActive && audioCtx && audioCtx.state === 'running') {
+        setTimeout(resumeAudioBridge, 25);
+      }
+    });
   }
 
   window.ensureAudioReady = (fromGesture) => {
@@ -502,10 +608,36 @@
       if (!AC) return null;
       if (!audioCtx) {
         audioCtx = new AC({ latencyHint: 'interactive' });
-        audioCtx.onstatechange = () => updateAudioUnlockPill();
+        audioCtx.onstatechange = () => {
+          if (audioCtx && audioCtx.state === 'running' && !btBypassActive) {
+            resumeAudioBridge();
+            setupMediaSession();
+          }
+          updateAudioUnlockPill();
+        };
+      }
+      if (!mediaStreamDest && typeof audioCtx.createMediaStreamDestination === 'function') {
+        mediaStreamDest = audioCtx.createMediaStreamDestination();
+        const kaBuf = audioCtx.createBuffer(1, audioCtx.sampleRate || 48000, audioCtx.sampleRate || 48000);
+        const kaCh = kaBuf.getChannelData(0);
+        for (let i = 0; i < kaCh.length; i++) kaCh[i] = 0.00002;
+        keepaliveSource = audioCtx.createBufferSource();
+        keepaliveSource.buffer = kaBuf;
+        keepaliveSource.loop = true;
+        keepaliveSource.connect(mediaStreamDest);
+        keepaliveSource.start();
       }
       if (audioCtx.state === 'suspended') {
-        audioCtx.resume().then(() => updateAudioUnlockPill()).catch(() => updateAudioUnlockPill());
+        audioCtx.resume().then(() => {
+          if (!btBypassActive) {
+            resumeAudioBridge();
+            setupMediaSession();
+          }
+          updateAudioUnlockPill();
+        }).catch(() => updateAudioUnlockPill());
+      } else if (audioCtx.state === 'running' && !btBypassActive) {
+        resumeAudioBridge();
+        setupMediaSession();
       }
       if (fromGesture && audioCtx.state === 'running') {
         updateAudioUnlockPill();
@@ -518,7 +650,33 @@
     window.addEventListener(evName, () => window.ensureAudioReady(true), { passive: true, capture: true });
   });
 
+  window.addEventListener('keydown', (e) => {
+    if (btBypassActive) return;
+    const k = e.key || '';
+    if (k === 'MediaPlayPause') {
+      e.preventDefault();
+      sendMediaKey('play_pause');
+    } else if (k === 'MediaPlay') {
+      e.preventDefault();
+      virtualMediaPlaying = true;
+      if ('mediaSession' in navigator) { try { navigator.mediaSession.playbackState = 'playing'; } catch (_) {} }
+      sendMediaKey('play');
+    } else if (k === 'MediaPause') {
+      e.preventDefault();
+      virtualMediaPlaying = false;
+      if ('mediaSession' in navigator) { try { navigator.mediaSession.playbackState = 'paused'; } catch (_) {} }
+      sendMediaKey('pause');
+    } else if (k === 'MediaTrackPrevious') {
+      e.preventDefault();
+      sendMediaKey('prev');
+    } else if (k === 'MediaTrackNext') {
+      e.preventDefault();
+      sendMediaKey('next');
+    }
+  });
+
   function schedulePcmChannels(channelArrays, sampleRate, streamKind) {
+    if (btBypassActive) return;
     const ctxAudio = window.ensureAudioReady(false);
     if (!ctxAudio || ctxAudio.state !== 'running') {
       updateAudioUnlockPill();
@@ -533,7 +691,26 @@
     }
     const src = ctxAudio.createBufferSource();
     src.buffer = abuf;
-    src.connect(ctxAudio.destination);
+    const useMediaBridge = !!(mediaStreamDest && audioEl && !audioEl.paused && !audioEl.muted);
+    if (useMediaBridge) {
+      src.connect(mediaStreamDest);
+    } else {
+      src.connect(ctxAudio.destination);
+      resumeAudioBridge();
+    }
+    if (streamKind === 0 && !virtualMediaPlaying) {
+      const ch0 = channelArrays[0];
+      let audible = false;
+      for (let i = 0; i < frames; i += 32) {
+        if (Math.abs(ch0[i]) > 0.001) { audible = true; break; }
+      }
+      if (audible) {
+        virtualMediaPlaying = true;
+        if ('mediaSession' in navigator) {
+          try { navigator.mediaSession.playbackState = 'playing'; } catch (_) {}
+        }
+      }
+    }
     const k = streamKind === 1 ? 1 : 0;
     const now = ctxAudio.currentTime;
     let startAt = audioNextTime[k];
@@ -705,6 +882,8 @@
     runtimeForceSoftware,
     audioPacketsRx,
     audioCtxState: audioCtx ? audioCtx.state : 'uninitialized',
+    mediaBridgeActive: !!(audioEl && !audioEl.paused),
+    mediaPlaybackState: ('mediaSession' in navigator && navigator.mediaSession.playbackState) || 'none',
     phase: lastStatus ? lastStatus.phase : 'INIT',
   });
 
@@ -856,6 +1035,7 @@
     ws.onopen = () => {
       updatePill('引擎已连接 (:49530)', 'blue');
       syncNightMode();
+      window.ensureAudioReady(false);
     };
     ws.onmessage = (ev) => {
       if (typeof ev.data === 'string') return;
@@ -892,10 +1072,22 @@
     return -1;
   }
 
+  let canvasFitMode = 'contain'; // 'contain' | 'fill'
+
+  function applyCanvasFit(mode) {
+    canvasFitMode = mode === 'fill' ? 'fill' : 'contain';
+    canvas.style.objectFit = canvasFitMode;
+  }
+
   function mapClientToNorm(clientX, clientY) {
     const r = canvas.getBoundingClientRect();
+    if (canvasFitMode === 'fill') {
+      const x = Math.max(0, Math.min(1, (clientX - r.left) / Math.max(1, r.width)));
+      const y = Math.max(0, Math.min(1, (clientY - r.top) / Math.max(1, r.height)));
+      return { x, y };
+    }
     const cw = canvas.width || r.width || 1920;
-    const ch = canvas.height || r.height || 1080;
+    const ch = canvas.height || r.height || 1200;
     const scale = Math.min(r.width / cw, r.height / ch);
     const drawW = cw * scale;
     const drawH = ch * scale;
@@ -968,9 +1160,10 @@
       t.onmessage = (ev) => {
         try {
           const msg = JSON.parse(ev.data);
-          const nm = msg.msg_type || msg.type || '';
+          const nm = msg.method || msg.msg_type || msg.type || '';
           if (nm === 'DayModeChanged') {
-            const isDay = msg.value === true || msg.dayMode === true || msg.isDay === true;
+            const p = msg.params || msg;
+            const isDay = p.mode === 'day' || p.value === true || p.dayMode === true || p.isDay === true;
             teslaDarkMode = !isDay;
             syncNightMode();
           }
@@ -1074,12 +1267,13 @@
     });
   }
 
-  const UI_VERSION = '1.0.5';
+  const UI_VERSION = '1.0.6';
 
   async function pollStatus() {
     try {
       const st = await apiFetch('/api/status');
       lastStatus = st;
+      syncBtBypassMediaState(!!(st.prefs && st.prefs.tesla_bt_audio_bypass));
       if (!prefsDraft) prefsDraft = Object.assign({}, st.prefs);
 
       if (st.version && st.version !== UI_VERSION && sessionStorage.getItem('pb_cp_reloaded') !== st.version) {
@@ -1175,9 +1369,12 @@
 
       if (!st.video.stream_active && !st.selftest_running && hasLiveVideo) {
         hasLiveVideo = false;
+        measuredFps = 0;
+        document.getElementById('stat-fps').textContent = 'FPS: 0';
         idleScreen.classList.remove('hidden');
         fabGear.classList.remove('dimmed');
       }
+      applyCanvasFit(st.prefs.canvas_fit || 'contain');
 
       document.querySelectorAll('#mode-btns button').forEach((b) => {
         b.classList.toggle('active', b.dataset.mode === st.prefs.mode);
@@ -1190,6 +1387,15 @@
 
   function refreshDrawerButtons() {
     if (!prefsDraft) return;
+    document.querySelectorAll('.res-opt').forEach((b) => {
+      b.classList.toggle('active', Number(b.dataset.w) === Number(prefsDraft.width) && Number(b.dataset.h) === Number(prefsDraft.height));
+    });
+    const fitBtn = document.getElementById('btn-canvas-fit');
+    if (fitBtn) {
+      const isFill = prefsDraft.canvas_fit === 'fill';
+      fitBtn.textContent = isFill ? '画面填充: 强制铺满全屏' : '画面填充: 原比例满屏';
+      fitBtn.classList.toggle('active', isFill);
+    }
     document.querySelectorAll('.dpi-opt').forEach((b) => {
       b.classList.toggle('active', Number(b.dataset.mm) === Number(prefsDraft.width_mm));
     });
@@ -1228,6 +1434,14 @@
     document.getElementById('drawer-mask').classList.remove('open');
     scheduleDimUi();
   };
+  window.pickRes = (w, h) => { if (prefsDraft) { prefsDraft.width = w; prefsDraft.height = h; refreshDrawerButtons(); } };
+  window.toggleCanvasFit = () => {
+    if (prefsDraft) {
+      prefsDraft.canvas_fit = prefsDraft.canvas_fit === 'fill' ? 'contain' : 'fill';
+      applyCanvasFit(prefsDraft.canvas_fit);
+      refreshDrawerButtons();
+    }
+  };
   window.pickDpi = (mm) => { if (prefsDraft) { prefsDraft.width_mm = mm; refreshDrawerButtons(); } };
   window.pickFps = (f) => { if (prefsDraft) { prefsDraft.fps = f; refreshDrawerButtons(); } };
   window.toggleHevc = () => { if (prefsDraft) { prefsDraft.hevc = !prefsDraft.hevc; refreshDrawerButtons(); } };
@@ -1250,11 +1464,15 @@
 
   const DEFAULT_PREFS = {
     mode: 'auto',
+    width: 1920,
+    height: 1200,
     width_mm: 240,
     fps: 60,
     hevc: false,
     tesla_bt_audio_bypass: false,
     audio_migrated_v104: true,
+    res_migrated_v106: true,
+    canvas_fit: 'contain',
     statusbar_visible: true,
     wifi_ssid: '',
     wifi_passphrase: '',
@@ -1642,6 +1860,7 @@
 
   connectWs();
   connectTesla9010();
+  window.ensureAudioReady(false);
   pollStatus();
   setInterval(pollStatus, 2000);
 })();

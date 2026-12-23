@@ -17,7 +17,7 @@
     "subtitle_off": "车主 SSH 服务已停止",
     "default_enabled": true
   },
-  "version": "1.1.0",
+  "version": "1.1.1",
   "min_store_version": "2.8.0",
   "glyph": "TB",
   "color": "linear-gradient(135deg,#e11d48,#2563eb)",
@@ -58,5 +58,5 @@
       "portrait"
     ]
   },
-  "changelog": "v1.1.0 重磅升级：1) 新增「OTA 升级管控」专页，支持三层零补丁停止拉取系统固件 OTA（zen-updater/updater-envoy 挂起 + iptables 按 UID 阻断外网拉取 + 自动取消夜间预约唤醒）及独立开关地图/游戏更新拦截；2) 新增「安全清理已下载 OTA 包」工具，具备原厂 gostaged/in-syncterm/P 档刷写态联锁保护，精准释放固件暂存空间并清除更新角标；3) 升级全量开关持久化引擎，所有 SSH、OTA 拦截、防休眠及工程/场景模式统一持久化至 /opt/games/var，重启激活、S3 唤醒或重载桌面后自动恢复。"
+  "changelog": "v1.1.1 实车探针修复：1) 修复 AppArmor jq 管道包装器在 jq -Rn 时误清空标准输入导致「DataValue 探针」始终显示 0 项信号的问题，并将全量 ldvs 采集优化为单次读取、自动清理 dbus-send literal 头部前缀与按 ETH_ 前缀兼容检索；2) 修复 AMD Ryzen 16V 锂电 / 12V 低压电瓶电压读取（适配 ETH_VC_LVBMS_packVoltage / ETH_VC_LVBMS_sumCellVoltageFiltered / VAPI_12VBatteryVoltage 等实车信号名），告别显示 --。"
 }
