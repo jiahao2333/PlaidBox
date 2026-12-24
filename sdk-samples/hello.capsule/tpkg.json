@@ -1,0 +1,59 @@
+{
+  "schema": "tesla-tpkg/v2",
+  "app_id": "hello.capsule",
+  "name": "顶栏胶囊与开关示例",
+  "launcher_title_ascii": "Hello HUD",
+  "summary": "免重启 QtCar 无头 L4 插件示范：展示顶栏微胶囊渲染、快捷开关中心与锁句柄隔离最佳实践",
+  "category": "tools",
+  "type": "webapp",
+  "surfaces": [
+    "statusbar",
+    "switch"
+  ],
+  "version": "1.0.0",
+  "glyph": "顶栏",
+  "color": "linear-gradient(135deg,#2563eb,#06b6d4)",
+  "permission_level": "L4",
+  "permissions": [
+    "net.internet",
+    "vehicle.bridge_9010",
+    "vehicle.dv_read",
+    "fs.usb_media",
+    "fs.persistent_rw",
+    "host.root_exec",
+    "host.companion_service"
+  ],
+  "runtime": {
+    "allow_in_drive": false,
+    "network_mode": "internet",
+    "allowed_domains": [],
+    "cgroup_memory_mb": 512
+  },
+  "compatibility": {
+    "platforms": [
+      "infoz",
+      "ice"
+    ],
+    "fw_min": "2024.14",
+    "fw_max": "",
+    "min_chromium": 0,
+    "vehicles": [
+      "3",
+      "y",
+      "s",
+      "x",
+      "ct"
+    ],
+    "orientations": [
+      "landscape",
+      "portrait"
+    ]
+  },
+  "changelog": "初始版本",
+  "switch_meta": {
+    "title": "顶栏胶囊与开关示例",
+    "subtitle_on": "已开启运行中",
+    "subtitle_off": "已关闭",
+    "default_enabled": true
+  }
+}

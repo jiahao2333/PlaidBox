@@ -1,5 +1,9 @@
 # PlaidBox（Tesla INFOZ 第三方应用商店 v2.5）：多形态生态、多版本分流、P0 并发与内网防劫持加固指南
 
+> [!IMPORTANT]
+> **合规前提（Tesla Root Access Program）**：请确保你已通过特斯拉官方 **Tesla Root Access Program** 合法获得本车专属授权访问证书后再部署或开发测试。最新开发指南请优先阅读 [车机软件开发完全指南](APP_DEVELOPMENT_GUIDE_CN.md) 与 [第三方源快速新建指南](THIRD_PARTY_REPO_QUICKSTART_CN.md)。
+
+
 > **架构原则**：在保持 **100% 零根分区补丁（Zero SquashFS Write）、零二进制修改（Zero Binary Patch）、仅 2 条纯 WebApp 内存挂载一键可逆回滚** 的前提下，全面聚焦 **多形态纯 Chromium + 无头插件生态（`surfaces` 任意组合：`dock` / `statusbar` / `switch`）+ 顶栏快捷开关中心 & 实时胶囊（`plaidbox-statusbar`）+ L4 Root 伴生后台服务**，非底栏插件免重启 `QtCar` 秒级热装，天然跨 AMD Ryzen（`infoz`）与 Intel Atom（`ice`）平台。
 
 ---
@@ -8,7 +12,7 @@
 
 在 Tesla INFOZ 车机上，普通 `minijail0 + Kafel` 沙箱会拦掉 `socket`、`clone3`、`epoll_pwait2`、`/media` 访问等大量系统调用，导致 Go / Rust / SDL2 / 模拟器或车机诊断工具直接闪退。
 
-v2.3 控制器（[appstore-ctl.sh](file:///Users/chenjiahao/Downloads/Tesla_OS_On_QEMU/2026/realcar-appstore/releases/2.3.0/bin/appstore-ctl.sh)）、纯 C11 守护进程（[appstore_daemon.c](file:///Users/chenjiahao/Downloads/Tesla_OS_On_QEMU/2026/src/appstore_daemon.c)）与顶栏多胶囊/快捷开关守护进程（[plaidbox_statusbar.c](file:///Users/chenjiahao/Downloads/Tesla_OS_On_QEMU/2026/src/plaidbox_statusbar.c)）内置了 **L1 ~ L4 四级纯 Chromium & 无头插件混合执行引擎**（自 v2.2 起已正式退役第三方原生 X11 游戏槽位包）；车主可在安装抽屉或“已装”页随时升降任意应用的权限等级：
+v2.3 控制器（[appstore-ctl.sh](../realcar-appstore/bin/appstore-ctl.sh)）、纯 C11 守护进程（[appstore_daemon.c](../src/appstore_daemon.c)）与顶栏多胶囊/快捷开关守护进程（[plaidbox_statusbar.c](../src/plaidbox_statusbar.c)）内置了 **L1 ~ L4 四级纯 Chromium & 无头插件混合执行引擎**（自 v2.2 起已正式退役第三方原生 X11 游戏槽位包）；车主可在安装抽屉或“已装”页随时升降任意应用的权限等级：
 
 | 权限等级 | 网页应用（WebApp）执行环境 | 典型适用场景 |
 | :--- | :--- | :--- |
@@ -33,7 +37,7 @@ v2.3 控制器（[appstore-ctl.sh](file:///Users/chenjiahao/Downloads/Tesla_OS_O
 
 ## 二、4 条命令自制高权限应用并发布为自定义第三方源
 
-使用本仓库自带的零依赖开发者工具 [tesla_app_sdk.py](file:///Users/chenjiahao/Downloads/Tesla_OS_On_QEMU/2026/sdk/tesla_app_sdk.py)（仅需 Python 3 标准库 + `openssl`）：
+使用本仓库自带的零依赖开发者工具 [tesla_app_sdk.py](../sdk/tesla_app_sdk.py)（仅需 Python 3 标准库 + `openssl`）：
 
 ### 第 1 步：生成你的第三方软件源 ECDSA P-256 签名密钥
 
@@ -85,16 +89,7 @@ v2.3 控制器（[appstore-ctl.sh](file:///Users/chenjiahao/Downloads/Tesla_OS_O
 </script>
 ```
 
-#### 形态 B：L3 / L4 原生 X11 应用（C / C++ / Go / Rust / SDL2 / 模拟器）
-
-```bash
-./2026/sdk/tesla_app_sdk.py init-native mygame \
-  -o ./workspace \
-  --title-ascii "MyGame" \
-  --name-zh "我的原生工具" \
-  --level L4
-# 将编译好的 Linux x86_64 ELF（推荐 -march=x86-64，最高符号 <= GLIBC_2.34）放入 ./workspace/mygame/bin/mygame
-```
+#### 形态 B（已退役说明）：原生 X11 槽位包自 v2.2 起已正式退役，请统一采用纯 Chromium WebApp + L4 伴生服务架构（详见 [APP_DEVELOPMENT_GUIDE_CN.md](APP_DEVELOPMENT_GUIDE_CN.md)）。
 
 #### 形态 C：纯 L4 宿主机后台常驻服务（无界面，例如内网穿透 / 遥测转发 / 局域网媒体服务）
 
@@ -129,7 +124,7 @@ v2.3 控制器（[appstore-ctl.sh](file:///Users/chenjiahao/Downloads/Tesla_OS_O
 
 ## 三、实车部署、热自升级与一键回滚命令速查
 
-发布包位于：[plaidbox-infoz-cn-v2.5.tar.gz](file:///Users/chenjiahao/Downloads/Tesla_OS_On_QEMU/2026/dist/plaidbox-infoz-cn-v2.5.tar.gz)（`844 KB`，含 `2.5.0` 完整运行时、官方源与极客源离线签名包镜像及全部 P0 安全加固，纯 `x86-64`、`max GLIBC=2.34`、`bad_simd=0`、`keys=0`、`symlinks=0`）。
+发布包位于：[plaidbox-infoz-cn-v2.5.tar.gz](../scripts/build_release.py)（`844 KB`，含 `2.5.0` 完整运行时、官方源与极客源离线签名包镜像及全部 P0 安全加固，纯 `x86-64`、`max GLIBC=2.34`、`bad_simd=0`、`keys=0`、`symlinks=0`）。
 
 ```bash
 # 1. 部署 v2.5.0 到实车或本地 QEMU（自动激活零补丁内存挂载并重启 QtCar）
@@ -151,7 +146,7 @@ v2.3 控制器（[appstore-ctl.sh](file:///Users/chenjiahao/Downloads/Tesla_OS_O
 
 ### 1. 开机自动激活 + 双层物理防变砖安全阀
 
-PlaidBox v2.1 提供独立的免补丁实车开机入口脚本 [plaidbox-boot-hook.sh](file:///Users/chenjiahao/Downloads/Tesla_OS_On_QEMU/2026/realcar-appstore/bin/plaidbox-boot-hook.sh)（内部调用 `appstore-ctl.sh boot-enable`），严格遵循**“先判安全阀、再计数落盘、最后才挂载”**的防变砖设计：
+PlaidBox v2.1 提供独立的免补丁实车开机入口脚本 [plaidbox-boot-hook.sh](../realcar-appstore/bin/plaidbox-boot-hook.sh)（内部调用 `appstore-ctl.sh boot-enable`），严格遵循**“先判安全阀、再计数落盘、最后才挂载”**的防变砖设计：
 
 - **安全阀 #1 · 连续启动异常自动熔断（`2/2`）**：
   - 每次 `boot-enable` 在挂载任何 RAM Overlay 之前，先把 `/opt/games/usr/appstore/state/autostart.json` 中的 `crash_count` 加 `1` 并 `sync` 落盘。
@@ -195,7 +190,7 @@ PlaidBox v2.1 提供独立的免补丁实车开机入口脚本 [plaidbox-boot-ho
 - **官方 Researcher SSH 车的内核 `XPin` 与运行特点**：
   - 实车通过官方 `sshd`（`192.168.90.200`）激活 PlaidBox 时，`appstore-daemon` 与 L4 伴生服务天然继承 `/etc/exceptions.xpin` 中 `inherit /usr/sbin/sshd` 的执行豁免权；原生 X11 槽位中 `/etc/exceptions.xpin` 已原生放行 `teardrop` 与 `lime`。
   - 日常锁车休眠（S3 Suspend-to-RAM）不断电、挂载常驻不掉；仅在双滚轮硬重启或 OTA 重启后，通过官方 SSH 执行一次 `/bin/bash /opt/games/usr/appstore/bin/plaidbox-boot-hook.sh && sv restart qtcar` 即可 3 秒完整恢复。
-- 关于为何量产熔断车无法用 `/sbin/run-overlay` 或改造 `/opt` 原车应用自启的完整固件逆向证据，详见 [TESLA_REAL_CAR_APPSTORE_GUIDE_CN.md](file:///Users/chenjiahao/Downloads/Tesla_OS_On_QEMU/2026/docs/TESLA_REAL_CAR_APPSTORE_GUIDE_CN.md) 第 5 节。
+- 关于为何量产熔断车无法用 `/sbin/run-overlay` 或改造 `/opt` 原车应用自启的完整固件逆向证据，详见 [TESLA_REAL_CAR_APPSTORE_GUIDE_CN.md](TESLA_REAL_CAR_APPSTORE_GUIDE_CN.md) 第 5 节。
 
 ---
 
@@ -209,7 +204,7 @@ PlaidBox v2.1 提供独立的免补丁实车开机入口脚本 [plaidbox-boot-ho
 
 ### 2. 方案 1：系统顶部状态栏实时胶囊守护进程（`plaidbox-statusbar v2.2.2`）与 `zerotier.one v1.1.0`
 
-- **架构原理**：纯 C11 + `libX11` + `evdev` 守护进程 [plaidbox_statusbar.c](file:///Users/chenjiahao/Downloads/Tesla_OS_On_QEMU/2026/src/plaidbox_statusbar.c)（`~47 KB`、`max_GLIBC = 2.34`、`bad_simd = 0`）：
+- **架构原理**：纯 C11 + `libX11` + `evdev` 守护进程 [plaidbox_statusbar.c](../src/plaidbox_statusbar.c)（`~47 KB`、`max_GLIBC = 2.34`、`bad_simd = 0`）：
   - **零补丁合成白名单**：窗口设置 `WM_NAME = "TeslaTest"`，天然命中实车原厂 `/etc/compton/center-display.conf` 合成白名单。
   - **原厂级矢量排版与零溢出**：运行时 `dlopen` 实车自带 `/usr/lib/libcairo.so.2`，自动调用 Tesla 原厂 **`Universal Sans` + `Noto Sans CJK SC`** 抗锯齿矢量字体渲染中英文，绘制前通过 `cairo_text_extents` 精确测量像素宽并按 UTF-8 字符边界自动省略截断，杜绝任何文字溢出。
   - **原生状态栏动态碰撞避让（防遮挡位置箭头/隐私横幅）**：通过 `dlopen` 加载 `/usr/lib/libXcomposite.so.1`（实车读取 `QtCar` 离屏窗口缓冲，台架回退扫描根窗口），每 `350ms` 扫描 `x = 750..1780` 顶部状态栏区域：
@@ -237,7 +232,7 @@ PlaidBox v2.1 提供独立的免补丁实车开机入口脚本 [plaidbox-boot-ho
     -o ./2026/docs/REPO_COMPATIBILITY_REPORT_CN.md \
     --json ./2026/docs/repo-compatibility-report.json
   ```
-  完整审计报告见 [REPO_COMPATIBILITY_REPORT_CN.md](file:///Users/chenjiahao/Downloads/Tesla_OS_On_QEMU/2026/docs/REPO_COMPATIBILITY_REPORT_CN.md)。
+  完整审计报告见 [REPO_COMPATIBILITY_REPORT_CN.md](REPO_COMPATIBILITY_REPORT_CN.md)。
 
 ---
 

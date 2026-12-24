@@ -1,0 +1,21 @@
+#!/bin/bash
+# PlaidBox Headless StatusBar + Switch Starter Companion Loop (L4)
+set -euo pipefail
+exec 6>&- 7>&- 8>&- 9>&- 2>/dev/null || true
+
+APP_ID="hello.capsule"
+SVC_DIR="/run/appstore/services/${APP_ID}"
+HELPER="/opt/games/usr/appstore/services/${APP_ID}/backend/helper.sh"
+[ -f "$HELPER" ] || HELPER="/opt/games/usr/appstore/webapps/${APP_ID}/backend/helper.sh"
+mkdir -p "$SVC_DIR"
+
+trap 'rm -f "/run/appstore/statusbar/${APP_ID}.json"; exit 0' TERM INT
+
+while true; do
+    if [ -f "$HELPER" ]; then
+        /bin/bash "$HELPER" switch-status >/dev/null 2>&1 || true
+    fi
+    printf '{"ok":true,"pid":%d,"ts":%d}\n' "$$" "$(date +%s)" > "${SVC_DIR}/heartbeat.json.tmp" \
+        && mv -f "${SVC_DIR}/heartbeat.json.tmp" "${SVC_DIR}/heartbeat.json"
+    sleep 5
+done

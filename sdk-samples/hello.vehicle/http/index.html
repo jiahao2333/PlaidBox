@@ -1,0 +1,93 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,user-scalable=no">
+<title>Hello Car · PlaidBox L3 SDK Starter</title>
+<style>
+  :root {
+    --bg: #0b1120; --card: rgba(30,41,59,.78); --border: rgba(255,255,255,.12);
+    --text: #f1f5f9; --muted: #94a3b8; --accent: #3b82f6; --ok: #10b981;
+  }
+  body.day { --bg: #f1f5f9; --card: rgba(255,255,255,.92); --border: rgba(15,23,42,.12); --text: #0f172a; --muted: #475569; }
+  * { box-sizing: border-box; }
+  body { margin: 0; padding: 28px; font-family: -apple-system, BlinkMacSystemFont, "Noto Sans CJK SC", sans-serif; background: var(--bg); color: var(--text); }
+  .wrap { max-width: 980px; margin: 0 auto; display: grid; gap: 18px; }
+  .card { background: var(--card); border: 1px solid var(--border); border-radius: 16px; padding: 20px; }
+  h1 { margin: 0 0 6px; font-size: 24px; }
+  p.sub { margin: 0; color: var(--muted); font-size: 14px; }
+  .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 12px; margin-top: 14px; }
+  .kv { padding: 14px; border-radius: 12px; border: 1px solid var(--border); }
+  .kv .k { font-size: 12px; color: var(--muted); }
+  .kv .v { font-size: 20px; font-weight: 700; margin-top: 4px; font-family: ui-monospace, monospace; }
+  button { background: var(--accent); color: #fff; border: 0; border-radius: 10px; padding: 10px 18px; font-size: 14px; cursor: pointer; }
+  pre { margin: 12px 0 0; padding: 14px; border-radius: 12px; background: rgba(0,0,0,.35); overflow: auto; font-size: 13px; color: #e2e8f0; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div class="card">
+    <h1>Hello Car · PlaidBox L3 开发示例</h1>
+    <p class="sub">展示纯 Chromium WebApp 如何接入原厂 ws://localhost:9010 车辆事件与 PlaidBox Host Bridge API（零系统根分区补丁）。</p>
+    <div class="grid">
+      <div class="kv"><div class="k">权限等级 / 平台</div><div class="v" id="permVal">加载中...</div></div>
+      <div class="kv"><div class="k">车型与固件版本</div><div class="v" id="fwVal">--</div></div>
+      <div class="kv"><div class="k">当前档位 (VAPI_gear)</div><div class="v" id="gearVal">--</div></div>
+      <div class="kv"><div class="k">WS :9010 状态</div><div class="v" id="wsVal">连接中...</div></div>
+    </div>
+  </div>
+  <div class="card">
+    <button id="refreshBtn" type="button">刷新车辆 DataValue 与硬件画像</button>
+    <pre id="out">点击按钮或等待初始化...</pre>
+  </div>
+</div>
+<script src="./appstore-bridge.js"></script>
+<script>
+const $ = (id) => document.getElementById(id);
+
+async function refreshBridge() {
+  if (!window.TeslaAppStoreBridge) {
+    $('out').textContent = '未检测到 TeslaAppStoreBridge（请在 PlaidBox 车机环境中打开，或确认权限 >= L3）。';
+    return;
+  }
+  try {
+    const [info, prof, theme, dv] = await Promise.all([
+      window.TeslaAppStoreBridge.getSystemInfo(),
+      window.TeslaAppStoreBridge.getVehicleProfile(),
+      window.TeslaAppStoreBridge.getUiTheme(),
+      window.TeslaAppStoreBridge.readDataValues(['VAPI_gear', 'GUI_locale', 'GUI_temperatureUnits']),
+    ]);
+    const vp = (prof && prof.vehicle_profile) || {};
+    const ut = (theme && theme.ui_theme) || {};
+    document.body.classList.toggle('day', ut.effective_theme === 'day' || ut.vehicle_theme === 'day');
+    $('permVal').textContent = `${info.permission_level || 'L1'} · ${vp.platform || 'infoz'}`;
+    $('fwVal').textContent = `Model ${(vp.vehicle_model || '?').toUpperCase()} · v${vp.firmware_version || '?'}`;
+    $('gearVal').textContent = (dv && dv.values && dv.values.VAPI_gear) || '--';
+    $('out').textContent = JSON.stringify({ info, vehicle_profile: vp, ui_theme: ut, data_values: dv && dv.values }, null, 2);
+  } catch (err) {
+    $('out').textContent = 'Bridge 调用失败: ' + String(err && err.message ? err.message : err);
+  }
+}
+
+function connectVehicleWs() {
+  try {
+    const ws = new WebSocket('ws://localhost:9010');
+    ws.onopen = () => { $('wsVal').textContent = '已连接'; };
+    ws.onclose = () => { $('wsVal').textContent = '未连接'; };
+    ws.onmessage = (ev) => {
+      try {
+        const msg = JSON.parse(ev.data);
+        if (msg && msg.name === 'VAPI_gear' && msg.value) $('gearVal').textContent = String(msg.value);
+      } catch (_) {}
+    };
+  } catch (_) {
+    $('wsVal').textContent = '不可用';
+  }
+}
+
+$('refreshBtn').addEventListener('click', refreshBridge);
+connectVehicleWs();
+refreshBridge();
+</script>
+</body>
+</html>

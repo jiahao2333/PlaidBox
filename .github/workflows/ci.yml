@@ -13,59 +13,41 @@ permissions:
 
 jobs:
   build-and-audit:
-    name: Security Audit, C11 Build (GLIBC<=2.34 / Zero-AVX2) & Package
+    name: Security Audit, C11 Build (GLIBC<=2.34 / Zero-AVX2) & SDK Smoke Test
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v4
 
-      - name: Security Audit (Zero Private Keys & Zero AppleDouble)
+      - name: Security & Open-Source Hygiene Audit (Zero Keys, AppleDouble, Local Paths)
         run: |
           python3 - <<'PY'
-          import os, subprocess
+          import os, re, subprocess
           files = subprocess.check_output(["git", "ls-files"], text=True).splitlines()
+          local_path_re = re.compile(rb"/Users/[A-Za-z0-9_-]+")
           for f in files:
               assert not f.endswith(".key"), f"Private key committed: {f}"
               assert not os.path.basename(f).startswith("._"), f"AppleDouble committed: {f}"
+              assert os.path.basename(f) != ".DS_Store", f".DS_Store committed: {f}"
               if os.path.isfile(f) and os.path.getsize(f) < 5 * 1024 * 1024:
                   data = open(f, "rb").read()
                   marker = b"PRIVATE" + b" KEY-----"
                   assert marker not in data, f"Private key material found in: {f}"
+                  assert not local_path_re.search(data), f"Hardcoded local /Users/ path in: {f}"
           print(f"SECURITY_AUDIT_PASS ({len(files)} tracked files)")
           PY
 
       - name: Lint SDK, Shell, Installer & Car WebApp JS
         run: |
           python3 -m py_compile sdk/tesla_app_sdk.py scripts/build_release.py
-          bash -n src/build_binaries.sh
-          bash -n scripts/build_tailscale_bin.sh
-          bash -n scripts/build_carplay_bin.sh
-          bash -n scripts/install.sh
-          bash -n realcar-appstore/bin/appstore-ctl.sh
-          bash -n realcar-appstore/bin/plaidbox-boot-hook.sh
-          bash -n realcar-appstore/releases/*/bin/appstore-ctl.sh
-          for s in realcar-appstore/releases/*/bin/*.sh; do bash -n "$s"; done
-          bash -n sdk-samples/root.cockpit/service/run
-          bash -n sdk-samples/root.cockpit/backend/helper.sh
-          bash -n sdk-samples/tesla.toolbox/service/run
-          bash -n sdk-samples/tesla.toolbox/backend/helper.sh
-          bash -n sdk-samples/sys.hud/service/run
-          bash -n sdk-samples/sys.hud/backend/helper.sh
-          bash -n sdk-samples/zerotier.one/service/run
-          bash -n sdk-samples/zerotier.one/backend/helper.sh
-          bash -n sdk-samples/tailscale.vpn/service/run
-          bash -n sdk-samples/tailscale.vpn/backend/helper.sh
-          bash -n sdk-samples/carplay.native/service/run
-          bash -n sdk-samples/carplay.native/backend/helper.sh
+          for sh in src/build_binaries.sh scripts/install.sh realcar-appstore/bin/*.sh realcar-appstore/releases/*/bin/*.sh sdk-samples/*/service/run sdk-samples/*/backend/helper.sh; do
+            [ -f "$sh" ] || continue
+            bash -n "$sh"
+            echo "BASH_OK: $sh"
+          done
           python3 - <<'PY'
-          import re, subprocess, tempfile, os
-          for p in (
-              "realcar-appstore/webapps/appstore.hub/http/index.html",
-              "sdk-samples/root.cockpit/http/index.html",
-              "sdk-samples/tesla.toolbox/http/index.html",
-              "sdk-samples/zerotier.one/http/index.html",
-              "sdk-samples/tailscale.vpn/http/index.html",
-              "sdk-samples/carplay.native/http/index.html",
-          ):
+          import glob, os, re, subprocess, tempfile
+          targets = ["realcar-appstore/webapps/appstore.hub/http/index.html"] + sorted(glob.glob("sdk-samples/*/http/index.html"))
+          for p in targets:
               txt = open(p, encoding="utf-8").read()
               for sc in re.findall(r"<script(?![^>]*src=)[^>]*>(.*?)</script>", txt, flags=re.S):
                   with tempfile.NamedTemporaryFile("w", suffix=".js", delete=False) as tf:
@@ -77,7 +59,7 @@ jobs:
               print(f"JS_OK: {p}")
           PY
 
-      - name: Compile C11 Vehicle Daemons (x86_64 AMD/Intel Generic)
+      - name: Compile C11 Store Core Daemons (x86_64 AMD/Intel Generic)
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y -qq --no-install-recommends libx11-dev
@@ -94,7 +76,7 @@ jobs:
 
           python3 - <<'PY'
           import re, subprocess
-          for name in ("appstore-daemon", "plaidbox-statusbar", "cockpit-d"):
+          for name in ("appstore-daemon", "plaidbox-statusbar"):
               path = f"/tmp/pb-bins/{name}"
               syms = subprocess.check_output(["objdump", "-T", path], text=True)
               vers = sorted(set(re.findall(r"GLIBC_(\d+)\.(\d+)", syms)), key=lambda x: (int(x[0]), int(x[1])))
@@ -107,97 +89,60 @@ jobs:
               print(f"BINARY_AUDIT_PASS [{name}]: max_glibc=GLIBC_{max_v[0]}.{max_v[1]}, bad_isa=0")
           PY
 
-      - name: Set up Go 1.24 for Combined Multicall Tailscale Build
-        uses: actions/setup-go@v5
-        with:
-          go-version: '1.24'
-          cache: false
-
-      - name: Cache Combined Static Tailscale Binary (v1.82.5, x86-64-v1)
-        uses: actions/cache@v4
-        with:
-          path: /tmp/ts-ci-bin/tailscaled
-          key: tailscale-multicall-v1.82.5-amd64-v1
-
-      - name: Cache Static Rust carplay-d Binary (x86_64-musl)
-        uses: actions/cache@v4
-        with:
-          path: /tmp/cp-ci-bin/carplay-d
-          key: carplay-d-musl-${{ hashFiles('src/carplay-d/**', 'scripts/build_carplay_bin.sh') }}
-
-      - name: Smoke Test Developer SDK Pack & Static Signed Repo Build
+      - name: Smoke Test Developer SDK Pack, Init & Signed Static Repo Build
         run: |
+          set -euo pipefail
           TMP=$(mktemp -d)
-          curl -fsSL "https://download.zerotier.com/debian/bookworm/pool/main/z/zerotier-one/zerotier-one_1.16.2_amd64.deb" -o "$TMP/zt.deb"
-          dpkg-deb -x "$TMP/zt.deb" "$TMP/zt-root"
-          install -D -m 755 "$TMP/zt-root/usr/sbin/zerotier-one" sdk-samples/zerotier.one/bin/zerotier-one
-          strip --strip-unneeded sdk-samples/zerotier.one/bin/zerotier-one || true
-          sdk-samples/zerotier.one/bin/zerotier-one -v
-          bash scripts/build_tailscale_bin.sh /tmp/ts-ci-bin/tailscaled
-          install -D -m 755 /tmp/ts-ci-bin/tailscaled sdk-samples/tailscale.vpn/bin/tailscaled
-          sdk-samples/tailscale.vpn/bin/tailscaled --version | head -n 2
-          if [ ! -x /tmp/cp-ci-bin/carplay-d ]; then
-            sudo apt-get install -y -qq --no-install-recommends musl-tools
-            rustup update stable --no-self-update || true
-            rustup target add x86_64-unknown-linux-musl
-            bash scripts/build_carplay_bin.sh /tmp/cp-ci-bin/carplay-d
-          fi
-          install -D -m 755 /tmp/cp-ci-bin/carplay-d sdk-samples/carplay.native/bin/carplay-d
-          sdk-samples/carplay.native/bin/carplay-d --version
-          sdk-samples/carplay.native/bin/carplay-d --self-test
           python3 sdk/tesla_app_sdk.py keygen -o "$TMP/keys" --name ci
-          python3 sdk/tesla_app_sdk.py pack sdk-samples/root.cockpit -o "$TMP/pkgs" --sign-key "$TMP/keys/ci.key"
-          python3 sdk/tesla_app_sdk.py pack sdk-samples/tesla.toolbox -o "$TMP/pkgs" --sign-key "$TMP/keys/ci.key"
-          python3 sdk/tesla_app_sdk.py pack sdk-samples/sys.hud -o "$TMP/pkgs" --sign-key "$TMP/keys/ci.key"
-          python3 sdk/tesla_app_sdk.py pack sdk-samples/zerotier.one -o "$TMP/pkgs" --sign-key "$TMP/keys/ci.key"
-          python3 sdk/tesla_app_sdk.py pack sdk-samples/tailscale.vpn -o "$TMP/pkgs" --sign-key "$TMP/keys/ci.key"
-          python3 sdk/tesla_app_sdk.py pack sdk-samples/carplay.native -o "$TMP/pkgs" --sign-key "$TMP/keys/ci.key"
-          rm -rf sdk-samples/zerotier.one/bin sdk-samples/tailscale.vpn/bin sdk-samples/carplay.native/bin
+          python3 sdk/tesla_app_sdk.py init-webapp demo.app -o "$TMP/ws" --title-ascii "Demo App" --name-zh "测试应用" --level L3 --surfaces dock
+          python3 sdk/tesla_app_sdk.py init-service demo.svc -o "$TMP/ws" --name-zh "测试后台服务"
+          python3 sdk/tesla_app_sdk.py pack sdk-samples/hello.vehicle -o "$TMP/pkgs" --sign-key "$TMP/keys/ci.key"
+          python3 sdk/tesla_app_sdk.py pack sdk-samples/hello.capsule -o "$TMP/pkgs" --sign-key "$TMP/keys/ci.key"
+          python3 sdk/tesla_app_sdk.py pack "$TMP/ws/demo.app" -o "$TMP/pkgs" --sign-key "$TMP/keys/ci.key"
           python3 sdk/tesla_app_sdk.py repo-build "$TMP/pkgs" -o "$TMP/repo" \
             --repo-id ci-test --repo-name "CI Test Repo" --base-url "https://example.invalid/repo" \
             --sign-key "$TMP/keys/ci.key"
+          python3 sdk/tesla_app_sdk.py repo-report "$TMP/repo/index.json" -o "$TMP/report.md"
           test -s "$TMP/repo/index.json"
           test -s "$TMP/repo/index.json.sig"
+          test -s "$TMP/report.md"
           rm -rf "$TMP"
+          echo "SDK_SMOKE_PASS"
 
       - name: Build Reproducible Car Release Bundle
-        id: pkg
+        id: build_rel
         run: |
-          if [ "${GITHUB_REF_TYPE}" = "tag" ]; then
+          if [[ "${GITHUB_REF_NAME:-}" =~ ^v[0-9] ]]; then
             VER="${GITHUB_REF_NAME#v}"
           else
             VER="$(cat realcar-appstore/current_version | tr -d ' \r\n')"
           fi
           echo "version=${VER}" >> "$GITHUB_OUTPUT"
           python3 scripts/build_release.py --version "${VER}" --bin-dir /tmp/pb-bins --out-dir dist
-          cp /tmp/pb-bins/appstore-daemon /tmp/pb-bins/plaidbox-statusbar /tmp/pb-bins/cockpit-d dist/
+          cp /tmp/pb-bins/appstore-daemon /tmp/pb-bins/plaidbox-statusbar dist/
           ls -lh dist/
 
       - name: Upload Build & Release Artifacts
+        if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
         continue-on-error: true
         uses: actions/upload-artifact@v4
         with:
-          name: plaidbox-release-v${{ steps.pkg.outputs.version }}
-          path: dist/
-          retention-days: 3
+          name: plaidbox-v${{ steps.build_rel.outputs.version }}
+          path: |
+            dist/plaidbox-infoz-cn-v*.tar.gz
+            dist/plaidbox-infoz-cn-v*.tar.gz.sha256
+            dist/release-slot-v*.tar.gz
+            dist/appstore-daemon
+            dist/plaidbox-statusbar
 
       - name: Publish GitHub Release on Version Tag
         if: startsWith(github.ref, 'refs/tags/v')
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          TAG="${GITHUB_REF_NAME}"
-          VER="${{ steps.pkg.outputs.version }}"
-          BUNDLE="dist/plaidbox-infoz-cn-v${VER}.tar.gz"
-          SHA="${BUNDLE}.sha256"
-          NOTES="PlaidBox ${TAG} (Tesla INFOZ AMD Ryzen / MCU2 Intel Atom · Zero Rootfs Patch)
-
-          - All C11 daemons (\`appstore-daemon\`, \`plaidbox-statusbar\`, \`cockpit-d\`) compiled cleanly in GitHub Actions (\`GLIBC <= 2.34\`, \`0\` AVX2).
-          - Default official & geek-community repositories switched to production HTTPS server.
-          - Supports one-line stock-tool car installation (\`curl -fsSL <server>/install.sh | bash\`) with offline ECDSA P-256 verification."
-
-          if gh release view "${TAG}" >/dev/null 2>&1; then
-            gh release upload "${TAG}" "${BUNDLE}" "${SHA}" --clobber
-          else
-            gh release create "${TAG}" "${BUNDLE}" "${SHA}" --title "PlaidBox ${TAG}" --notes "${NOTES}"
-          fi
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            dist/plaidbox-infoz-cn-v*.tar.gz
+            dist/plaidbox-infoz-cn-v*.tar.gz.sha256
+            dist/release-slot-v*.tar.gz
+            dist/appstore-daemon
+            dist/plaidbox-statusbar
+          generate_release_notes: true

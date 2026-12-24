@@ -1,0 +1,50 @@
+{
+  "schema": "tesla-tpkg/v2",
+  "app_id": "hello.vehicle",
+  "name": "车辆信号桥接示例",
+  "launcher_title_ascii": "Hello Car",
+  "summary": "纯 Chromium L3 示范应用：展示 :9010 车辆总线、昼夜主题同步与 Host Bridge DataValue 读取",
+  "category": "tools",
+  "type": "webapp",
+  "surfaces": [
+    "dock"
+  ],
+  "version": "1.0.0",
+  "glyph": "车辆",
+  "color": "linear-gradient(135deg,#2563eb,#06b6d4)",
+  "permission_level": "L3",
+  "permissions": [
+    "net.internet",
+    "vehicle.bridge_9010",
+    "vehicle.dv_read",
+    "fs.usb_media",
+    "fs.persistent_rw"
+  ],
+  "runtime": {
+    "allow_in_drive": false,
+    "network_mode": "internet",
+    "allowed_domains": [],
+    "cgroup_memory_mb": 512
+  },
+  "compatibility": {
+    "platforms": [
+      "infoz",
+      "ice"
+    ],
+    "fw_min": "2024.14",
+    "fw_max": "",
+    "min_chromium": 110,
+    "vehicles": [
+      "3",
+      "y",
+      "s",
+      "x",
+      "ct"
+    ],
+    "orientations": [
+      "landscape",
+      "portrait"
+    ]
+  },
+  "changelog": "初始版本"
+}

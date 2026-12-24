@@ -1,5 +1,9 @@
 # PlaidBox（Tesla INFOZ 实车免补丁第三方 AppStore）部署与验证指南
 
+> [!IMPORTANT]
+> **合规前提（Tesla Root Access Program）**：请确保你已通过特斯拉官方 **Tesla Root Access Program** 合法获得本车专属授权访问证书后再部署或开发测试。最新开发指南请优先阅读 [车机软件开发完全指南](APP_DEVELOPMENT_GUIDE_CN.md) 与 [第三方源快速新建指南](THIRD_PARTY_REPO_QUICKSTART_CN.md)。
+
+
 > **适用范围与安全边界声明**：本方案面向已获得测试车机 / 研发台架 root shell 权限的车主与开发者，提供**零二进制补丁（Zero Binary Patch）、零根分区修改（Zero SquashFS Write）、100% 内存挂载可逆**的第三方应用商店运行框架。本方案不包含任何实车越狱、权限提升、签名绕过或 `dm-verity` 破坏步骤，所有第三方应用均完整运行在 Tesla 原厂 `minijail0` + Kafel Seccomp + Cgroups + Network Namespace 沙箱体系内，严禁在行车状态下操作或修改驾驶控制/网关组件。
 
 ---
@@ -25,9 +29,9 @@
 ## 2. 发布包结构与校验（v2.6.0 P1 存储 GC + 三态昼夜同步 + 顶栏隐私显隐精简版）
 
 构建产物位于：
-- 发布包：[plaidbox-infoz-cn-v2.6.tar.gz](file:///Users/chenjiahao/Downloads/Tesla_OS_On_QEMU/2026/dist/plaidbox-infoz-cn-v2.6.tar.gz)（约 `584 KB`，彻底清除历史原生 X11 残留，自包含所有脚本、纯 C11 守护进程、`plaidbox-statusbar v2.6.0`、PlaidBox v2.6 前端及官方源/极客源离线内嵌签名包镜像，零私钥、零软链、零 `._*` 污染，完整兼容 `nosymfollow`）
-- 校验文件：[plaidbox-infoz-cn-v2.6.tar.gz.sha256](file:///Users/chenjiahao/Downloads/Tesla_OS_On_QEMU/2026/dist/plaidbox-infoz-cn-v2.6.tar.gz.sha256)
-- 开源软件源跨平台/跨版本兼容性审计报告：[REPO_COMPATIBILITY_REPORT_CN.md](file:///Users/chenjiahao/Downloads/Tesla_OS_On_QEMU/2026/docs/REPO_COMPATIBILITY_REPORT_CN.md)
+- 发布包：[plaidbox-infoz-cn-v2.6.tar.gz](../scripts/build_release.py)（约 `584 KB`，彻底清除历史原生 X11 残留，自包含所有脚本、纯 C11 守护进程、`plaidbox-statusbar v2.6.0`、PlaidBox v2.6 前端及官方源/极客源离线内嵌签名包镜像，零私钥、零软链、零 `._*` 污染，完整兼容 `nosymfollow`）
+- 校验文件：[plaidbox-infoz-cn-v2.6.tar.gz.sha256](../scripts/build_release.py)
+- 开源软件源跨平台/跨版本兼容性审计报告：[REPO_COMPATIBILITY_REPORT_CN.md](REPO_COMPATIBILITY_REPORT_CN.md)
 
 解压至 `/opt/games/usr/` 后形成单一自包含目录 `/opt/games/usr/appstore/`（v2.6 运行期仅保留 **2 条纯 WebApp 内存挂载**：`/usr/tesla/UI/assets/web-apps` 与 `/etc/sandbox.d/vars`；全面具备 P0 并发锁/守护自愈/5 层 LAN-Drop 防劫持，以及 P1 全目录数据与缓存 GC、车机日/夜自动同步与顶栏胶囊隐私显隐）：
 
