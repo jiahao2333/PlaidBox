@@ -1,6 +1,7 @@
 #!/bin/bash
 # PlaidBox Native CarPlay L4 Helper (Switch Center, Cleanup & Diagnostics)
 set -euo pipefail
+exec 6>&- 7>&- 8>&- 9>&- 2>/dev/null || true
 
 ACT="${1:-status}"
 SVC_DIR="/run/appstore/services/carplay.native"

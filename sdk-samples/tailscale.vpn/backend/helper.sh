@@ -4,6 +4,7 @@
 # Supports car-screen QR login, AuthKey, Headscale (--login-server), Tailscale SSH, subnet routes & Top-Bar Capsule.
 # Bash 3.2.57 compatible, AppArmor usr.bin.jq pure-pipe clean, zero unguarded `[ ] &&`.
 set -uo pipefail
+exec 6>&- 7>&- 8>&- 9>&- 2>/dev/null || true
 export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:${PATH:-}"
 
 # Pure-pipe jq wrapper for Tesla OS AppArmor (`usr.bin.jq` pure-pipe confinement)

@@ -3,6 +3,7 @@
 # 100% Pure Native Engine: bundled official zerotier-one 1.16.2 + /dev/net/tun (ZERO cloud relay, ZERO mock IPs).
 # Bash 3.2.57 compatible, AppArmor usr.bin.jq pure-pipe clean, zero unguarded `[ ] &&`.
 set -uo pipefail
+exec 6>&- 7>&- 8>&- 9>&- 2>/dev/null || true
 export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:${PATH:-}"
 
 # Pure-pipe jq wrapper for Tesla OS AppArmor (`usr.bin.jq` pure-pipe confinement)

@@ -44,7 +44,7 @@
 #include <unistd.h>
 
 #ifndef APPSTORE_VERSION
-#define APPSTORE_VERSION "2.9.5"
+#define APPSTORE_VERSION "2.9.6"
 #endif
 
 #define APPSTORE_PORT 49509
@@ -582,6 +582,7 @@ static int run_ctl_timeout(char *const argv[], char *outbuf, size_t outcap, int 
         dup2(err_pipe[1], STDERR_FILENO);
         close(out_pipe[1]);
         close(err_pipe[1]);
+        for (int lfd = 6; lfd <= 9; lfd++) close(lfd);
         char *envp[] = {
             "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
             "HOME=/root",
@@ -755,6 +756,7 @@ static void spawn_detached_ctl(const char *cmd, const char *arg1, unsigned int d
                 dup2(logfd, STDERR_FILENO);
                 if (logfd > 2) close(logfd);
             }
+            for (int lfd = 6; lfd <= 9; lfd++) close(lfd);
             if (delay_us > 0) usleep(delay_us);
             char *argv[5];
             argv[0] = "bash";

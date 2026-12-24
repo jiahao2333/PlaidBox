@@ -1,5 +1,6 @@
 #!/bin/bash
 set -euo pipefail
+exec 6>&- 7>&- 8>&- 9>&- 2>/dev/null || true
 
 # Pure-pipe jq wrapper for Tesla OS AppArmor (`usr.bin.jq` pure-pipe confinement)
 jq() {

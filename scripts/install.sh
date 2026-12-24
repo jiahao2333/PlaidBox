@@ -1,5 +1,5 @@
 #!/bin/bash
-# PlaidBox Tesla INFOZ / MCU2 Unified Zero-Patch Installer & Post-Reboot Reactivator (v2.9.5)
+# PlaidBox Tesla INFOZ / MCU2 Unified Zero-Patch Installer & Post-Reboot Reactivator (v2.9.6)
 # Same single command handles:
 #   - Not installed yet      -> Full signed online install
 #   - Installed & rebooted   -> Instant zero-download reactivation (~3s)
@@ -375,18 +375,27 @@ cleanup_stuck_enable() {
     pkill -TERM -f 'appstore-ctl.sh enable' 2>/dev/null || true
     sleep 0.15
     pkill -9 -f 'appstore-ctl.sh enable' 2>/dev/null || true
-    if [ -e "/run/appstore/state.lock" ]; then
-        local lock_ino lpid
-        lock_ino="$(stat -c '%i' /run/appstore/state.lock 2>/dev/null || true)"
-        if [ -n "$lock_ino" ] && [ -r /proc/locks ]; then
-            for lpid in $(awk -v ino=":${lock_ino}$" '$2 == "FLOCK" && $6 ~ ino {print $5}' /proc/locks 2>/dev/null || true); do
-                [ -n "$lpid" ] && [ "$lpid" != "$$" ] && kill -9 "$lpid" 2>/dev/null || true
-            done
+    local lf real_lf h p fd cmd ctl_held
+    for lf in /run/appstore/state.lock /run/appstore/job-worker.lock; do
+        [ -e "$lf" ] || continue
+        real_lf="$(readlink -f "$lf" 2>/dev/null || printf '%s' "$lf")"
+        ctl_held=0
+        while IFS= read -r h; do
+            [ -n "$h" ] || continue
+            p="$(printf '%s' "$h" | cut -d/ -f3)"
+            fd="$(printf '%s' "$h" | cut -d/ -f5)"
+            [ -n "$p" ] && [ -n "$fd" ] || continue
+            grep -q '^lock:.*FLOCK' "/proc/$p/fdinfo/$fd" 2>/dev/null || continue
+            cmd="$(cat "/proc/$p/cmdline" 2>/dev/null | tr '\0' ' ' || true)"
+            if [[ "$cmd" == *appstore-ctl.sh* ]] || [[ "$cmd" == *flock* ]]; then
+                ctl_held=1
+                break
+            fi
+        done < <(find /proc/[0-9]*/fd -maxdepth 1 -lname "$real_lf" 2>/dev/null || true)
+        if [ "$ctl_held" -eq 0 ]; then
+            rm -f "$lf" 2>/dev/null || true
         fi
-        if command -v fuser >/dev/null 2>&1; then
-            timeout 3 fuser -s -k -KILL /run/appstore/state.lock 2>/dev/null || true
-        fi
-    fi
+    done
 }
 
 run_ctl_enable() {
@@ -437,7 +446,7 @@ main() {
     fi
     local BASE_URL="${PLAIDBOX_SERVER_URL:-https://plaidbox.lolis.in}"
     local STORE_DIR="${APPSTORE_DIR:-/opt/games/usr/appstore}"
-    local TARGET_VER="2.9.5"
+    local TARGET_VER="2.9.6"
     local NO_RELOAD=0
     local FORCE_RELOAD=0
     local FORCE_REINSTALL=0
@@ -465,7 +474,7 @@ main() {
     done
 
     echo "============================================================"
-    echo "  PlaidBox 车机零补丁应用商店 · 安装/重激活二合一 (v2.9.5)"
+    echo "  PlaidBox 车机零补丁应用商店 · 安装/重激活二合一 (v2.9.6)"
     echo "  Server: $BASE_URL | Popup: $PLAIDBOX_POPUP_ACTIVE"
     echo "============================================================"
 
@@ -477,7 +486,7 @@ main() {
     if [ "$UNINSTALL" -eq 1 ]; then
         tesla_popup_send "PlaidBox · 正在卸载并还原原厂挂载..." "#fbbf24"
         if [ -f "$STORE_DIR/bin/appstore-ctl.sh" ]; then
-            /bin/bash "$STORE_DIR/bin/appstore-ctl.sh" uninstall-all
+            /bin/bash "$STORE_DIR/bin/appstore-ctl.sh" uninstall-all 7>&-
         else
             rm -rf "$STORE_DIR"
             echo "PlaidBox 已卸载。"
@@ -548,11 +557,11 @@ main() {
             local RELOADED=0
             local OLD_QTCAR_PID=""
             if [ "$NO_RELOAD" -eq 0 ]; then
-                if /bin/bash "$STORE_DIR/bin/appstore-ctl.sh" check-park >/dev/null 2>&1; then
+                if /bin/bash "$STORE_DIR/bin/appstore-ctl.sh" check-park >/dev/null 2>&1 7>&-; then
                     tesla_popup_send "[3/3] 正在刷新车机桌面以恢复应用图标（约 3 秒）..." "#fbbf24"
                     if [ "${PLAIDBOX_POPUP_ACTIVE:-0}" -eq 1 ]; then sleep 0.8; fi
                     OLD_QTCAR_PID="$(pgrep -f '/usr/tesla/UI/bin/QtCar' 2>/dev/null | head -n1 || true)"
-                    /bin/bash "$STORE_DIR/bin/appstore-ctl.sh" reload-ui && RELOADED=1 || true
+                    /bin/bash "$STORE_DIR/bin/appstore-ctl.sh" reload-ui 7>&- && RELOADED=1 || true
                 else
                     echo "    [提示] 当前非 P 档，跳过 UI 刷新；驻车后可执行 reload-ui。"
                     tesla_popup_send "[3/3] ✓ 已恢复后台服务（当前非 P 档，驻车后刷新桌面显示图标）" "#fbbf24"
@@ -577,16 +586,16 @@ main() {
         else
             echo "==> [运行态自检] PlaidBox v$LOCAL_VER 已处于激活状态，正在同步守护进程与软件源..."
             tesla_popup_send "PlaidBox v$LOCAL_VER · 运行状态检查与源同步" "#60a5fa"
-            /bin/bash "$STORE_DIR/bin/appstore-ctl.sh" sync >/dev/null 2>&1 || true
+            /bin/bash "$STORE_DIR/bin/appstore-ctl.sh" sync >/dev/null 2>&1 7>&- || true
             tesla_popup_send "[1/2] ✓ 零补丁内存挂载、守护进程与顶栏服务运行正常" "#34d399"
 
-            /bin/bash "$STORE_DIR/bin/appstore-ctl.sh" sync-sources >/dev/null 2>&1 || true
+            /bin/bash "$STORE_DIR/bin/appstore-ctl.sh" sync-sources >/dev/null 2>&1 7>&- || true
             tesla_popup_send "[2/2] ✓ 官方源与极客源已同步至最新，可直接打开使用" "#34d399"
 
             if [ "$FORCE_RELOAD" -eq 1 ]; then
                 local OLD_QTCAR_PID=""
                 OLD_QTCAR_PID="$(pgrep -f '/usr/tesla/UI/bin/QtCar' 2>/dev/null | head -n1 || true)"
-                if /bin/bash "$STORE_DIR/bin/appstore-ctl.sh" reload-ui; then
+                if /bin/bash "$STORE_DIR/bin/appstore-ctl.sh" reload-ui 7>&-; then
                     wait_qtcar_popup_ready "$OLD_QTCAR_PID"
                     tesla_popup_send "✓ PlaidBox v$LOCAL_VER 已完成桌面刷新并就绪" "#34d399"
                 fi
@@ -604,9 +613,9 @@ main() {
     # ============================================================
     # MODE C: Fresh Install or Version Upgrade
     # ============================================================
-    local MODE_TITLE="全新在线安装 PlaidBox (v2.9.5)"
+    local MODE_TITLE="全新在线安装 PlaidBox (v2.9.6)"
     if [ "$HAS_INSTALL" -eq 1 ]; then
-        MODE_TITLE="在线平滑升级 PlaidBox (v$LOCAL_VER → v2.9.5)"
+        MODE_TITLE="在线平滑升级 PlaidBox (v$LOCAL_VER → v2.9.6)"
     fi
     echo "==> [$MODE_TITLE]"
     tesla_popup_send "$MODE_TITLE" "#60a5fa"
@@ -633,14 +642,14 @@ MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEASa/OVDEZJuKYEFm+2A810yCRafu
 -----END PUBLIC KEY-----
 __PLAIDBOX_PUB_EOF__
 
-    local BUNDLE_URL="$BASE_URL/official-v2/installer/plaidbox-infoz-cn-v2.9.5.tar.gz"
-    local SIG_URL="$BASE_URL/official-v2/installer/plaidbox-infoz-cn-v2.9.5.tar.gz.sig"
+    local BUNDLE_URL="$BASE_URL/official-v2/installer/plaidbox-infoz-cn-v2.9.6.tar.gz"
+    local SIG_URL="$BASE_URL/official-v2/installer/plaidbox-infoz-cn-v2.9.6.tar.gz.sig"
     local BUNDLE_TGZ="$TMP_DIR/bundle.tar.gz"
     local SIG_B64="$TMP_DIR/bundle.tar.gz.sig"
     local SIG_BIN="$TMP_DIR/bundle.sig"
 
     echo "==> [1/5] 并发优选最快 Cloudflare 节点并下载官方签名安装包..."
-    tesla_popup_send "[1/5] 正在优选高速节点并拉取签名安装包 (v2.9.5)..." "#e2e8f0"
+    tesla_popup_send "[1/5] 正在优选高速节点并拉取签名安装包 (v2.9.6)..." "#e2e8f0"
     plaidbox_select_cf_ip "$BASE_URL" || true
     if [ -n "$PLAIDBOX_CF_IP_ACTIVE" ]; then
         echo "    [CF 优选] 已选定最快边缘节点: ${PLAIDBOX_CF_IP_ACTIVE} (${PLAIDBOX_CF_MS:-?}ms)"
@@ -682,7 +691,7 @@ __PLAIDBOX_PUB_EOF__
     if [ -f "$STORE_DIR/bin/appstore-ctl.sh" ]; then
         echo "    检测到已存在 PlaidBox，正在保留已装应用与配置并平滑升级..."
         cleanup_stuck_enable
-        timeout 12 /bin/bash "$STORE_DIR/bin/appstore-ctl.sh" disable >/dev/null 2>&1 || true
+        timeout 12 /bin/bash "$STORE_DIR/bin/appstore-ctl.sh" disable >/dev/null 2>&1 7>&- || true
     fi
 
     mkdir -p "$STORE_DIR" "$STORE_DIR/bin" "$STORE_DIR/keys" "$STORE_DIR/releases" "$STORE_DIR/webapps" "$STORE_DIR/state"
@@ -723,11 +732,11 @@ __PLAIDBOX_PUB_EOF__
     local OLD_QTCAR_PID=""
     if [ "$NO_RELOAD" -eq 0 ]; then
         echo "    检查驻车 P 档安全联锁并刷新车机 UI..."
-        if /bin/bash "$STORE_DIR/bin/appstore-ctl.sh" check-park >/dev/null 2>&1; then
+        if /bin/bash "$STORE_DIR/bin/appstore-ctl.sh" check-park >/dev/null 2>&1 7>&-; then
             tesla_popup_send "[5/5] 正在刷新车机桌面以加载图标（约 3 秒）..." "#fbbf24"
             if [ "${PLAIDBOX_POPUP_ACTIVE:-0}" -eq 1 ]; then sleep 0.8; fi
             OLD_QTCAR_PID="$(pgrep -f '/usr/tesla/UI/bin/QtCar' 2>/dev/null | head -n1 || true)"
-            /bin/bash "$STORE_DIR/bin/appstore-ctl.sh" reload-ui && RELOADED=1 || true
+            /bin/bash "$STORE_DIR/bin/appstore-ctl.sh" reload-ui 7>&- && RELOADED=1 || true
         else
             echo "    [提示] 当前非 P 档，跳过 UI 刷新，驻车后可执行: /bin/bash $STORE_DIR/bin/appstore-ctl.sh reload-ui"
             tesla_popup_send "[5/5] ✓ 安装完成（当前非 P 档，驻车后刷新桌面显示图标）" "#fbbf24"

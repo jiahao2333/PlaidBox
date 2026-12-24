@@ -207,7 +207,7 @@ jq() {
 }
 
 STORE_DIR="${APPSTORE_DIR:-/opt/games/usr/appstore}"
-CUR_VER="$(cat "$STORE_DIR/current_version" 2>/dev/null | tr -d ' \r\n' || echo "2.9.5")"
+CUR_VER="$(cat "$STORE_DIR/current_version" 2>/dev/null | tr -d ' \r\n' || echo "2.9.6")"
 REL_DIR="$STORE_DIR/releases/$CUR_VER"
 RUN_DIR="/run/appstore"
 STATE_LOCK="$RUN_DIR/state.lock"
@@ -264,12 +264,76 @@ escape_restricted_cgroup() {
     done
 }
 
+try_acquire_or_heal_flock() {
+    local lock_path="$1" fd_num="$2" ctl_glob="$3"
+    mkdir -p "$RUN_DIR"
+    exec 6>"$RUN_DIR/.lock-heal.mutex"
+    if ! flock -x -w 5 6; then
+        exec 6>&-
+        return 1
+    fi
+    eval "exec ${fd_num}>\"\$lock_path\""
+    if flock -x -n "$fd_num"; then
+        exec 6>&-
+        return 0
+    fi
+
+    local real_lock h p fd cmd any_holder=0 ctl_holder=0
+    real_lock="$(readlink -f "$lock_path" 2>/dev/null || printf '%s' "$lock_path")"
+    while IFS= read -r h; do
+        [ -n "$h" ] || continue
+        p="$(printf '%s' "$h" | cut -d/ -f3)"
+        fd="$(printf '%s' "$h" | cut -d/ -f5)"
+        [ -n "$p" ] && [ -n "$fd" ] || continue
+        grep -q '^lock:.*FLOCK' "/proc/$p/fdinfo/$fd" 2>/dev/null || continue
+        any_holder=1
+        if [ "$p" = "$$" ] || [ "$p" = "${BASHPID:-$$}" ]; then
+            continue
+        fi
+        cmd="$(cat "/proc/$p/cmdline" 2>/dev/null | tr '\0' ' ' || true)"
+        if [[ "$cmd" == $ctl_glob ]] || [[ "$cmd" == *flock* ]]; then
+            ctl_holder=1
+            break
+        fi
+    done < <(find /proc/[0-9]*/fd -maxdepth 1 -lname "$real_lock" 2>/dev/null || true)
+
+    if [ "$any_holder" -ge 1 ] && [ "$ctl_holder" -eq 0 ]; then
+        rm -f "$lock_path" 2>/dev/null || true
+        eval "exec ${fd_num}>\"\$lock_path\""
+        if flock -x -n "$fd_num"; then
+            exec 6>&-
+            return 0
+        fi
+    fi
+
+    exec 6>&-
+    return 1
+}
+
 acquire_state_lock() {
     if [ "${APPSTORE_LOCK_HELD:-0}" = "1" ]; then return 0; fi
     mkdir -p "$RUN_DIR"
     exec 9>"$STATE_LOCK"
-    flock -x -w 30 9 || die_json 1 "状态互斥锁等待超时 ($STATE_LOCK)"
-    export APPSTORE_LOCK_HELD=1
+    if flock -x -n 9; then
+        export APPSTORE_LOCK_HELD=1
+        return 0
+    fi
+    local _lw
+    for _lw in 1 2 3 4 5 6 7 8 9 10; do
+        if try_acquire_or_heal_flock "$STATE_LOCK" 9 "*appstore-ctl.sh*"; then
+            export APPSTORE_LOCK_HELD=1
+            return 0
+        fi
+        if flock -x -w 3 9; then
+            export APPSTORE_LOCK_HELD=1
+            return 0
+        fi
+    done
+    if try_acquire_or_heal_flock "$STATE_LOCK" 9 "*appstore-ctl.sh*"; then
+        export APPSTORE_LOCK_HELD=1
+        return 0
+    fi
+    die_json 1 "状态互斥锁等待超时 ($STATE_LOCK)"
 }
 
 compute_sas_code() {
@@ -1403,7 +1467,7 @@ stop_service_one() {
         mkdir -p "$RUN_DIR/bin"
         cp -f "$app_dir/backend/helper.sh" "$hstop"
         chmod 755 "$hstop"
-        APPSTORE_LOCK_HELD=0 timeout 5 /bin/bash "$hstop" "on-${mode}" >/dev/null 2>&1 8>&- 9>&- || true
+        APPSTORE_LOCK_HELD=0 timeout 5 /bin/bash "$hstop" "on-${mode}" </dev/null >/dev/null 2>&1 6>&- 7>&- 8>&- 9>&- || true
         rm -f "$hstop"
     fi
     if [ -n "$app_dir" ] && [ -f "$app_dir/service/stop" ]; then
@@ -1411,7 +1475,7 @@ stop_service_one() {
         mkdir -p "$RUN_DIR/bin"
         cp -f "$app_dir/service/stop" "$sstop"
         chmod 755 "$sstop"
-        APPSTORE_LOCK_HELD=0 timeout 5 /bin/bash "$sstop" "$mode" >/dev/null 2>&1 8>&- 9>&- || true
+        APPSTORE_LOCK_HELD=0 timeout 5 /bin/bash "$sstop" "$mode" </dev/null >/dev/null 2>&1 6>&- 7>&- 8>&- 9>&- || true
         rm -f "$sstop"
     fi
 
@@ -1483,7 +1547,7 @@ sync_services() {
             (
                 APPSTORE_LOCK_HELD=0
                 export APPSTORE_LOCK_HELD
-                exec </dev/null >> "/var/log/appstore-svc-${app_id}.log" 2>&1 8>&- 9>&-
+                exec </dev/null >> "/var/log/appstore-svc-${app_id}.log" 2>&1 6>&- 7>&- 8>&- 9>&-
                 setsid /bin/bash "$dst/run" &
                 echo "$!" > "$pfile"
             )
@@ -1518,7 +1582,7 @@ start_statusbar() {
         APPSTORE_LOCK_HELD=0
         DISPLAY=:0
         export APPSTORE_LOCK_HELD DISPLAY
-        exec </dev/null >> "$STATUSBAR_LOG" 2>&1 8>&- 9>&-
+        exec </dev/null >> "$STATUSBAR_LOG" 2>&1 6>&- 7>&- 8>&- 9>&-
         nohup "$RUN_DIR/bin/plaidbox-statusbar" &
         echo "$!" > "$STATUSBAR_PIDFILE"
     )
@@ -1903,7 +1967,7 @@ cmd_statusbar_action() {
     if [ -f "$WEBAPPS_DIR/$app_id/backend/helper.sh" ]; then
         cp -f "$WEBAPPS_DIR/$app_id/backend/helper.sh" "$RUN_DIR/bin/helper-${app_id}.sh"
         chmod 755 "$RUN_DIR/bin/helper-${app_id}.sh"
-        out="$(timeout 8 /bin/bash "$RUN_DIR/bin/helper-${app_id}.sh" "statusbar-${action}" 2>&1 || true)"
+        out="$(APPSTORE_LOCK_HELD=0 timeout 8 /bin/bash "$RUN_DIR/bin/helper-${app_id}.sh" "statusbar-${action}" </dev/null 2>&1 6>&- 7>&- 8>&- 9>&- || true)"
     fi
     jq -n --arg id "$app_id" --arg act "$action" --arg out "$out" \
         '{ok:true, app_id:$id, action:$act, output:$out, message:("已执行顶栏动作: " + $id + " (" + $act + ")")}'
@@ -1934,7 +1998,7 @@ sync_one_switch() {
         cp -f "$app_dir/backend/helper.sh" "$htmp"
         chmod 755 "$htmp"
         mv -f "$htmp" "$RUN_DIR/bin/helper-${app_id}.sh"
-        timeout 6 /bin/bash "$RUN_DIR/bin/helper-${app_id}.sh" "switch-status" >/dev/null 2>&1 || true
+        APPSTORE_LOCK_HELD=0 timeout 6 /bin/bash "$RUN_DIR/bin/helper-${app_id}.sh" "switch-status" </dev/null >/dev/null 2>&1 6>&- 7>&- 8>&- 9>&- || true
     fi
 
     # Fallback synthesis for L4 companion-service apps without custom switch-status
@@ -2022,7 +2086,7 @@ cmd_switch_toggle() {
         cp -f "$app_dir/backend/helper.sh" "$htmp"
         chmod 755 "$htmp"
         mv -f "$htmp" "$RUN_DIR/bin/helper-${app_id}.sh"
-        out="$(APPSTORE_LOCK_HELD=0 timeout 8 /bin/bash "$RUN_DIR/bin/helper-${app_id}.sh" "switch-${action}" 2>&1 9>&- || true)"
+        out="$(APPSTORE_LOCK_HELD=0 timeout 8 /bin/bash "$RUN_DIR/bin/helper-${app_id}.sh" "switch-${action}" </dev/null 2>&1 6>&- 7>&- 8>&- 9>&- || true)"
         handled=1
     fi
 
@@ -2052,7 +2116,7 @@ cmd_switch_toggle() {
             (
                 APPSTORE_LOCK_HELD=0
                 export APPSTORE_LOCK_HELD
-                exec </dev/null >> "/var/log/appstore-svc-${app_id}.log" 2>&1 8>&- 9>&-
+                exec </dev/null >> "/var/log/appstore-svc-${app_id}.log" 2>&1 6>&- 7>&- 8>&- 9>&-
                 setsid /bin/bash "$dst/run" &
                 echo "$!" > "$pfile"
             )
@@ -2229,7 +2293,7 @@ start_daemon() {
         (
             APPSTORE_LOCK_HELD=0
             export APPSTORE_LOCK_HELD
-            exec </dev/null >> "$DAEMON_LOG" 2>&1 8>&- 9>&-
+            exec </dev/null >> "$DAEMON_LOG" 2>&1 6>&- 7>&- 8>&- 9>&-
             nohup "$RUN_DIR/bin/appstore-daemon" --supervise &
         )
         local j
@@ -2557,17 +2621,15 @@ cmd_boot_enable() {
     snapshot_stock_once
     sync_webapps
     start_daemon
-    if ! curl -fsS --max-time 2 -X POST http://127.0.0.1:49509/api/v2/internal/adopt-runtime >/dev/null 2>&1; then
-        sync_services
-        sync_switches
-        start_statusbar
-    fi
+    sync_services
+    sync_switches
+    start_statusbar
 
     # 6) Spawn detached post-boot stability monitor (20s) to clear crash_count once healthy
     (
         APPSTORE_LOCK_HELD=0
         export APPSTORE_LOCK_HELD
-        exec </dev/null >> "$BOOT_LOG" 2>&1 9>&-
+        exec </dev/null >> "$BOOT_LOG" 2>&1 6>&- 7>&- 8>&- 9>&-
         nohup /bin/bash "$STORE_DIR/bin/appstore-ctl.sh" confirm-boot-healthy &
     )
     echo "PlaidBox v${CUR_VER} boot-enabled (attempt ${next_cnt}/${max_cnt}; 20s stability monitor started)."
@@ -2655,11 +2717,9 @@ cmd_enable() {
     purge_stale_jobs_all
     install_popup_step "• 正在启动本地守护进程与顶栏服务..." "#94a3b8"
     start_daemon
-    if ! curl -fsS --max-time 2 -X POST http://127.0.0.1:49509/api/v2/internal/adopt-runtime >/dev/null 2>&1; then
-        sync_services
-        sync_switches
-        start_statusbar
-    fi
+    sync_services
+    sync_switches
+    start_statusbar
     echo "PlaidBox v${CUR_VER} enabled (Multi-Surface zero-patch RAM overlays + runit S3 survival + L1-L4 engine active)."
 }
 
@@ -2738,11 +2798,9 @@ cmd_sync() {
     snapshot_stock_once
     sync_webapps
     start_daemon
-    if ! curl -fsS --max-time 2 -X POST http://127.0.0.1:49509/api/v2/internal/adopt-runtime >/dev/null 2>&1; then
-        sync_services
-        sync_switches
-        start_statusbar
-    fi
+    sync_services
+    sync_switches
+    start_statusbar
     echo "PlaidBox overlays synchronized."
 }
 
@@ -4018,7 +4076,7 @@ cmd_job_start_install() {
     (
         APPSTORE_LOCK_HELD=0
         export APPSTORE_LOCK_HELD
-        exec </dev/null >> "$JOBS_LOG" 2>&1 8>&- 9>&-
+        exec </dev/null >> "$JOBS_LOG" 2>&1 6>&- 7>&- 8>&- 9>&-
         setsid /bin/bash "$STORE_DIR/bin/appstore-ctl.sh" job-worker-install "$jid" &
         local wpid="$!"
         printf '%s\n' "$wpid" > "$JOBS_DIR/${jid}.pid.tmp.$$" && mv -f "$JOBS_DIR/${jid}.pid.tmp.$$" "$JOBS_DIR/${jid}.pid"
@@ -4064,7 +4122,7 @@ cmd_job_update_all() {
         (
             APPSTORE_LOCK_HELD=0
             export APPSTORE_LOCK_HELD
-            exec </dev/null >> "$JOBS_LOG" 2>&1 9>&-
+            exec </dev/null >> "$JOBS_LOG" 2>&1 6>&- 7>&- 8>&- 9>&-
             setsid /bin/bash "$STORE_DIR/bin/appstore-ctl.sh" job-worker-install "$jid" &
             local wpid="$!"
             printf '%s\n' "$wpid" > "$JOBS_DIR/${jid}.pid.tmp.$$" && mv -f "$JOBS_DIR/${jid}.pid.tmp.$$" "$JOBS_DIR/${jid}.pid"
@@ -4152,18 +4210,26 @@ cmd_job_worker_install() {
     JW_TOTAL_SZ="${total_sz:-0}"
 
     # Serialize multi-app burst installs cleanly via job-worker.lock so RAM, bandwidth & state.lock never thrash
-    exec 8>"$RUN_DIR/job-worker.lock"
-    local q_waits=0
-    while ! flock -x -w 2 8; do
-        q_waits=$((q_waits + 1))
-        write_job_json "$jid" "$app_id" "$sid" "$pver" "queued" "排队等待安装" 1 0 "${total_sz:-0}" 0 false null "前方应用正在安装，排队依次执行中..." "$started_at" 0
-        if [ "$q_waits" -ge 180 ]; then
-            JW_TERMINAL_WRITTEN=1
-            write_job_json "$jid" "$app_id" "$sid" "$pver" "error" "排队超时" 0 0 "${total_sz:-0}" 0 true false "安装队列等待超时，请重试" "$started_at" "$(date +%s)"
-            report_auto_error_bg "job-queue-timeout" "$app_id" 124 "安装队列等待超时"
-            exit 1
-        fi
-    done
+    local jw_lock="$RUN_DIR/job-worker.lock"
+    exec 8>"$jw_lock"
+    if ! flock -x -n 8 && ! try_acquire_or_heal_flock "$jw_lock" 8 "*job-worker-install*"; then
+        local q_waits=0
+        while ! flock -x -w 2 8; do
+            q_waits=$((q_waits + 1))
+            if [ $((q_waits % 3)) -eq 0 ]; then
+                if try_acquire_or_heal_flock "$jw_lock" 8 "*job-worker-install*"; then
+                    break
+                fi
+            fi
+            write_job_json "$jid" "$app_id" "$sid" "$pver" "queued" "排队等待安装" 1 0 "${total_sz:-0}" 0 false null "前方应用正在安装，排队依次执行中..." "$started_at" 0
+            if [ "$q_waits" -ge 180 ]; then
+                JW_TERMINAL_WRITTEN=1
+                write_job_json "$jid" "$app_id" "$sid" "$pver" "error" "排队超时" 0 0 "${total_sz:-0}" 0 true false "安装队列等待超时，请重试" "$started_at" "$(date +%s)"
+                report_auto_error_bg "job-queue-timeout" "$app_id" 124 "安装队列等待超时"
+                exit 1
+            fi
+        done
+    fi
 
     if [ -z "$perm_override" ] && [ "$strust" = "unverified" ]; then
         perm_override="L1"
@@ -5253,9 +5319,9 @@ cmd_bridge_dispatch() {
             if [ -n "$helper_args" ] && [ -f "$WEBAPPS_DIR/$app_id/backend/helper.sh" ]; then
                 cp -f "$WEBAPPS_DIR/$app_id/backend/helper.sh" "$RUN_DIR/bin/helper-${app_id}.sh"
                 chmod 755 "$RUN_DIR/bin/helper-${app_id}.sh"
-                out="$(timeout 10 /bin/bash "$RUN_DIR/bin/helper-${app_id}.sh" "$helper_args" 2>&1)" || rc=$?
+                out="$(APPSTORE_LOCK_HELD=0 timeout 10 /bin/bash "$RUN_DIR/bin/helper-${app_id}.sh" "$helper_args" </dev/null 2>&1 6>&- 7>&- 8>&- 9>&-)" || rc=$?
             elif [ -n "$cmd" ]; then
-                out="$(timeout 10 /bin/bash -c "$cmd" 2>&1)" || rc=$?
+                out="$(APPSTORE_LOCK_HELD=0 timeout 10 /bin/bash -c "$cmd" </dev/null 2>&1 6>&- 7>&- 8>&- 9>&-)" || rc=$?
             else
                 die_json 1 "请提供 cmd 或 helper_args"
             fi
@@ -5898,7 +5964,7 @@ report_auto_error_bg() {
     (
         APPSTORE_LOCK_HELD=0
         export APPSTORE_LOCK_HELD
-        exec </dev/null >/dev/null 2>&1 8>&- 9>&-
+        exec </dev/null >/dev/null 2>&1 6>&- 7>&- 8>&- 9>&-
         send_error_report_now "$source" "$app_id" "$exit_code" "$err_msg" "false" "" >/dev/null 2>&1 || true
     ) &
 }

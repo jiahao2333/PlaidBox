@@ -1,6 +1,7 @@
 #!/bin/bash
 # sys.hud helper — Cycles top-bar capsule visual style on popover tap
 set -euo pipefail
+exec 6>&- 7>&- 8>&- 9>&- 2>/dev/null || true
 
 # Pure-pipe jq wrapper for Tesla OS AppArmor (`usr.bin.jq` pure-pipe confinement)
 jq() {

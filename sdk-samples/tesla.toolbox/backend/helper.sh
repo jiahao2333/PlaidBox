@@ -2,6 +2,7 @@
 # PlaidBox Tesla Engineering Toolbox (tesla.toolbox) v1.1.2 — Real-Firmware L4 Backend Helper
 # Zero rootfs patch: all persistent state in /opt/games/var/WebApp.tesla.toolbox, all runtime in /run/appstore/toolbox-sshd
 set -euo pipefail
+exec 6>&- 7>&- 8>&- 9>&- 2>/dev/null || true
 
 # Pure-pipe jq wrapper for Tesla OS AppArmor (`usr.bin.jq` pure-pipe confinement)
 jq() {
