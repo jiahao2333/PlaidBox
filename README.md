@@ -10,7 +10,7 @@
 [![ABI](https://img.shields.io/badge/C11%20ABI-GLIBC%20%E2%89%A4%202.34%20%7C%20Zero%20AVX2-06b6d4?style=flat-square)](.github/workflows/ci.yml)
 [![License](https://img.shields.io/badge/License-AGPL--3.0-dc2626?style=flat-square)](LICENSE)
 
-[快速安装](#-一条指令实车安装与重启恢复) · [软件开发指南](docs/APP_DEVELOPMENT_GUIDE_CN.md) · [快速自建第三方源](docs/THIRD_PARTY_REPO_QUICKSTART_CN.md) · [官方应用仓库 (`PlaidBox-Apps`)](https://github.com/jiahao2333/PlaidBox-Apps) · [PR 与实车测试规范](CONTRIBUTING.md)
+[快速安装](#-一条指令实车安装与重启恢复) · [软件开发指南](docs/APP_DEVELOPMENT_GUIDE_CN.md) · [快速自建第三方源](docs/THIRD_PARTY_REPO_QUICKSTART_CN.md) · [工具箱自定义工坊指南](https://github.com/jiahao2333/PlaidBox-Apps/blob/main/docs/TOOLBOX_CUSTOM_STUDIO_GUIDE_CN.md) · [官方应用仓库 (`PlaidBox-Apps`)](https://github.com/jiahao2333/PlaidBox-Apps) · [PR 与实车测试规范](CONTRIBUTING.md)
 
 </div>
 
@@ -144,6 +144,7 @@ bash src/build_binaries.sh ./out
 | **[5 分钟新建第三方签名软件源](docs/THIRD_PARTY_REPO_QUICKSTART_CN.md)** | `TeslaRepoIndex v2` 签名链、GitHub Pages + Actions 自动发布模板、Cloudflare/Nginx 缓存配置与扫码订阅排错 |
 | **[实车零补丁部署与固化原理指南](docs/TESLA_REAL_CAR_APPSTORE_GUIDE_CN.md)** | `/opt/games/usr` 持久性审计、S3 休眠恢复、双层防变砖安全阀与官方 Researcher SSH 启动边界 |
 | **[权限体系与版本演进说明](docs/TESLA_APPSTORE_V2_DEV_AND_PERMISSIONS_CN.md)** | A/B 热自升级、多版本车型自动分流、应用日志诊断与兼容性报告生成 |
+| **[工具箱「自定义工坊」与 `.tbpack.json` 指南](https://github.com/jiahao2333/PlaidBox-Apps/blob/main/docs/TOOLBOX_CUSTOM_STUDIO_GUIDE_CN.md)** | 1 分钟制作 DataValue 开关 / 多档位 / 后台守护卡片，支持 `$TB_LIB`、手机扫码工作台、链接订阅与顶栏子开关（v2.9.7+） |
 | **[官方与极客应用合集 (`PlaidBox-Apps`)](https://github.com/jiahao2333/PlaidBox-Apps)** | 独立维护的 6 款实战级应用源码（工程工具箱、原生 CarPlay、ZeroTier、Tailscale、Root Cockpit、顶栏 HUD） |
 | **[贡献指南与 PR 实车测试规范](CONTRIBUTING.md)** | **强制实车硬件验证要求**、Tesla Root Access Program 合规声明与代码审查清单 |
 
