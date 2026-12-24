@@ -207,7 +207,7 @@ jq() {
 }
 
 STORE_DIR="${APPSTORE_DIR:-/opt/games/usr/appstore}"
-CUR_VER="$(cat "$STORE_DIR/current_version" 2>/dev/null | tr -d ' \r\n' || echo "2.9.6")"
+CUR_VER="$(cat "$STORE_DIR/current_version" 2>/dev/null | tr -d ' \r\n' || echo "2.9.7")"
 REL_DIR="$STORE_DIR/releases/$CUR_VER"
 RUN_DIR="/run/appstore"
 STATE_LOCK="$RUN_DIR/state.lock"
@@ -2023,11 +2023,12 @@ sync_one_switch() {
 
 sync_switches() {
     ensure_dirs
-    local f bn
+    local f bn base_id
     for f in "$SWITCHES_DIR"/*.json; do
         [ -f "$f" ] || continue
         bn="$(basename "$f" .json)"
-        if ! jq -e --arg id "$bn" 'has($id) and (((.[$id].surfaces // ["dock"]) | index("switch")) != null)' "$INSTALLED_FILE" >/dev/null 2>&1; then
+        base_id="${bn%%__*}"
+        if ! jq -e --arg id "$base_id" 'has($id) and (((.[$id].surfaces // ["dock"]) | index("switch")) != null)' "$INSTALLED_FILE" >/dev/null 2>&1; then
             rm -f "$f"
         fi
     done
@@ -2046,7 +2047,7 @@ cmd_switches_json() {
         it="$(cat "$f" 2>/dev/null || true)"
         [ -n "$it" ] || continue
         sws="$(echo "$sws" | jq --argjson x "$it" --argjson inst "$(cat "$INSTALLED_FILE")" '
-            ($inst[$x.app_id] // {}) as $m |
+            (($x.parent_app_id // (($x.app_id // "") | split("__")[0])) as $pid | ($inst[$pid] // {})) as $m |
             . + [$x + {
                 surfaces: ($m.surfaces // ["switch"]),
                 permission_level: ($m.permission_level // "L4"),
@@ -2076,12 +2077,31 @@ cmd_switch_toggle() {
         *) die_json 1 "无效开关动作: $action" ;;
     esac
 
-    local app_dir="$WEBAPPS_DIR/$app_id"
-    [ -d "$app_dir" ] || app_dir="$SERVICES_DIR/$app_id"
-    [ -d "$app_dir" ] || die_json 1 "开关组件未安装: $app_id"
+    local is_sub=0 parent_id="$app_id" sub_id=""
+    if [[ "$app_id" == *"__"* ]]; then
+        is_sub=1
+        parent_id="${app_id%%__*}"
+        sub_id="${app_id#*__}"
+        valid_id "$parent_id" || die_json 1 "无效父应用 app_id: $parent_id"
+        valid_id "$sub_id" || die_json 1 "无效子开关 ID: $sub_id"
+        [[ "$sub_id" != *"__"* ]] || die_json 1 "无效子开关 ID: $sub_id"
+    fi
+
+    local app_dir="$WEBAPPS_DIR/$parent_id"
+    [ -d "$app_dir" ] || app_dir="$SERVICES_DIR/$parent_id"
+    [ -d "$app_dir" ] || die_json 1 "开关组件未安装: $parent_id"
 
     local handled=0 out=""
-    if [ -f "$app_dir/backend/helper.sh" ] && grep -qE "switch-toggle|switch-status" "$app_dir/backend/helper.sh" 2>/dev/null; then
+    if [ "$is_sub" -eq 1 ]; then
+        [ -f "$app_dir/backend/helper.sh" ] || die_json 1 "子开关宿主缺少 helper.sh: $parent_id"
+        local htmp="$RUN_DIR/bin/helper-${parent_id}.sh.tmp.$$"
+        cp -f "$app_dir/backend/helper.sh" "$htmp"
+        chmod 755 "$htmp"
+        mv -f "$htmp" "$RUN_DIR/bin/helper-${parent_id}.sh"
+        out="$(APPSTORE_LOCK_HELD=0 timeout 12 /bin/bash "$RUN_DIR/bin/helper-${parent_id}.sh" "subswitch-${action}" "$sub_id" </dev/null 2>&1 6>&- 7>&- 8>&- 9>&- || true)"
+        handled=1
+        sync_one_switch "$parent_id"
+    elif [ -f "$app_dir/backend/helper.sh" ] && grep -qE "switch-toggle|switch-status" "$app_dir/backend/helper.sh" 2>/dev/null; then
         local htmp="$RUN_DIR/bin/helper-${app_id}.sh.tmp.$$"
         cp -f "$app_dir/backend/helper.sh" "$htmp"
         chmod 755 "$htmp"
@@ -2090,45 +2110,47 @@ cmd_switch_toggle() {
         handled=1
     fi
 
-    if [ "$handled" -eq 0 ] && [ -f "$app_dir/service/run" ]; then
-        # Built-in L4 companion service switch toggle
-        local pfile="$RUN_DIR/services/$app_id/service.pid"
-        local cur="false" target="true"
-        if [ -f "$pfile" ]; then
-            local pid
-            pid="$(cat "$pfile" 2>/dev/null || true)"
-            if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then cur="true"; fi
-        fi
-        if [ "$action" = "on" ]; then target="true"
-        elif [ "$action" = "off" ]; then target="false"
-        else [ "$cur" = "true" ] && target="false" || target="true"; fi
+    if [ "$is_sub" -eq 0 ]; then
+        if [ "$handled" -eq 0 ] && [ -f "$app_dir/service/run" ]; then
+            # Built-in L4 companion service switch toggle
+            local pfile="$RUN_DIR/services/$app_id/service.pid"
+            local cur="false" target="true"
+            if [ -f "$pfile" ]; then
+                local pid
+                pid="$(cat "$pfile" 2>/dev/null || true)"
+                if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then cur="true"; fi
+            fi
+            if [ "$action" = "on" ]; then target="true"
+            elif [ "$action" = "off" ]; then target="false"
+            else [ "$cur" = "true" ] && target="false" || target="true"; fi
 
-        local title sub_on sub_off
-        title="$(jq -r --arg id "$app_id" '.[$id].switch_meta.title // .[$id].name // $id' "$INSTALLED_FILE" 2>/dev/null || echo "$app_id")"
-        sub_on="$(jq -r --arg id "$app_id" '.[$id].switch_meta.subtitle_on // "L4 伴生后台服务运行中"' "$INSTALLED_FILE" 2>/dev/null || echo "L4 伴生后台服务运行中")"
-        sub_off="$(jq -r --arg id "$app_id" '.[$id].switch_meta.subtitle_off // "后台服务已暂停"' "$INSTALLED_FILE" 2>/dev/null || echo "后台服务已暂停")"
+            local title sub_on sub_off
+            title="$(jq -r --arg id "$app_id" '.[$id].switch_meta.title // .[$id].name // $id' "$INSTALLED_FILE" 2>/dev/null || echo "$app_id")"
+            sub_on="$(jq -r --arg id "$app_id" '.[$id].switch_meta.subtitle_on // "L4 伴生后台服务运行中"' "$INSTALLED_FILE" 2>/dev/null || echo "L4 伴生后台服务运行中")"
+            sub_off="$(jq -r --arg id "$app_id" '.[$id].switch_meta.subtitle_off // "后台服务已暂停"' "$INSTALLED_FILE" 2>/dev/null || echo "后台服务已暂停")"
 
-        if [ "$target" = "true" ]; then
-            local dst="$RUN_DIR/services/$app_id"
-            mkdir -p "$dst"
-            cp -a "$app_dir/service"/. "$dst/"
-            chmod 755 "$dst/run"
-            (
-                APPSTORE_LOCK_HELD=0
-                export APPSTORE_LOCK_HELD
-                exec </dev/null >> "/var/log/appstore-svc-${app_id}.log" 2>&1 6>&- 7>&- 8>&- 9>&-
-                setsid /bin/bash "$dst/run" &
-                echo "$!" > "$pfile"
-            )
-            local npid
-            npid="$(cat "$pfile" 2>/dev/null || echo 0)"
-            write_switch_state_json "$app_id" "$title" "${sub_on} (PID ${npid})" "true"
+            if [ "$target" = "true" ]; then
+                local dst="$RUN_DIR/services/$app_id"
+                mkdir -p "$dst"
+                cp -a "$app_dir/service"/. "$dst/"
+                chmod 755 "$dst/run"
+                (
+                    APPSTORE_LOCK_HELD=0
+                    export APPSTORE_LOCK_HELD
+                    exec </dev/null >> "/var/log/appstore-svc-${app_id}.log" 2>&1 6>&- 7>&- 8>&- 9>&-
+                    setsid /bin/bash "$dst/run" &
+                    echo "$!" > "$pfile"
+                )
+                local npid
+                npid="$(cat "$pfile" 2>/dev/null || echo 0)"
+                write_switch_state_json "$app_id" "$title" "${sub_on} (PID ${npid})" "true"
+            else
+                stop_service_one "$app_id" "stop"
+                write_switch_state_json "$app_id" "$title" "$sub_off" "false"
+            fi
         else
-            stop_service_one "$app_id" "stop"
-            write_switch_state_json "$app_id" "$title" "$sub_off" "false"
+            sync_one_switch "$app_id"
         fi
-    else
-        sync_one_switch "$app_id"
     fi
 
     local sw_obj='{}'
@@ -2137,18 +2159,20 @@ cmd_switch_toggle() {
     en_bool="$(echo "$sw_obj" | jq -r 'if .enabled == true then "true" else "false" end' 2>/dev/null || echo "true")"
     new_en="$( [ "$en_bool" = "true" ] && echo "开启" || echo "关闭" )"
 
-    # P0-3: Persist switch_enabled in installed.json so cmd_sync & reboots honor user OFF state
-    if jq -e --arg id "$app_id" 'has($id)' "$INSTALLED_FILE" >/dev/null 2>&1; then
-        local stmp="${INSTALLED_FILE}.tmp.$$"
-        jq --arg id "$app_id" --argjson en "$en_bool" '.[$id].switch_enabled = $en' "$INSTALLED_FILE" > "$stmp" && mv -f "$stmp" "$INSTALLED_FILE"
-    fi
-    if [ "$handled" -eq 1 ]; then
-        if [ "$en_bool" = "false" ]; then
-            stop_service_one "$app_id" "stop"
-            # Preserve switch JSON written by helper (off state)
-            printf '%s\n' "$sw_obj" > "$SWITCHES_DIR/${app_id}.json.tmp.$$" && mv -f "$SWITCHES_DIR/${app_id}.json.tmp.$$" "$SWITCHES_DIR/${app_id}.json"
-        else
-            sync_services
+    # P0-3: Persist switch_enabled in installed.json so cmd_sync & reboots honor user OFF state (top-level app switches only)
+    if [ "$is_sub" -eq 0 ]; then
+        if jq -e --arg id "$app_id" 'has($id)' "$INSTALLED_FILE" >/dev/null 2>&1; then
+            local stmp="${INSTALLED_FILE}.tmp.$$"
+            jq --arg id "$app_id" --argjson en "$en_bool" '.[$id].switch_enabled = $en' "$INSTALLED_FILE" > "$stmp" && mv -f "$stmp" "$INSTALLED_FILE"
+        fi
+        if [ "$handled" -eq 1 ]; then
+            if [ "$en_bool" = "false" ]; then
+                stop_service_one "$app_id" "stop"
+                # Preserve switch JSON written by helper (off state)
+                printf '%s\n' "$sw_obj" > "$SWITCHES_DIR/${app_id}.json.tmp.$$" && mv -f "$SWITCHES_DIR/${app_id}.json.tmp.$$" "$SWITCHES_DIR/${app_id}.json"
+            else
+                sync_services
+            fi
         fi
     fi
 

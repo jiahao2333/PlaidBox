@@ -1,5 +1,5 @@
 #!/bin/bash
-# PlaidBox Tesla INFOZ / MCU2 Unified Zero-Patch Installer & Post-Reboot Reactivator (v2.9.6)
+# PlaidBox Tesla INFOZ / MCU2 Unified Zero-Patch Installer & Post-Reboot Reactivator (v2.9.7)
 # Same single command handles:
 #   - Not installed yet      -> Full signed online install
 #   - Installed & rebooted   -> Instant zero-download reactivation (~3s)
@@ -446,7 +446,7 @@ main() {
     fi
     local BASE_URL="${PLAIDBOX_SERVER_URL:-https://plaidbox.lolis.in}"
     local STORE_DIR="${APPSTORE_DIR:-/opt/games/usr/appstore}"
-    local TARGET_VER="2.9.6"
+    local TARGET_VER="2.9.7"
     local NO_RELOAD=0
     local FORCE_RELOAD=0
     local FORCE_REINSTALL=0
@@ -474,7 +474,7 @@ main() {
     done
 
     echo "============================================================"
-    echo "  PlaidBox 车机零补丁应用商店 · 安装/重激活二合一 (v2.9.6)"
+    echo "  PlaidBox 车机零补丁应用商店 · 安装/重激活二合一 (v2.9.7)"
     echo "  Server: $BASE_URL | Popup: $PLAIDBOX_POPUP_ACTIVE"
     echo "============================================================"
 
@@ -613,9 +613,9 @@ main() {
     # ============================================================
     # MODE C: Fresh Install or Version Upgrade
     # ============================================================
-    local MODE_TITLE="全新在线安装 PlaidBox (v2.9.6)"
+    local MODE_TITLE="全新在线安装 PlaidBox (v2.9.7)"
     if [ "$HAS_INSTALL" -eq 1 ]; then
-        MODE_TITLE="在线平滑升级 PlaidBox (v$LOCAL_VER → v2.9.6)"
+        MODE_TITLE="在线平滑升级 PlaidBox (v$LOCAL_VER → v2.9.7)"
     fi
     echo "==> [$MODE_TITLE]"
     tesla_popup_send "$MODE_TITLE" "#60a5fa"
@@ -642,14 +642,14 @@ MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEASa/OVDEZJuKYEFm+2A810yCRafu
 -----END PUBLIC KEY-----
 __PLAIDBOX_PUB_EOF__
 
-    local BUNDLE_URL="$BASE_URL/official-v2/installer/plaidbox-infoz-cn-v2.9.6.tar.gz"
-    local SIG_URL="$BASE_URL/official-v2/installer/plaidbox-infoz-cn-v2.9.6.tar.gz.sig"
+    local BUNDLE_URL="$BASE_URL/official-v2/installer/plaidbox-infoz-cn-v2.9.7.tar.gz"
+    local SIG_URL="$BASE_URL/official-v2/installer/plaidbox-infoz-cn-v2.9.7.tar.gz.sig"
     local BUNDLE_TGZ="$TMP_DIR/bundle.tar.gz"
     local SIG_B64="$TMP_DIR/bundle.tar.gz.sig"
     local SIG_BIN="$TMP_DIR/bundle.sig"
 
     echo "==> [1/5] 并发优选最快 Cloudflare 节点并下载官方签名安装包..."
-    tesla_popup_send "[1/5] 正在优选高速节点并拉取签名安装包 (v2.9.6)..." "#e2e8f0"
+    tesla_popup_send "[1/5] 正在优选高速节点并拉取签名安装包 (v2.9.7)..." "#e2e8f0"
     plaidbox_select_cf_ip "$BASE_URL" || true
     if [ -n "$PLAIDBOX_CF_IP_ACTIVE" ]; then
         echo "    [CF 优选] 已选定最快边缘节点: ${PLAIDBOX_CF_IP_ACTIVE} (${PLAIDBOX_CF_MS:-?}ms)"

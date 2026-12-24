@@ -38,7 +38,7 @@
 #include <unistd.h>
 
 #ifndef APPSTORE_VERSION
-#define APPSTORE_VERSION "2.9.6"
+#define APPSTORE_VERSION "2.9.7"
 #endif
 
 #define STATUS_DIR     "/run/appstore/statusbar"
@@ -68,7 +68,7 @@
 #define POP_Y          54
 
 #define MAX_ITEMS      4
-#define MAX_SWITCHES   6
+#define MAX_SWITCHES   10
 #define MAX_SEGS       6
 
 #define SEG_CONTROL_CENTER 0
