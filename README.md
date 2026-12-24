@@ -8,7 +8,7 @@
 [![Patch](https://img.shields.io/badge/Rootfs-100%25%20Zero%20Patch-10b981?style=flat-square)](#核心架构与零补丁设计)
 [![Security](https://img.shields.io/badge/Crypto-ECDSA%20P--256%20%2B%20TOFU-8b5cf6?style=flat-square)](SECURITY.md)
 [![ABI](https://img.shields.io/badge/C11%20ABI-GLIBC%20%E2%89%A4%202.34%20%7C%20Zero%20AVX2-06b6d4?style=flat-square)](.github/workflows/ci.yml)
-[![License](https://img.shields.io/badge/License-MIT-64748b?style=flat-square)](LICENSE)
+[![License](https://img.shields.io/badge/License-AGPL--3.0-dc2626?style=flat-square)](LICENSE)
 
 [快速安装](#-一条指令实车安装与重启恢复) · [软件开发指南](docs/APP_DEVELOPMENT_GUIDE_CN.md) · [快速自建第三方源](docs/THIRD_PARTY_REPO_QUICKSTART_CN.md) · [官方应用仓库 (`PlaidBox-Apps`)](https://github.com/jiahao2333/PlaidBox-Apps) · [PR 与实车测试规范](CONTRIBUTING.md)
 
@@ -173,3 +173,12 @@ PlaidBox/
 1. 你已在**通过 Tesla Root Access Program 合法获得授权证书的实车**上完成了真实硬件验证；
 2. 严格填写 PR 模板中的车型、MCU 平台、固件版本、P/D 档安全与卸载无残留测试结果；
 3. 本地通过全部安全、脚本与 ABI 审计。
+
+---
+
+## 📄 开源协议（GNU AGPL-3.0 强传染协议）
+
+本项目采用 **[GNU Affero General Public License v3.0 (AGPL-3.0)](LICENSE)** 强传染性开源协议：
+
+- **反闭源套壳与倒卖保护**：任何对 PlaidBox 进行修改、二次打包分发（包括预装在硬件设备、刷机包或一键脚本中），或基于修改版提供网络交互服务的衍生项目，**必须以相同的 AGPL-3.0 协议完整公开全部修改后的源代码**，并保留原始版权与许可声明。
+- **第三方独立应用边界说明**：独立开发者使用公开 SDK（`sdk/tesla_app_sdk.py`）打包，并通过标准 HTTP / WebSocket 接口（`:49509` / `:9010`）运行在 PlaidBox 商店之上的独立 `.tpkg` 应用，属于标准系统接口交互，**不强制受主程序 AGPL-3.0 传染约束**（但我们非常欢迎并鼓励社区应用同样开源共享）。
