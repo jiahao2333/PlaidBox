@@ -44,8 +44,10 @@
 #include <unistd.h>
 
 #ifndef APPSTORE_VERSION
-#define APPSTORE_VERSION "2.9.7"
+#define APPSTORE_VERSION "2.9.8"
 #endif
+
+#define LIFECYCLE_TRANSITION_FILE "/run/appstore/lifecycle.transition"
 
 #define APPSTORE_PORT 49509
 #define APPSTORE_PAIR_PORT 49510
@@ -137,6 +139,11 @@ static int64_t get_s3_suspend_delta_ms(void) {
     int64_t b_ms = (int64_t)tb.tv_sec * 1000LL + (int64_t)(tb.tv_nsec / 1000000LL);
     int64_t m_ms = (int64_t)tm.tv_sec * 1000LL + (int64_t)(tm.tv_nsec / 1000000LL);
     return b_ms - m_ms;
+}
+
+static void mark_lifecycle_transition(void) {
+    int fd = open(LIFECYCLE_TRANSITION_FILE, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+    if (fd >= 0) close(fd);
 }
 
 static void handle_sig(int s) {
@@ -250,10 +257,21 @@ static int run_subreaper_supervisor(const char *self_argv0) {
 
     mkdir("/run/appstore", 0755);
     int lock_fd = open("/run/appstore/supervisor.lock", O_RDWR | O_CREAT | O_CLOEXEC, 0644);
-    if (lock_fd < 0 || flock(lock_fd, LOCK_EX | LOCK_NB) < 0) {
+    int lock_ok = 0;
+    if (lock_fd >= 0) {
+        for (int tries = 0; tries < 4 && g_sup_running; tries++) {
+            if (flock(lock_fd, LOCK_EX | LOCK_NB) == 0) {
+                lock_ok = 1;
+                break;
+            }
+            usleep(250000);
+        }
+    }
+    if (!lock_ok) {
         fprintf(stderr, "[appstore-supervisor] another supervisor already holds /run/appstore/supervisor.lock; exiting\n");
         fflush(stderr);
         if (lock_fd >= 0) close(lock_fd);
+        for (int sl = 0; sl < 20 && g_sup_running; sl++) usleep(250000);
         return 0;
     }
     {
@@ -314,6 +332,9 @@ static int run_subreaper_supervisor(const char *self_argv0) {
         usleep(400000);
     }
 
+    if (!g_sup_running) {
+        mark_lifecycle_transition();
+    }
     if (g_sup_child_pid > 1) {
         kill(g_sup_child_pid, SIGTERM);
         for (int i = 0; i < 15; i++) {
@@ -1670,6 +1691,17 @@ static void handle_api_client(int cfd) {
     close(cfd);
 }
 
+static int is_planned_lifecycle_transition_ms(uint64_t now_ms_val, uint64_t boot_ms, uint64_t s3_grace_until_ms) {
+    if (now_ms_val >= boot_ms && (now_ms_val - boot_ms) < 15000ULL) return 1;
+    if (s3_grace_until_ms > 0 && now_ms_val < s3_grace_until_ms) return 1;
+    struct stat st;
+    time_t wall_now = time(NULL);
+    if (stat(LIFECYCLE_TRANSITION_FILE, &st) == 0) {
+        if (wall_now + 2 >= st.st_mtime && (wall_now - st.st_mtime) < 20) return 1;
+    }
+    return 0;
+}
+
 static int run_self_test(void) {
     const char *tools[] = { "/bin/bash", "/usr/bin/jq", "/usr/bin/openssl", "/usr/bin/curl", NULL };
     for (int i = 0; tools[i]; i++) {
@@ -1795,13 +1827,16 @@ int main(int argc, char **argv) {
         spawn_detached_ctl("adopt-runtime", NULL, 150000);
     }
 
-    time_t last_wd = 0, last_svc_wd = time(NULL), sb_next_retry = 0, last_ns_scan = time(NULL);
-    int sb_streak = 0;
+    uint64_t boot_ms = monotonic_ms();
+    uint64_t last_wd_ms = boot_ms, last_svc_wd_ms = boot_ms, sb_next_retry_ms = 0, last_ns_scan_ms = boot_ms;
+    uint64_t s3_grace_until_ms = 0;
+    int sb_streak = 0, sb_reported = 0;
     int64_t prev_s3_delta_ms = get_s3_suspend_delta_ms();
-    time_t s3_wave1_at = 0, s3_wave2_at = 0, s3_wave3_at = 0;
+    uint64_t s3_wave1_ms = 0, s3_wave2_ms = 0, s3_wave3_ms = 0;
 
     while (g_running) {
-        time_t now = time(NULL);
+        uint64_t now_ms_val = monotonic_ms();
+        time_t wall_now = time(NULL);
 
         /* Kernel-precise S3/S2Idle wake detection: CLOCK_BOOTTIME advances during suspend, CLOCK_MONOTONIC does not */
         int64_t cur_s3_delta_ms = get_s3_suspend_delta_ms();
@@ -1812,37 +1847,39 @@ int main(int argc, char **argv) {
             fflush(stderr);
             prev_s3_delta_ms = cur_s3_delta_ms;
             sb_streak = 0;
-            sb_next_retry = 0;
+            sb_next_retry_ms = 0;
+            s3_grace_until_ms = now_ms_val + 25000ULL;
+            last_wd_ms = now_ms_val;
             refresh_all_netns_watchers(watchers);
-            s3_wave1_at = now + 1;
-            s3_wave2_at = now + 6;
-            s3_wave3_at = now + 16;
+            s3_wave1_ms = now_ms_val + 1000ULL;
+            s3_wave2_ms = now_ms_val + 6000ULL;
+            s3_wave3_ms = now_ms_val + 16000ULL;
         } else if (s3_jump_ms < -1000 || s3_jump_ms > 1000) {
             prev_s3_delta_ms = cur_s3_delta_ms;
         }
 
-        if (s3_wave1_at && now >= s3_wave1_at) {
-            s3_wave1_at = 0;
+        if (s3_wave1_ms && now_ms_val >= s3_wave1_ms) {
+            s3_wave1_ms = 0;
             refresh_all_netns_watchers(watchers);
             spawn_detached_ctl("on-s3-resume", "fast", 0);
         }
-        if (s3_wave2_at && now >= s3_wave2_at) {
-            s3_wave2_at = 0;
+        if (s3_wave2_ms && now_ms_val >= s3_wave2_ms) {
+            s3_wave2_ms = 0;
             refresh_all_netns_watchers(watchers);
             spawn_detached_ctl("on-s3-resume", "net", 0);
         }
-        if (s3_wave3_at && now >= s3_wave3_at) {
-            s3_wave3_at = 0;
+        if (s3_wave3_ms && now_ms_val >= s3_wave3_ms) {
+            s3_wave3_ms = 0;
             refresh_all_netns_watchers(watchers);
             spawn_detached_ctl("on-s3-resume", "modem", 0);
         }
 
-        if (now != last_ns_scan) {
-            last_ns_scan = now;
+        if (now_ms_val - last_ns_scan_ms >= 1000ULL) {
+            last_ns_scan_ms = now_ms_val;
             refresh_all_netns_watchers(watchers);
         }
         pthread_mutex_lock(&g_pair_mu);
-        if (g_pair_fd >= 0 && now >= g_pair_expiry) {
+        if (g_pair_fd >= 0 && wall_now >= g_pair_expiry) {
             fprintf(stderr, "[appstore-daemon] LAN-Drop pairing expired; closing :%d\n", APPSTORE_PAIR_PORT);
             fflush(stderr);
             close_pair_session();
@@ -1851,16 +1888,16 @@ int main(int argc, char **argv) {
         pthread_mutex_unlock(&g_pair_mu);
 
         /* Periodic companion service & overlay watchdog (every 15s, lightweight lock-free fast path) */
-        if (now - last_svc_wd >= 15) {
-            last_svc_wd = now;
+        if (now_ms_val - last_svc_wd_ms >= 15000ULL) {
+            last_svc_wd_ms = now_ms_val;
             if (access("/run/appstore/merged-webapps/appstore.hub", F_OK) == 0) {
                 spawn_detached_ctl("ensure-services-fast", NULL, 0);
             }
         }
 
         /* Watchdog: auto-heal plaidbox-statusbar if it crashes while store is active */
-        if (now - last_wd >= 3) {
-            last_wd = now;
+        if ((now_ms_val - boot_ms) >= 6000ULL && (now_ms_val - last_wd_ms) >= 3000ULL) {
+            last_wd_ms = now_ms_val;
             if (access("/run/appstore/merged-webapps/appstore.hub", F_OK) == 0 &&
                 access("/run/appstore/bin/plaidbox-statusbar", X_OK) == 0) {
                 int sbfd = open("/run/appstore/statusbar.lock", O_RDWR | O_CREAT | O_CLOEXEC, 0644);
@@ -1868,20 +1905,27 @@ int main(int argc, char **argv) {
                     if (flock(sbfd, LOCK_EX | LOCK_NB) == 0) {
                         flock(sbfd, LOCK_UN);
                         close(sbfd);
-                        if (now >= sb_next_retry && sb_streak < 8) {
-                            fprintf(stderr, "[appstore-daemon] watchdog: plaidbox-statusbar offline, respawning (streak=%d)\n", sb_streak);
+                        if (now_ms_val >= sb_next_retry_ms && sb_streak < 8) {
+                            int planned = is_planned_lifecycle_transition_ms(now_ms_val, boot_ms, s3_grace_until_ms);
+                            fprintf(stderr, "[appstore-daemon] watchdog: plaidbox-statusbar offline, respawning (streak=%d planned=%d)\n", sb_streak, planned);
                             fflush(stderr);
                             spawn_detached_ctl("ensure-statusbar", NULL, 0);
-                            if (sb_streak == 0) {
-                                spawn_detached_ctl("report-auto-error", "statusbar-crash", 100000);
+                            if (planned) {
+                                sb_next_retry_ms = now_ms_val + 3000ULL;
+                            } else {
+                                if (!sb_reported) {
+                                    sb_reported = 1;
+                                    spawn_detached_ctl("report-auto-error", "statusbar-crash", 100000);
+                                }
+                                int shift = sb_streak > 3 ? 3 : sb_streak;
+                                sb_next_retry_ms = now_ms_val + ((uint64_t)(3 << shift) * 1000ULL);
+                                sb_streak++;
                             }
-                            int shift = sb_streak > 3 ? 3 : sb_streak;
-                            sb_next_retry = now + (3 << shift);
-                            sb_streak++;
                         }
                     } else {
                         close(sbfd);
-                        if (sb_streak > 0 && now >= sb_next_retry + 6) sb_streak = 0;
+                        sb_reported = 0;
+                        if (sb_streak > 0 && now_ms_val >= sb_next_retry_ms + 6000ULL) sb_streak = 0;
                     }
                 }
             }
@@ -1931,6 +1975,9 @@ int main(int argc, char **argv) {
         }
     }
 
+    if (!g_running) {
+        mark_lifecycle_transition();
+    }
     close_pair_session();
     for (int i = 0; i < MAX_NETNS_WATCHERS; i++) {
         if (watchers[i].fd >= 0) close(watchers[i].fd);

@@ -38,8 +38,10 @@
 #include <unistd.h>
 
 #ifndef APPSTORE_VERSION
-#define APPSTORE_VERSION "2.9.7"
+#define APPSTORE_VERSION "2.9.8"
 #endif
+
+#define LIFECYCLE_TRANSITION_FILE "/run/appstore/lifecycle.transition"
 
 #define STATUS_DIR     "/run/appstore/statusbar"
 #define SWITCH_DIR     "/run/appstore/switches"
@@ -892,17 +894,67 @@ static int load_sim_obstacle(int *out_x0, int *out_x1) {
     return 0;
 }
 
+typedef struct {
+    char app_id[64];
+    char mode[24];
+    int cw;
+    uint64_t last_used;
+} ItemWidthCache;
+
+static ItemWidthCache g_item_w_cache[MAX_ITEMS * 4];
+static uint64_t g_item_w_tick = 0;
+
+static int stabilize_item_width(const char *app_id, const char *mode, int raw_cw, int min_w, int max_w) {
+    if (raw_cw < min_w) raw_cw = min_w;
+    if (raw_cw > max_w) raw_cw = max_w;
+    int snapped = ((raw_cw + 15) / 16) * 16;
+    if (snapped < min_w) snapped = min_w;
+    if (snapped > max_w) snapped = max_w;
+    if (!app_id || !*app_id) return snapped;
+
+    const char *m = mode ? mode : "";
+    uint64_t tick = ++g_item_w_tick;
+    int empty_idx = -1;
+    int lru_idx = 0;
+    uint64_t lru_val = UINT64_MAX;
+    for (int i = 0; i < (int)(sizeof(g_item_w_cache) / sizeof(g_item_w_cache[0])); i++) {
+        if (g_item_w_cache[i].cw > 0 &&
+            strcmp(g_item_w_cache[i].app_id, app_id) == 0 &&
+            strcmp(g_item_w_cache[i].mode, m) == 0) {
+            int prev = g_item_w_cache[i].cw;
+            if (raw_cw > prev || raw_cw <= prev - 24) {
+                g_item_w_cache[i].cw = snapped;
+            }
+            g_item_w_cache[i].last_used = tick;
+            return g_item_w_cache[i].cw;
+        }
+        if (g_item_w_cache[i].cw == 0) {
+            if (empty_idx < 0) empty_idx = i;
+        } else if (g_item_w_cache[i].last_used < lru_val) {
+            lru_val = g_item_w_cache[i].last_used;
+            lru_idx = i;
+        }
+    }
+    int slot = (empty_idx >= 0) ? empty_idx : lru_idx;
+    snprintf(g_item_w_cache[slot].app_id, sizeof(g_item_w_cache[slot].app_id), "%s", app_id);
+    snprintf(g_item_w_cache[slot].mode, sizeof(g_item_w_cache[slot].mode), "%s", m);
+    g_item_w_cache[slot].cw = snapped;
+    g_item_w_cache[slot].last_used = tick;
+    return snapped;
+}
+
 static int compute_cc_width(int switch_cnt, int active_sw, int show_cc_fallback, const char *mode) {
     if (switch_cnt <= 0) {
         return show_cc_fallback ? 38 : 0;
     }
     if (mode && strcmp(mode, "dot_only") == 0) return 38;
     char txt[32];
-    if (mode && strcmp(mode, "compact") == 0) snprintf(txt, sizeof(txt), "%d/%d", active_sw, switch_cnt);
+    const char *m = (mode && strcmp(mode, "compact") == 0) ? "compact" : "full";
+    if (strcmp(m, "compact") == 0) snprintf(txt, sizeof(txt), "%d/%d", active_sw, switch_cnt);
     else snprintf(txt, sizeof(txt), "开关 %d/%d", active_sw, switch_cnt);
     int tw = measure_utf8_px(txt, 14.5, 1, 0);
-    int w = 32 + tw + 12;
-    return w < 64 ? 64 : w;
+    int raw_w = 32 + tw + 12;
+    return stabilize_item_width("__cc__", m, raw_w, 64, 160);
 }
 
 static int compute_item_width(const StatusItem *it, const char *mode_override) {
@@ -912,9 +964,8 @@ static int compute_item_width(const StatusItem *it, const char *mode_override) {
     int dot_pad = it->show_dot ? 25 : 12;
     if (strcmp(mode, "ip_only") == 0) {
         const char *d = it->detail[0] ? it->detail : "OFFLINE";
-        int cw = dot_pad + measure_utf8_px(d, 14.5, 0, 1) + 13;
-        cw = ((cw + 15) / 16) * 16;
-        return cw < 72 ? 72 : (cw > 260 ? 260 : cw);
+        int raw_cw = dot_pad + measure_utf8_px(d, 14.5, 0, 1) + 13;
+        return stabilize_item_width(it->app_id, "ip_only", raw_cw, 72, 260);
     }
     if (strcmp(mode, "compact") == 0) {
         int cw = dot_pad + measure_utf8_px(it->label, 14.5, 1, 0) + 13;
@@ -922,11 +973,8 @@ static int compute_item_width(const StatusItem *it, const char *mode_override) {
     }
     int lbl_w = measure_utf8_px(it->label, 14.5, 1, 0);
     int det_w = it->detail[0] ? measure_utf8_px(it->detail, 14.5, 0, 1) : 0;
-    int cw = dot_pad + lbl_w + (det_w > 0 ? (7 + det_w) : 0) + 13;
-    cw = ((cw + 15) / 16) * 16;
-    if (cw < 80) cw = 80;
-    if (cw > 280) cw = 280;
-    return cw;
+    int raw_cw = dot_pad + lbl_w + (det_w > 0 ? (7 + det_w) : 0) + 13;
+    return stabilize_item_width(it->app_id, "full", raw_cw, 80, 280);
 }
 
 static int compute_strip_width(const StatusItem *items, int item_cnt, int switch_cnt, int active_sw,
@@ -1561,6 +1609,31 @@ static int touch_poll_tap(TouchReader *tr, int scr_w, int scr_h, int *out_x, int
     return got_tap;
 }
 
+static void mark_lifecycle_transition(void) {
+    int fd = open(LIFECYCLE_TRANSITION_FILE, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+    if (fd >= 0) close(fd);
+}
+
+static int x_io_err_handler(Display *dpy) {
+    (void)dpy;
+    mark_lifecycle_transition();
+    static const char msg[] = "[plaidbox-statusbar] X11 display closed (QtCar/UI restart); exiting cleanly\n";
+    ssize_t _w = write(STDERR_FILENO, msg, sizeof(msg) - 1);
+    (void)_w;
+    _exit(0);
+    return 0;
+}
+
+static int is_planned_lifecycle_transition_ms(uint64_t tnow_ms, uint64_t boot_ms) {
+    if (tnow_ms >= boot_ms && (tnow_ms - boot_ms) < 15000) return 1;
+    struct stat st;
+    time_t now_s = time(NULL);
+    if (stat(LIFECYCLE_TRANSITION_FILE, &st) == 0) {
+        if (now_s + 2 >= st.st_mtime && (now_s - st.st_mtime) < 20) return 1;
+    }
+    return 0;
+}
+
 static int run_self_test(void) {
     if (access("/bin/bash", X_OK) != 0) { fprintf(stderr, "SELF_TEST_FAIL missing /bin/bash\n"); return 1; }
     printf("STATUSBAR_SELF_TEST_OK %s\n", APPSTORE_VERSION);
@@ -1643,6 +1716,7 @@ int main(int argc, char **argv) {
     if (!dpy) { fprintf(stderr, "[plaidbox-statusbar] FATAL: cannot open DISPLAY=%s\n", disp_name); return 1; }
 
     XSetErrorHandler(x_err_handler);
+    XSetIOErrorHandler(x_io_err_handler);
     init_xcomp_api(dpy);
 
     int scr = DefaultScreen(dpy);
@@ -1695,9 +1769,10 @@ int main(int argc, char **argv) {
     int pill_mapped = 0, pop_open = 0, pop_mode = POP_MODE_ITEM_STATUS;
     int sel_item = 0;
     char edit_nwid[24] = "";
+    uint64_t boot_ms = now_ms();
     uint64_t last_tap_ms = 0, last_evdev_ms = 0, last_x11_ms = 0, last_poll_ms = 0;
-    uint64_t last_dm_wd_ms = 0, dm_next_retry_ms = 0;
-    int dm_streak = 0;
+    uint64_t last_dm_wd_ms = boot_ms, dm_next_retry_ms = 0;
+    int dm_streak = 0, dm_reported = 0;
     int xfd = ConnectionNumber(dpy);
 
     fprintf(stderr, "[plaidbox-statusbar v%s] ready on %s (%dx%d) cairo=%d xcomp=%d watching %s & %s\n",
@@ -1955,7 +2030,7 @@ int main(int argc, char **argv) {
         }
 
         /* Mutual Watchdog: auto-heal appstore-daemon if it crashes or gets OOM-killed */
-        if (tnow - last_dm_wd_ms >= 3000) {
+        if ((tnow - boot_ms) >= 6000 && tnow - last_dm_wd_ms >= 3000) {
             last_dm_wd_ms = tnow;
             if (access("/run/appstore/merged-webapps/appstore.hub", F_OK) == 0 &&
                 access("/run/appstore/bin/appstore-daemon", X_OK) == 0) {
@@ -1965,18 +2040,25 @@ int main(int argc, char **argv) {
                         flock(dfd, LOCK_UN);
                         close(dfd);
                         if (tnow >= dm_next_retry_ms && dm_streak < 8) {
-                            fprintf(stderr, "[plaidbox-statusbar] watchdog: appstore-daemon offline, respawning (streak=%d)\n", dm_streak);
+                            int planned = is_planned_lifecycle_transition_ms(tnow, boot_ms);
+                            fprintf(stderr, "[plaidbox-statusbar] watchdog: appstore-daemon offline, respawning (streak=%d planned=%d)\n", dm_streak, planned);
                             fflush(stderr);
                             spawn_ctl("ensure-daemon", "", "");
-                            if (dm_streak == 0) {
-                                spawn_ctl("report-auto-error", "daemon-crash", "appstore.daemon");
+                            if (planned) {
+                                dm_next_retry_ms = tnow + 3000ULL;
+                            } else {
+                                if (!dm_reported) {
+                                    dm_reported = 1;
+                                    spawn_ctl("report-auto-error", "daemon-crash", "appstore.daemon");
+                                }
+                                int shift = dm_streak > 3 ? 3 : dm_streak;
+                                dm_next_retry_ms = tnow + (uint64_t)(3000 << shift);
+                                dm_streak++;
                             }
-                            int shift = dm_streak > 3 ? 3 : dm_streak;
-                            dm_next_retry_ms = tnow + (uint64_t)(3000 << shift);
-                            dm_streak++;
                         }
                     } else {
                         close(dfd);
+                        dm_reported = 0;
                         if (dm_streak > 0 && tnow >= dm_next_retry_ms + 6000) dm_streak = 0;
                     }
                 }
@@ -2059,6 +2141,7 @@ int main(int argc, char **argv) {
         }
     }
 
+    mark_lifecycle_transition();
     qtcar_release(dpy, &qs);
     if (tr.fd >= 0) close(tr.fd);
     XFreeGC(dpy, gc);

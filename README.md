@@ -4,7 +4,7 @@
 
 **Tesla INFOZ (AMD Ryzen) & MCU2 (Intel Atom) 零补丁纯 Chromium 车机应用商店、权限桥接运行时与开放开发者 SDK**
 
-[![Version](https://img.shields.io/badge/Version-v2.9.7-3b82f6?style=flat-square)](realcar-appstore/current_version)
+[![Version](https://img.shields.io/badge/Version-v2.9.8-3b82f6?style=flat-square)](realcar-appstore/current_version)
 [![Patch](https://img.shields.io/badge/Rootfs-100%25%20Zero%20Patch-10b981?style=flat-square)](#核心架构与零补丁设计)
 [![Security](https://img.shields.io/badge/Crypto-ECDSA%20P--256%20%2B%20TOFU-8b5cf6?style=flat-square)](SECURITY.md)
 [![ABI](https://img.shields.io/badge/C11%20ABI-GLIBC%20%E2%89%A4%202.34%20%7C%20Zero%20AVX2-06b6d4?style=flat-square)](.github/workflows/ci.yml)

@@ -207,9 +207,14 @@ jq() {
 }
 
 STORE_DIR="${APPSTORE_DIR:-/opt/games/usr/appstore}"
-CUR_VER="$(cat "$STORE_DIR/current_version" 2>/dev/null | tr -d ' \r\n' || echo "2.9.7")"
+CUR_VER="$(cat "$STORE_DIR/current_version" 2>/dev/null | tr -d ' \r\n' || echo "2.9.8")"
 REL_DIR="$STORE_DIR/releases/$CUR_VER"
 RUN_DIR="/run/appstore"
+
+mark_lifecycle_transition() {
+    mkdir -p "$RUN_DIR" 2>/dev/null || true
+    : > "$RUN_DIR/lifecycle.transition" 2>/dev/null || true
+}
 STATE_LOCK="$RUN_DIR/state.lock"
 STATE_DIR="$STORE_DIR/state"
 CACHE_DIR="$STORE_DIR/cache"
@@ -333,7 +338,7 @@ acquire_state_lock() {
         export APPSTORE_LOCK_HELD=1
         return 0
     fi
-    die_json 1 "状态互斥锁等待超时 ($STATE_LOCK)"
+    die_json 49 "状态互斥锁等待超时 ($STATE_LOCK)"
 }
 
 compute_sas_code() {
@@ -1570,14 +1575,18 @@ start_statusbar() {
         echo "[statusbar] ERROR: missing native C11 binary $src_bin" >> "$STATUSBAR_LOG" 2>&1 || true
         return 1
     fi
-    cp -f "$src_bin" "$RUN_DIR/bin/plaidbox-statusbar"
-    chmod 755 "$RUN_DIR/bin/plaidbox-statusbar"
-    if ! "$RUN_DIR/bin/plaidbox-statusbar" --version >/dev/null 2>&1; then
+    mkdir -p "$RUN_DIR/bin"
+    local tmp_sb="$RUN_DIR/bin/plaidbox-statusbar.stage.$$"
+    cp -f "$src_bin" "$tmp_sb"
+    chmod 755 "$tmp_sb"
+    if ! "$tmp_sb" --version >/dev/null 2>&1; then
+        rm -f "$tmp_sb"
         local xpin_st
         xpin_st="$(cat /sys/kernel/security/xpin/enforce 2>/dev/null || echo unknown)"
         echo "[statusbar] ERROR: 无法执行自有二进制 plaidbox-statusbar (xpin/enforce=${xpin_st})，已中止启动（不再回退脚本拼装）" >> "$STATUSBAR_LOG" 2>&1 || true
         return 1
     fi
+    mv -f "$tmp_sb" "$RUN_DIR/bin/plaidbox-statusbar"
     (
         APPSTORE_LOCK_HELD=0
         DISPLAY=:0
@@ -1589,6 +1598,7 @@ start_statusbar() {
 }
 
 stop_statusbar() {
+    mark_lifecycle_transition
     if [ -f "$STATUSBAR_PIDFILE" ]; then
         local pid
         pid="$(cat "$STATUSBAR_PIDFILE" 2>/dev/null || true)"
@@ -2186,6 +2196,16 @@ setup_runit_persistence() {
     if [ ! -d "$rsv_dir" ] || [ ! -d "$modes_src" ]; then
         return 0
     fi
+    # If start_daemon explicitly fell back to detached nohup supervisor and that supervisor is still alive,
+    # do NOT silently re-wire runsv from adopt-runtime (which would start a second fighting supervisor).
+    if [ -f "$RUN_DIR/runit.fallback" ] && [ -f "$RUN_DIR/supervisor.pid" ]; then
+        local fb_spid
+        fb_spid="$(cat "$RUN_DIR/supervisor.pid" 2>/dev/null || true)"
+        if [ -n "$fb_spid" ] && kill -0 "$fb_spid" 2>/dev/null; then
+            return 0
+        fi
+        rm -f "$RUN_DIR/runit.fallback"
+    fi
 
     mkdir -p "$RUN_DIR/sv/plaidbox" "$RUN_DIR/run-modes"
     cat > "$RUN_DIR/sv/plaidbox/run.tmp.$$" << 'EOF'
@@ -2282,6 +2302,22 @@ stage_daemon_bin() {
     mv -f "$tmp_bin" "$RUN_DIR/bin/appstore-daemon"
 }
 
+is_daemon_live() {
+    if [ -f "$DAEMON_PIDFILE" ]; then
+        local dpid_chk
+        dpid_chk="$(cat "$DAEMON_PIDFILE" 2>/dev/null || true)"
+        if [ -n "$dpid_chk" ] && kill -0 "$dpid_chk" 2>/dev/null; then
+            return 0
+        fi
+    fi
+    if [ -f "$RUN_DIR/daemon.lock" ] && command -v flock >/dev/null 2>&1; then
+        if ! flock -n "$RUN_DIR/daemon.lock" true 2>/dev/null; then
+            return 0
+        fi
+    fi
+    return 1
+}
+
 start_daemon() {
     escape_restricted_cgroup
     stage_daemon_bin || return 1
@@ -2289,31 +2325,78 @@ start_daemon() {
     # Always keep native runit persistence wired in /run/runit/runsvdir so runmode_helper never kills PlaidBox
     setup_runit_persistence
 
-    if [ -f "$DAEMON_PIDFILE" ]; then
-        local oldpid
-        oldpid="$(cat "$DAEMON_PIDFILE" 2>/dev/null || true)"
-        if [ -n "$oldpid" ] && kill -0 "$oldpid" 2>/dev/null; then
-            return 0
+    if is_daemon_live; then
+        return 0
+    fi
+
+    # If supervisor is already alive (e.g. respawning inner daemon after inner-only bounce),
+    # wait for it rather than spawning a competing supervisor.
+    local sup_alive=0
+    if [ -f "$RUN_DIR/supervisor.pid" ]; then
+        local spid
+        spid="$(cat "$RUN_DIR/supervisor.pid" 2>/dev/null || true)"
+        if [ -n "$spid" ] && kill -0 "$spid" 2>/dev/null; then
+            sup_alive=1
+            local w
+            for w in $(seq 1 20); do
+                if is_daemon_live; then
+                    return 0
+                fi
+                sleep 0.2
+            done
         fi
     fi
 
     local rsv_dir="${PLAIDBOX_RUNSVDIR_DIR:-/run/runit/runsvdir}"
-    local dpid="" alive=0
-    if [ -L "$rsv_dir/current" ] && pgrep -x runsvdir >/dev/null 2>&1; then
-        # Native Tesla runsvdir polls /service every <=5s; wait for runsv plaidbox -> appstore-daemon --supervise
+    local dpid="" alive=0 rsv_wired=0 runsv_attached=0 kicked_sv=0
+    if [ -L "$rsv_dir/current" ] && pgrep -x runsvdir >/dev/null 2>&1 \
+        && [ -x "$RUN_DIR/sv/plaidbox/run" ] && [ -e "$rsv_dir/current/plaidbox" ]; then
+        rsv_wired=1
+        # Native Tesla runsvdir polls /service every <=5s; wait up to 10s for runsv plaidbox -> appstore-daemon --supervise
         local i
-        for i in $(seq 1 32); do
-            dpid="$(cat "$DAEMON_PIDFILE" 2>/dev/null || true)"
-            if [ -n "$dpid" ] && kill -0 "$dpid" 2>/dev/null; then
+        for i in $(seq 1 50); do
+            if [ -p "$RUN_DIR/sv/plaidbox/supervise/control" ]; then
+                runsv_attached=1
+                if [ "$kicked_sv" -eq 0 ] && command -v sv >/dev/null 2>&1; then
+                    sv start "$RUN_DIR/sv/plaidbox" >/dev/null 2>&1 || true
+                    kicked_sv=1
+                fi
+            fi
+            if is_daemon_live; then
                 alive=1
                 break
             fi
             sleep 0.2
         done
+        # If runsv attached or supervisor is alive, NEVER spawn a competing nohup supervisor;
+        # kick sv restart once and wait up to 5s more.
+        if [ "$alive" -ne 1 ]; then
+            local spid2
+            spid2="$(cat "$RUN_DIR/supervisor.pid" 2>/dev/null || true)"
+            if [ -n "$spid2" ] && kill -0 "$spid2" 2>/dev/null; then sup_alive=1; fi
+            if [ "$runsv_attached" -eq 1 ] || [ "$sup_alive" -eq 1 ]; then
+                if [ "$runsv_attached" -eq 1 ] && command -v sv >/dev/null 2>&1; then
+                    sv restart "$RUN_DIR/sv/plaidbox" >/dev/null 2>&1 || true
+                fi
+                local k
+                for k in $(seq 1 25); do
+                    if is_daemon_live; then
+                        alive=1
+                        break
+                    fi
+                    sleep 0.2
+                done
+            fi
+        fi
     fi
 
-    if [ "$alive" -ne 1 ]; then
-        # Fallback for non-runit environments (QEMU/containers) or if supervisor not yet spawned
+    if [ "$alive" -ne 1 ] && [ "$runsv_attached" -eq 0 ] && [ "$sup_alive" -eq 0 ]; then
+        # Fallback ONLY for non-runit environments (QEMU/containers) or if runsvdir never attached at all;
+        # mark fallback & tear down runit symlinks so neither runsvdir nor adopt-runtime fights over supervisor.lock.
+        if [ "$rsv_wired" -eq 1 ]; then
+            teardown_runit_persistence
+        fi
+        : > "$RUN_DIR/runit.fallback" 2>/dev/null || true
         (
             APPSTORE_LOCK_HELD=0
             export APPSTORE_LOCK_HELD
@@ -2322,8 +2405,7 @@ start_daemon() {
         )
         local j
         for j in 1 2 3 4 5 6 7 8 9 10 11 12; do
-            dpid="$(cat "$DAEMON_PIDFILE" 2>/dev/null || true)"
-            if [ -n "$dpid" ] && kill -0 "$dpid" 2>/dev/null; then
+            if is_daemon_live; then
                 alive=1
                 break
             fi
@@ -2332,6 +2414,7 @@ start_daemon() {
     fi
 
     if [ "$alive" -ne 1 ]; then
+        dpid="$(cat "$DAEMON_PIDFILE" 2>/dev/null || true)"
         echo "ERROR: appstore-daemon exited immediately after start (pid=${dpid:-none})" >&2
         tail -n 10 "$DAEMON_LOG" >&2 2>/dev/null || true
         return 1
@@ -2339,6 +2422,7 @@ start_daemon() {
 }
 
 stop_daemon() {
+    mark_lifecycle_transition
     local mode="${1:-full}"
     if [ "$mode" = "inner-only" ]; then
         # Hot self-update path: bounce only the inner appstore-daemon so --supervise keeps subreaper & L4 services alive
@@ -2346,18 +2430,25 @@ stop_daemon() {
             local pid
             pid="$(cat "$DAEMON_PIDFILE" 2>/dev/null || true)"
             if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
+                # Remove old pidfile BEFORE killing so we can never race and delete the respawned daemon's new pidfile
+                rm -f "$DAEMON_PIDFILE"
                 kill "$pid" 2>/dev/null || true
                 for _ in 1 2 3 4 5 6 7 8; do
                     kill -0 "$pid" 2>/dev/null || break
                     sleep 0.2
                 done
                 kill -9 "$pid" 2>/dev/null || true
+            else
+                rm -f "$DAEMON_PIDFILE"
             fi
-            rm -f "$DAEMON_PIDFILE"
+            if [ -f "$DAEMON_PIDFILE" ] && [ "$(cat "$DAEMON_PIDFILE" 2>/dev/null || true)" = "$pid" ]; then
+                rm -f "$DAEMON_PIDFILE"
+            fi
         fi
         return 0
     fi
 
+    rm -f "$RUN_DIR/runit.fallback"
     teardown_runit_persistence
     if [ -f "$RUN_DIR/supervisor.pid" ]; then
         local spid
@@ -2641,6 +2732,7 @@ cmd_boot_enable() {
         --argjson c "$next_cnt" --arg ts "$now_ts"
 
     # 5) Activate Pure-Chromium overlays & native runit-supervised daemon (which adopts statusbar & L4 services)
+    mark_lifecycle_transition
     cleanup_legacy_native_mounts
     snapshot_stock_once
     sync_webapps
@@ -2732,6 +2824,7 @@ cmd_enable() {
             return 0
         fi
     fi
+    mark_lifecycle_transition
     cleanup_legacy_native_mounts
     snapshot_stock_once
     if [ ! -d "$RUN_DIR/merged-webapps/tesla.photobooth" ]; then
@@ -2796,6 +2889,7 @@ cmd_on_s3_resume() {
     escape_restricted_cgroup
     ensure_dirs fast
     acquire_state_lock
+    mark_lifecycle_transition
     setup_runit_persistence
     if ! is_mounted /usr/tesla/UI/assets/web-apps || ! is_mounted /etc/sandbox.d/vars; then
         snapshot_stock_once
@@ -2819,6 +2913,7 @@ cmd_on_s3_resume() {
 cmd_sync() {
     ensure_dirs
     acquire_state_lock
+    mark_lifecycle_transition
     snapshot_stock_once
     sync_webapps
     start_daemon
@@ -2830,6 +2925,7 @@ cmd_sync() {
 
 cmd_disable() {
     acquire_state_lock
+    mark_lifecycle_transition
     stop_statusbar
     stop_daemon
     stop_all_services
@@ -5567,6 +5663,17 @@ activate_release_atomic() {
     fi
     rm -rf "/opt/games/var/WebApp.appstore.hub/Cache" "/opt/games/var/WebApp.appstore.hub/Code Cache" 2>/dev/null || true
 
+    # Mark planned hot self-update transition and stop statusbar BEFORE bouncing daemon
+    # so the old statusbar never false-reports daemon-crash during the swap window.
+    mark_lifecycle_transition
+    local has_new_sb=0
+    if [ -f "$rel/bin/plaidbox-statusbar" ]; then
+        cp -f "$rel/bin/plaidbox-statusbar" "$STORE_DIR/bin/plaidbox-statusbar"
+        chmod 755 "$STORE_DIR/bin/plaidbox-statusbar"
+        stop_statusbar
+        has_new_sb=1
+    fi
+
     # Atomically stage new daemon binary first; if subreaper supervisor is active, bounce inner daemon only
     CUR_VER="$target_ver" REL_DIR="$rel" stage_daemon_bin || true
     if [ -f "$RUN_DIR/supervisor.pid" ] && kill -0 "$(cat "$RUN_DIR/supervisor.pid" 2>/dev/null || echo 0)" 2>/dev/null; then
@@ -5576,10 +5683,7 @@ activate_release_atomic() {
     fi
     CUR_VER="$target_ver" REL_DIR="$rel" start_daemon
 
-    if [ -f "$rel/bin/plaidbox-statusbar" ]; then
-        cp -f "$rel/bin/plaidbox-statusbar" "$STORE_DIR/bin/plaidbox-statusbar"
-        chmod 755 "$STORE_DIR/bin/plaidbox-statusbar"
-        stop_statusbar
+    if [ "$has_new_sb" -eq 1 ]; then
         CUR_VER="$target_ver" REL_DIR="$rel" start_statusbar
     fi
 }
@@ -5679,6 +5783,7 @@ cmd_popup() {
 
 cmd_reload_ui() {
     cmd_check_park >/dev/null || die "Safety interlock: vehicle must be in Park (P) before reloading QtCar UI"
+    mark_lifecycle_transition
     sv restart qtcar
     echo "QtCar UI restarted."
 }
