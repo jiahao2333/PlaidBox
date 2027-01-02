@@ -122,7 +122,99 @@ static int read_sysfs_int_dm(const char *path, int *out_val) {
     return 1;
 }
 
-/* Stateless fail-open display-off / loadshed detector */
+/* Atom MCU2 fallback: /sys/class/backlight is empty and dpms never flips,
+ * so when no usable backlight node exists, read CD_displayState via
+ * `ldvs CenterDisplay` (0 = display off, >0 = on), throttled to one
+ * ldvs call per 3 seconds. Missing/unparsable/failed ldvs fails open. */
+static uint64_t cd_now_ms(void) {
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return 0;
+    return (uint64_t)ts.tv_sec * 1000ULL + (uint64_t)(ts.tv_nsec / 1000000L);
+}
+
+static int cd_parse_display_state(const char *out, int *sleeping) {
+    const char *p = strstr(out, "CD_displayState");
+    if (!p) return 0;
+    p += 15;
+    const char *nl = strchr(p, '\n');
+    const char *eq = strchr(p, '=');
+    if (eq && (!nl || eq < nl)) {
+        p = eq + 1;
+    } else {
+        const char *last_comma = NULL;
+        for (const char *q = p; *q && q != nl; q++) {
+            if (*q == ',') last_comma = q;
+        }
+        if (last_comma) p = last_comma + 1;
+    }
+    while (*p && p != nl && !(*p >= '0' && *p <= '9') &&
+           !(*p == '-' && p[1] >= '0' && p[1] <= '9')) p++;
+    if (!*p || p == nl) return 0;
+    int v = parse_int_manual_dm(p, -999999);
+    if (v == -999999) return 0;
+    *sleeping = (v == 0);
+    return 1;
+}
+
+static int cd_display_sleeping(void) {
+    static uint64_t last_ms = 0;
+    static int last_sleeping = 0;
+    uint64_t now = cd_now_ms();
+    if (last_ms && now >= last_ms && now - last_ms < 3000ULL) return last_sleeping;
+    last_ms = now;
+    last_sleeping = 0;
+    const char *bin = getenv("PLAIDBOX_LDVS_BIN");
+    if (!bin || !*bin) bin = "/usr/local/bin/ldvs";
+    if (access(bin, X_OK) != 0) return 0;
+    int fds[2];
+    if (pipe(fds) != 0) return 0;
+    pid_t pid = fork();
+    if (pid < 0) { close(fds[0]); close(fds[1]); return 0; }
+    if (pid == 0) {
+        dup2(fds[1], STDOUT_FILENO);
+        int devnull = open("/dev/null", O_WRONLY);
+        if (devnull >= 0) dup2(devnull, STDERR_FILENO);
+        close(fds[0]);
+        close(fds[1]);
+        execl(bin, bin, "CenterDisplay", (char *)NULL);
+        _exit(127);
+    }
+    close(fds[1]);
+    static char buf[65536];
+    size_t used = 0;
+    int found = 0, sleeping = 0, stop_child = 0;
+    uint64_t deadline = cd_now_ms() + 2000ULL;
+    while (used + 1 < sizeof(buf)) {
+        uint64_t t = cd_now_ms();
+        if (t >= deadline) { stop_child = 1; break; }
+        struct pollfd pfd;
+        pfd.fd = fds[0];
+        pfd.events = POLLIN;
+        pfd.revents = 0;
+        int pr = poll(&pfd, 1, (int)(deadline - t));
+        if (pr < 0) { if (errno == EINTR) continue; break; }
+        if (pr == 0) { stop_child = 1; break; }
+        ssize_t n = read(fds[0], buf + used, sizeof(buf) - 1 - used);
+        if (n < 0) { if (errno == EINTR) continue; break; }
+        if (n == 0) break;
+        used += (size_t)n;
+        buf[used] = '\0';
+        if (cd_parse_display_state(buf, &sleeping)) { found = 1; stop_child = 1; break; }
+    }
+    if (used + 1 >= sizeof(buf)) stop_child = 1;
+    close(fds[0]);
+    if (stop_child) kill(pid, SIGKILL);
+    int status = 0;
+    while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
+    buf[used] = '\0';
+    if (!found && !stop_child && WIFEXITED(status) && WEXITSTATUS(status) == 0) {
+        found = cd_parse_display_state(buf, &sleeping);
+    }
+    if (found) last_sleeping = sleeping;
+    return last_sleeping;
+}
+
+/* Fail-open display-off / loadshed detector */
 static int is_vehicle_display_sleeping(void) {
     const char *rdir = getenv("PLAIDBOX_RUNSVDIR_DIR");
     if (!rdir || !*rdir) rdir = "/run/runit/runsvdir";
@@ -144,7 +236,7 @@ static int is_vehicle_display_sleeping(void) {
     const char *bdir = getenv("PLAIDBOX_BACKLIGHT_DIR");
     if (!bdir || !*bdir) bdir = "/sys/class/backlight";
     DIR *d = opendir(bdir);
-    if (!d) return 0;
+    if (!d) return cd_display_sleeping();
     int found_bl = 0, any_on = 0;
     struct dirent *ent;
     while ((ent = readdir(d)) != NULL) {
@@ -167,6 +259,7 @@ static int is_vehicle_display_sleeping(void) {
     }
     closedir(d);
     if (found_bl > 0 && !any_on) return 1;
+    if (found_bl == 0) return cd_display_sleeping();
     return 0;
 }
 
